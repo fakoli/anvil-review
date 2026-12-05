@@ -334,3 +334,131 @@ def test_symlink_and_invalid_arguments_handling(tmp_path: Path) -> None:
         load_repo_policy(repo, "HEAD", max_file_bytes=-1)
     with pytest.raises(subprocess.CalledProcessError):
         load_repo_policy(repo, "nonexistent-ref-name")
+
+
+def test_unknown_keys_negative_and_bool_fields_and_whitespace_strings(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                'extra_top_key = "ignored"\n'
+                'ignore_paths = ["   ", "keep/**"]\n'
+                "max_inline_comments = -1\n\n"
+                "[tier_thresholds]\n"
+                "light_max_lines = -5\n"
+                "light_max_files = false\n"
+                "unknown_threshold = 99\n\n"
+                "[[suppressions]]\n"
+                'path = "tests/**"\n'
+                'category = "style"\n'
+                'reason = "Typo path instead of path_glob"\n\n'
+                "[[suppressions]]\n"
+                'category = "   "\n\n'
+                "[[suppressions]]\n"
+                'severity = "nit"\n'
+                'reason = "Valid rule"\n'
+            )
+        },
+        "unknown keys and edge validation",
+    )
+
+    policy = load_repo_policy(repo, "HEAD")
+    assert policy.ignore_paths == ["keep/**"]
+    assert policy.max_inline_comments == 5
+    assert policy.tier_thresholds == TierThresholds()
+    # Misspelled `path` rule and whitespace `category` rule are dropped; valid rule stays.
+    assert policy.suppressions == [
+        SuppressionRule(severity="nit", reason="Valid rule")
+    ]
+    assert any(
+        "policy_config_unknown_field" in w and "extra_top_key" in w
+        for w in policy.warnings
+    )
+    assert any(
+        "policy_config_unknown_field" in w and "tier_thresholds.unknown_threshold" in w
+        for w in policy.warnings
+    )
+    assert any(
+        "policy_config_invalid_field" in w and "unknown key(s) path" in w
+        for w in policy.warnings
+    )
+    assert any(
+        "policy_config_invalid_field" in w and "max_inline_comments" in w
+        for w in policy.warnings
+    )
+    assert any(
+        "policy_config_invalid_field" in w and "light_max_lines" in w
+        for w in policy.warnings
+    )
+    assert any(
+        "policy_config_invalid_field" in w and "light_max_files" in w
+        for w in policy.warnings
+    )
+
+
+def test_non_table_fields_false_max_inline_and_config_symlink(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path, "non-table")
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                'ignore_paths = "not-a-list"\n'
+                "max_inline_comments = false\n"
+                'tier_thresholds = "not-a-table"\n'
+                'suppressions = ["not-a-table"]\n'
+            )
+        },
+        "non-table fields",
+    )
+    p1 = load_repo_policy(repo, "HEAD")
+    assert p1.ignore_paths == []
+    assert p1.max_inline_comments == 5
+    assert p1.tier_thresholds == TierThresholds()
+    assert p1.suppressions == []
+    assert sum("policy_config_invalid_field" in w for w in p1.warnings) >= 4
+
+    repo_bad_supp = _init_repo(tmp_path, "non-list-suppressions")
+    _commit_files(
+        repo_bad_supp,
+        {".anvil-review.toml": 'suppressions = "not-a-list"\n'},
+        "non-list suppressions",
+    )
+    p_supp = load_repo_policy(repo_bad_supp, "HEAD")
+    assert p_supp.suppressions == []
+    assert any(
+        "policy_config_invalid_field" in w and "suppressions must be an array" in w
+        for w in p_supp.warnings
+    )
+
+    repo_sym = _init_repo(tmp_path, "config-symlink")
+    _commit_files(repo_sym, {"README.md": "ok\n"}, "base")
+    (repo_sym / ".anvil-review.toml").symlink_to("/etc/passwd")
+    _git(repo_sym, "add", ".anvil-review.toml")
+    _git(repo_sym, "commit", "-m", "symlink config")
+    p2 = load_repo_policy(repo_sym, "HEAD")
+    assert p2.ignore_paths == []
+    assert p2.max_inline_comments == 5
+    assert any(
+        "policy_non_regular_file" in w and ".anvil-review.toml" in w
+        for w in p2.warnings
+    )
+
+
+def test_non_utf8_prose_truncation_within_raw_byte_length(tmp_path: Path) -> None:
+    repo1 = _init_repo(tmp_path, "non-utf8-1")
+    _commit_files(repo1, {"AGENTS.md": b"Hello\xff"}, "invalid trailing byte")
+    p1 = load_repo_policy(repo1, "HEAD", max_file_bytes=6, max_total_bytes=6)
+    assert p1.policy_excerpts == {"AGENTS.md": "Hello"}
+    assert len(p1.policy_excerpts["AGENTS.md"].encode("utf-8")) <= 6
+    assert any("policy_prose_truncated" in w for w in p1.warnings)
+
+    repo2 = _init_repo(tmp_path, "non-utf8-2")
+    _commit_files(repo2, {"AGENTS.md": b"\xff"}, "single invalid byte")
+    p2 = load_repo_policy(repo2, "HEAD", max_file_bytes=1, max_total_bytes=1)
+    assert p2.policy_excerpts == {}
+    assert any("policy_prose_truncated" in w for w in p2.warnings)

@@ -186,6 +186,10 @@ def _parse_tier_thresholds(raw: Any, warnings: list[str]) -> TierThresholds:
         "deep_min_lines": defaults.deep_min_lines,
         "deep_min_files": defaults.deep_min_files,
     }
+    for key in sorted(set(raw) - set(values)):
+        warnings.append(
+            f"policy_config_unknown_field: ignoring unknown tier_thresholds.{key}"
+        )
     for key, default_val in list(values.items()):
         if key not in raw:
             continue
@@ -221,11 +225,20 @@ def _parse_suppressions(raw: Any, warnings: list[str]) -> list[SuppressionRule]:
 
     rules: list[SuppressionRule] = []
     matcher_keys = ("path_glob", "category", "severity", "title_pattern")
+    allowed_keys = set(matcher_keys) | {"reason"}
     for idx, entry in enumerate(raw):
         if not isinstance(entry, dict):
             warnings.append(
                 f"policy_config_invalid_field: suppressions[{idx}] must be a table; "
                 "skipping entry"
+            )
+            continue
+
+        unknown_keys = sorted(set(entry) - allowed_keys)
+        if unknown_keys:
+            warnings.append(
+                f"policy_config_invalid_field: suppressions[{idx}] has unknown "
+                f"key(s) {', '.join(unknown_keys)}; skipping rule"
             )
             continue
 
@@ -315,6 +328,17 @@ def _parse_policy_toml(
         )
         return ignore_paths, suppressions, max_inline_comments, tier_thresholds
 
+    known_top_level = {
+        "ignore_paths",
+        "max_inline_comments",
+        "tier_thresholds",
+        "suppressions",
+    }
+    for key in sorted(set(parsed) - known_top_level):
+        warnings.append(
+            f"policy_config_unknown_field: ignoring unknown {CONFIG_FILENAME} key {key!r}"
+        )
+
     if "ignore_paths" in parsed:
         ignore_paths = _parse_ignore_paths(parsed["ignore_paths"], warnings)
     if "max_inline_comments" in parsed:
@@ -352,8 +376,14 @@ def _decode_utf8_bounded(raw: bytes, max_bytes: int) -> tuple[str, bool]:
             if len(sliced) - (end - 1) < expected:
                 sliced = sliced[: end - 1]
     text = sliced.decode("utf-8", errors="replace")
-    while len(text.encode("utf-8")) > max_bytes and text:
-        text = text[:-1]
+    encoded_len = len(text.encode("utf-8"))
+    if encoded_len > max_bytes:
+        truncated = True
+        cut = len(text)
+        while cut > 0 and encoded_len > max_bytes:
+            cut -= 1
+            encoded_len -= len(text[cut].encode("utf-8"))
+        text = text[:cut]
     return text, truncated
 
 
