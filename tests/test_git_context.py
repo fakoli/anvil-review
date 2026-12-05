@@ -5,12 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from anvil_review.git_context import (
     DiffContext,
     collect_delta,
     collect_diff_context,
     is_generated_or_lockfile,
     parse_unified_diff,
+    resolve_ref,
 )
 
 
@@ -249,7 +252,7 @@ def test_hunk_mapping_for_added_modified_deleted_renamed_binary_and_spaces(
     assert space_fd.left_commentable_lines == {2}
 
 
-def test_parse_unified_diff_quoted_octal_paths() -> None:
+def test_parse_unified_diff_quoted_octal_and_zero_count_hunks() -> None:
     sample = (
         'diff --git "a/dir/caf\\303\\251.py" "b/dir/caf\\303\\251.py"\n'
         "index 1111111..2222222 100644\n"
@@ -258,12 +261,35 @@ def test_parse_unified_diff_quoted_octal_paths() -> None:
         "@@ -1 +1 @@\n"
         "-x = 1\n"
         "+x = 2\n"
+        'diff --git "a/bad\\400\\777.py" "b/bad\\400\\777.py"\n'
+        "index 1111111..2222222 100644\n"
+        '--- "a/bad\\400\\777.py"\n'
+        '+++ "b/bad\\400\\777.py"\n'
+        "@@ -3,0 +3,2 @@\n"
+        "+a = 1\n"
+        "+b = 2\n"
+        "@@ -10,2 +11,0 @@\n"
+        "-old1 = 1\n"
+        "-old2 = 2\n"
     )
     parsed = parse_unified_diff(sample)
-    assert len(parsed) == 1
+    assert len(parsed) == 2
     assert parsed[0].path == "dir/café.py"
     assert parsed[0].right_commentable_lines == {1}
     assert parsed[0].left_commentable_lines == {1}
+
+    # Out-of-range octal escapes (\400, \777) must not raise ValueError
+    assert parsed[1].path == "bad\\400\\777.py"
+    assert parsed[1].hunks[0].old_count == 0
+    assert parsed[1].hunks[0].new_count == 2
+    assert parsed[1].hunks[0].right_lines == {3, 4}
+    assert parsed[1].hunks[0].left_lines == set()
+    assert parsed[1].hunks[1].old_count == 2
+    assert parsed[1].hunks[1].new_count == 0
+    assert parsed[1].hunks[1].right_lines == set()
+    assert parsed[1].hunks[1].left_lines == {10, 11}
+    assert parsed[1].right_commentable_lines == {3, 4}
+    assert parsed[1].left_commentable_lines == {10, 11}
 
 
 def test_file_aware_budget_prioritizes_sources_and_never_cuts_mid_hunk(
@@ -383,3 +409,53 @@ def test_force_push_safe_delta_direct_rebased_and_missing(tmp_path: Path) -> Non
     stat, diff = collect_delta(repo, missing_sha, "HEAD")
     assert stat == ""
     assert "rebased_fallback" in diff
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "",
+        "--revs-only",
+        "--show-toplevel",
+        "--output=/tmp/injected",
+        "-n",
+        "main --stat",
+        "main\n--flag",
+        "main\x00evil",
+    ],
+)
+def test_rejects_option_injection_and_malformed_refs(
+    tmp_path: Path, bad_ref: str
+) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-m", "init")
+
+    with pytest.raises(ValueError):
+        resolve_ref(repo, bad_ref)
+
+    with pytest.raises(ValueError):
+        collect_delta(repo, bad_ref, "HEAD")
+
+    with pytest.raises(ValueError):
+        collect_delta(repo, "HEAD", bad_ref)
+
+    with pytest.raises(ValueError):
+        collect_diff_context(repo, bad_ref, "HEAD")
+
+    with pytest.raises(ValueError):
+        collect_diff_context(repo, "HEAD", bad_ref)
+
+    with pytest.raises(ValueError):
+        collect_diff_context(repo, "HEAD", "HEAD", prev_head=bad_ref)
+
+
+def test_rejects_worktree_as_base_ref(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-m", "init")
+
+    with pytest.raises(ValueError):
+        collect_diff_context(repo, "WORKTREE", "HEAD")

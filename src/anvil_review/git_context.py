@@ -182,9 +182,11 @@ def _unquote_git_path(token: str) -> str:
                 i += 2
                 continue
             if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
-                buf.append(int(inner[i + 1 : i + 4], 8))
-                i += 4
-                continue
+                byte_val = int(inner[i + 1 : i + 4], 8)
+                if byte_val <= 0xFF:
+                    buf.append(byte_val)
+                    i += 4
+                    continue
         buf.extend(ch.encode("utf-8"))
         i += 1
     return buf.decode("utf-8", errors="replace")
@@ -501,8 +503,23 @@ def _budget_diff_text(
     return body, omitted_files, truncated_files
 
 
+def _validate_git_ref(ref: str, *, allow_worktree: bool = False) -> str:
+    """Reject empty, whitespace/control-char, or option-like git refs."""
+    if not isinstance(ref, str) or not ref:
+        raise ValueError("Git ref must be a non-empty string")
+    if ref.startswith("-"):
+        raise ValueError(f"Git ref must not start with '-': {ref!r}")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref):
+        raise ValueError(
+            f"Git ref must not contain whitespace or control characters: {ref!r}"
+        )
+    if ref == "WORKTREE" and not allow_worktree:
+        raise ValueError("'WORKTREE' is not valid in this git ref position")
+    return ref
+
+
 def _compute_merge_base(repo_path: Path, base_sha: str, target_ref: str) -> str:
-    proc = _git_run(repo_path, ["merge-base", base_sha, target_ref])
+    proc = _git_run(repo_path, ["merge-base", "--end-of-options", base_sha, target_ref])
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
     return base_sha
@@ -510,10 +527,13 @@ def _compute_merge_base(repo_path: Path, base_sha: str, target_ref: str) -> str:
 
 def resolve_ref(repo: str | Path, ref: str) -> str:
     """Resolve a git ref to its full commit SHA, or return ``WORKTREE``."""
+    _validate_git_ref(ref, allow_worktree=True)
     repo_path = Path(repo).resolve()
     if ref == "WORKTREE":
         return "WORKTREE"
-    return _git(repo_path, ["rev-parse", ref]).strip()
+    return _git(
+        repo_path, ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"]
+    ).strip()
 
 
 def _truncate_lines(text: str, max_chars: int, label: str) -> str:
@@ -539,19 +559,32 @@ def _collect_delta_detail(
     *,
     max_chars: int = MAX_DIFF_CHARS,
 ) -> tuple[str, str, str]:
+    _validate_git_ref(prev_head, allow_worktree=True)
+    _validate_git_ref(head, allow_worktree=True)
     target_ref = "HEAD" if head == "WORKTREE" else head
 
-    exists_proc = _git_run(repo_path, ["cat-file", "-e", f"{prev_head}^{{commit}}"])
+    exists_proc = _git_run(
+        repo_path, ["cat-file", "-e", "--end-of-options", f"{prev_head}^{{commit}}"]
+    )
     if exists_proc.returncode == 0:
         anc_proc = _git_run(
-            repo_path, ["merge-base", "--is-ancestor", prev_head, target_ref]
+            repo_path,
+            ["merge-base", "--is-ancestor", "--end-of-options", prev_head, target_ref],
         )
         if anc_proc.returncode == 0:
             delta_args = [prev_head] if head == "WORKTREE" else [f"{prev_head}..{target_ref}"]
-            stat = _git(repo_path, ["diff", "--stat", "-M", *delta_args])
+            stat = _git(repo_path, ["diff", "--stat", "-M", "--end-of-options", *delta_args, "--"])
             raw = _git(
                 repo_path,
-                ["diff", "-M", "--src-prefix=a/", "--dst-prefix=b/", *delta_args],
+                [
+                    "diff",
+                    "-M",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--end-of-options",
+                    *delta_args,
+                    "--",
+                ],
             )
             parsed = parse_unified_diff(raw)
             budgeted, _, _ = _budget_diff_text(parsed, max_chars=max_chars)
@@ -560,7 +593,12 @@ def _collect_delta_detail(
         # Commit exists but is not an ancestor (rebased / force-pushed / amended).
         range_proc = _git_run(
             repo_path,
-            ["range-diff", "--no-color", f"{prev_head}...{target_ref}"],
+            [
+                "range-diff",
+                "--no-color",
+                "--end-of-options",
+                f"{prev_head}...{target_ref}",
+            ],
         )
         notice = (
             f"[rebased_fallback: prior head {prev_head} is not an ancestor of "
@@ -597,6 +635,8 @@ def collect_delta(
     max_chars: int = MAX_DIFF_CHARS,
 ) -> tuple[str, str]:
     """Collect ``--stat`` and force-push-safe diff between two commits for Round 2+."""
+    _validate_git_ref(prev_head, allow_worktree=True)
+    _validate_git_ref(head, allow_worktree=True)
     repo_path = Path(repo).resolve()
     stat, delta_diff, _ = _collect_delta_detail(
         repo_path, prev_head, head, max_chars=max_chars
@@ -614,6 +654,10 @@ def collect_diff_context(
     function_context: bool = False,
 ) -> DiffContext:
     """Gather read-only merge-base git diff context between ``base`` and ``head``."""
+    _validate_git_ref(base, allow_worktree=False)
+    _validate_git_ref(head, allow_worktree=True)
+    if prev_head is not None:
+        _validate_git_ref(prev_head, allow_worktree=True)
     repo_path = Path(repo).resolve()
     base_sha = resolve_ref(repo_path, base)
     head_sha = resolve_ref(repo_path, head)
@@ -627,22 +671,31 @@ def collect_diff_context(
         diff_args = [f"{merge_base_sha}..{head_sha}"]
         log_range = f"{merge_base_sha}..{head_sha}"
 
-    names_proc = _git_run(repo_path, ["diff", "--name-only", "-M", "-z", *diff_args])
+    names_proc = _git_run(
+        repo_path, ["diff", "--name-only", "-M", "-z", "--end-of-options", *diff_args, "--"]
+    )
     if names_proc.returncode == 0:
         changed_files = [item for item in names_proc.stdout.split("\0") if item]
     else:
-        names_raw = _git(repo_path, ["diff", "--name-only", "-M", *diff_args])
+        names_raw = _git(
+            repo_path, ["diff", "--name-only", "-M", "--end-of-options", *diff_args, "--"]
+        )
         changed_files = [line for line in names_raw.splitlines() if line.strip()]
 
-    diff_stat = _git(repo_path, ["diff", "--stat", "-M", *diff_args])
+    diff_stat = _git(
+        repo_path, ["diff", "--stat", "-M", "--end-of-options", *diff_args, "--"]
+    )
 
-    log_proc = _git_run(repo_path, ["log", "--oneline", "--no-decorate", log_range])
+    log_proc = _git_run(
+        repo_path,
+        ["log", "--oneline", "--no-decorate", "--end-of-options", log_range, "--"],
+    )
     commit_log = log_proc.stdout.strip("\n") if log_proc.returncode == 0 else ""
 
     diff_cmd = ["diff", "-M", "--src-prefix=a/", "--dst-prefix=b/"]
     if function_context:
         diff_cmd.append("-W")
-    diff_cmd.extend(diff_args)
+    diff_cmd.extend(["--end-of-options", *diff_args, "--"])
     raw_diff = _git(repo_path, diff_cmd)
 
     file_diffs = parse_unified_diff(raw_diff)
@@ -653,7 +706,7 @@ def collect_diff_context(
     delta_stat: str | None = None
     delta_diff: str | None = None
     delta_mode = "none"
-    if prev_head and prev_head != head_sha:
+    if prev_head is not None and prev_head != head_sha:
         delta_stat, delta_diff, delta_mode = _collect_delta_detail(
             repo_path, prev_head, head, max_chars=max_chars
         )
