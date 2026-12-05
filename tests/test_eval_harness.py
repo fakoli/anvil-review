@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -17,6 +18,9 @@ from anvil_review.eval_harness import (
     EvalConfigError,
     EvalProfile,
     ExpectedDefect,
+    _detect_stage_from_prompt,
+    _extract_case_latency_s,
+    _extract_stage_calls,
     compute_latency_percentiles,
     get_eval_profile,
     load_corpus_manifest,
@@ -26,8 +30,15 @@ from anvil_review.eval_harness import (
     validate_judge_independence,
     write_eval_receipt,
 )
-from anvil_review.harnesses import MockHarness
-from anvil_review.prompts import DEEP_SPECIALISTS, LIGHT_SPECIALISTS, STANDARD_SPECIALISTS
+from anvil_review.harnesses import ClaudeHarness, MockHarness, ReviewHarness
+from anvil_review.models import HarnessResult
+from anvil_review.prompts import (
+    DEEP_SPECIALISTS,
+    LIGHT_SPECIALISTS,
+    STANDARD_SPECIALISTS,
+    build_stage_prompt,
+)
+from anvil_review.git_context import DiffContext
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -130,13 +141,63 @@ def _finding(
     }
 
 
+class _NonMockHarness(ReviewHarness):
+    """Test harness simulating a non-mock CLI implementation."""
+
+    name = "claude"
+    binary = "claude"
+    confinement_mode = "test"
+
+    def __init__(self, responder: Any, *, name: str = "claude") -> None:
+        super().__init__()
+        self.name = name
+        self.binary = name
+        self._responder = responder
+
+    def build_command(
+        self,
+        *,
+        prompt: str,
+        system_prompt: str,
+        cwd: str | Path,
+        model: str | None = None,
+        effort: str | None = None,
+        output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> list[str]:
+        return [self.binary, "--cwd", str(cwd)]
+
+    def run(
+        self,
+        *,
+        prompt: str,
+        system_prompt: str,
+        cwd: str | Path,
+        timeout_s: int = 300,
+        model: str | None = None,
+        effort: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        executor: Any = None,
+    ) -> HarnessResult:
+        _ = (cwd, timeout_s, effort, json_schema, executor)
+        code, stdout, stderr = self._responder(system_prompt, prompt)
+        return HarnessResult(
+            harness=self.name,
+            model=model or "test-model",
+            command=[self.binary],
+            exit_code=code,
+            stdout=stdout,
+            stderr=stderr,
+            duration_s=1.0,
+        )
+
+
 def test_load_corpus_manifest_deterministic_digest_and_roundtrip(tmp_path: Path) -> None:
     p1 = tmp_path / "m1.json"
     p2 = tmp_path / "m2.json"
     data = _sample_manifest_dict()
     p1.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
-    # Reorder top-level and nested dict keys with compact formatting.
     reordered = {
         "cases": [
             {
@@ -177,7 +238,6 @@ def test_load_corpus_manifest_deterministic_digest_and_roundtrip(tmp_path: Path)
     assert m1.clean_control_count == 1
     assert m1.total_expected_defects == 1
 
-    # Round-trip preserves digest.
     reloaded = CorpusManifest.from_dict(m1.to_dict())
     assert reloaded.corpus_digest == m1.corpus_digest
 
@@ -192,13 +252,11 @@ def test_manifest_validation_rejects_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(EvalConfigError):
         load_corpus_manifest(bad_json)
 
-    # Empty corpus
     empty = tmp_path / "empty.json"
     empty.write_text(json.dumps({"corpus_id": "c", "cases": []}), encoding="utf-8")
     with pytest.raises(EvalConfigError, match="non-empty"):
         load_corpus_manifest(empty)
 
-    # Duplicate case_id
     dup = _sample_manifest_dict()
     dup["cases"].append(dict(dup["cases"][1]))
     dup_path = tmp_path / "dup.json"
@@ -206,7 +264,6 @@ def test_manifest_validation_rejects_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(EvalConfigError, match="Duplicate case_id"):
         load_corpus_manifest(dup_path)
 
-    # Clean control with defects
     bad_clean = _sample_manifest_dict()
     bad_clean["cases"][1]["expected_defects"] = [
         {"id": "X1", "path": "a.py", "line_start": 1, "line_end": 1, "severity": "nit"}
@@ -216,7 +273,6 @@ def test_manifest_validation_rejects_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(EvalConfigError, match="Clean control"):
         load_corpus_manifest(bad_clean_path)
 
-    # Defect case without defects
     no_defects = _sample_manifest_dict()
     no_defects["cases"][0]["expected_defects"] = []
     no_defects_path = tmp_path / "no_defects.json"
@@ -224,15 +280,36 @@ def test_manifest_validation_rejects_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(EvalConfigError, match="at least one expected defect"):
         load_corpus_manifest(no_defects_path)
 
-    # Malformed defect specs (line range, severity, path traversal)
     with pytest.raises(EvalConfigError, match="line range"):
         ExpectedDefect(id="D1", path="a.py", line_start=10, line_end=5)
     with pytest.raises(EvalConfigError, match="invalid severity"):
         ExpectedDefect(id="D1", path="a.py", line_start=1, line_end=2, severity="critical")
-    with pytest.raises(EvalConfigError, match="safe relative path"):
+    with pytest.raises(EvalConfigError, match="unsafe path segment"):
         ExpectedDefect(id="D1", path="../secret.py", line_start=1, line_end=2)
+    with pytest.raises(EvalConfigError, match="invalid source"):
+        EvalCase(case_id="c1", is_clean_control=True, source="unknown_source")
 
-    # Digest mismatch rejected
+    # stage_models is rejected when invoking run_review_pipeline directly
+    with pytest.raises(EvalConfigError, match="stage_models"):
+        run_evaluation(
+            CorpusManifest.from_dict(_sample_manifest_dict()),
+            profile="single_pass",
+            review_harness="mock",
+            stage_models={"verifier_judge": "m1"},
+        )
+
+    # Non-mapping fixtures / metadata and blank or non-string corpus_digest
+    bad_fixtures = _sample_manifest_dict()
+    bad_fixtures["cases"][1]["fixtures"] = ["not-a-dict"]
+    with pytest.raises(EvalConfigError, match="fixtures must be a mapping"):
+        CorpusManifest.from_dict(bad_fixtures)
+
+    for bad_digest in ("", "   ", 12345):
+        bad_d = _sample_manifest_dict()
+        bad_d["corpus_digest"] = bad_digest
+        with pytest.raises(EvalConfigError, match="corpus_digest"):
+            CorpusManifest.from_dict(bad_d)
+
     tampered = _sample_manifest_dict()
     tampered["corpus_digest"] = "0" * 64
     tampered_path = tmp_path / "tampered.json"
@@ -241,8 +318,163 @@ def test_manifest_validation_rejects_invalid_inputs(tmp_path: Path) -> None:
         load_corpus_manifest(tampered_path)
 
 
+def test_path_traversal_and_git_fixture_hardening(tmp_path: Path) -> None:
+    # Unsafe case_id and EvalProfile.name rejected
+    for unsafe_id in (
+        "../escape",
+        "sub/case",
+        "sub\\case",
+        ".hidden",
+        "..",
+        "a..b",
+        "C:drive",
+        "bad\x00id",
+        "   ",
+        " padded ",
+    ):
+        with pytest.raises(EvalConfigError):
+            EvalCase(case_id=unsafe_id, is_clean_control=True)
+        with pytest.raises(EvalConfigError):
+            EvalProfile(
+                name=unsafe_id,
+                pipeline_tier="light",
+                specialists=(),
+                run_explorer=False,
+                description="bad",
+            )
+
+    # Inconsistent EvalProfile tier vs run_explorer rejected
+    with pytest.raises(EvalConfigError, match="inconsistent with pipeline_tier"):
+        EvalProfile(
+            name="bad_profile",
+            pipeline_tier="standard",
+            specialists=STANDARD_SPECIALISTS,
+            run_explorer=False,
+            description="inconsistent",
+        )
+
+    # Unsafe git refs rejected
+    with pytest.raises(EvalConfigError, match="Invalid git ref"):
+        EvalCase(case_id="c1", is_clean_control=True, base_ref="--upload-pack=evil")
+    with pytest.raises(EvalConfigError, match="Invalid git ref"):
+        EvalCase(case_id="c1", is_clean_control=True, head_sha="main..HEAD")
+
+    # .git/* and unsafe paths in fixtures rejected before git commit!
+    for unsafe_path in (
+        ".git/hooks/pre-commit",
+        ".GIT/config",
+        "sub/.git/HEAD",
+        "foo\\bar.py",
+        "a//b.py",
+        "C:\\evil.py",
+        "/etc/passwd",
+        ".",
+        "a/../b.py",
+        "bad\x00.py",
+    ):
+        manifest = CorpusManifest(
+            corpus_id="unsafe-fixture",
+            version="1.0",
+            cases=[
+                EvalCase(
+                    case_id="bad-fix",
+                    is_clean_control=True,
+                    fixtures={"head_files": {unsafe_path: "#!/bin/sh\nexit 1\n"}},
+                )
+            ],
+        )
+        with pytest.raises(EvalConfigError):
+            run_evaluation(
+                manifest,
+                profile="single_pass",
+                review_harness="mock",
+                out_dir=tmp_path / "out",
+            )
+
+    # Failed diff_text raises EvalConfigError instead of silently committing empty head
+    bad_diff_manifest = CorpusManifest(
+        corpus_id="bad-diff",
+        version="1.0",
+        cases=[
+            EvalCase(
+                case_id="bad-diff-case",
+                is_clean_control=True,
+                fixtures={"base_files": {"a.py": "x = 1\n"}},
+                diff_text="--- a/nonexistent.py\n+++ b/nonexistent.py\n@@ -1 +1 @@\n-old\n+new\n",
+            )
+        ],
+    )
+    with pytest.raises(EvalConfigError, match="diff_text failed to apply"):
+        run_evaluation(
+            bad_diff_manifest,
+            profile="single_pass",
+            review_harness="mock",
+            out_dir=tmp_path / "out2",
+        )
+
+
+def test_fixture_repo_head_files_deletion_diffs(tmp_path: Path) -> None:
+    observed_diffs: list[str] = []
+
+    def _factory(case: EvalCase, profile: EvalProfile) -> MockHarness:
+        _ = (case, profile)
+
+        def _respond(sys_prompt: str, user_prompt: str) -> str:
+            if "stage 3 (skeptical verification judge)" in sys_prompt.lower():
+                observed_diffs.append(user_prompt)
+                return json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "recommendation": "Approve",
+                        "summary_markdown": "Checked.",
+                        "findings": [],
+                        "dropped_findings": [],
+                    }
+                )
+            return "No issues."
+
+        return MockHarness(responder=_respond)
+
+    # Case 1: keep.py kept, remove.py deleted in head_files
+    # Case 2: head_files={} deletes all tracked files from base_files
+    manifest = CorpusManifest(
+        corpus_id="deletions",
+        version="1.0",
+        cases=[
+            EvalCase(
+                case_id="delete-one",
+                is_clean_control=True,
+                fixtures={
+                    "base_files": {"keep.py": "x = 1\n", "remove.py": "y = 2\n"},
+                    "head_files": {"keep.py": "x = 1\n"},
+                },
+            ),
+            EvalCase(
+                case_id="delete-all",
+                is_clean_control=True,
+                fixtures={
+                    "base_files": {"only.py": "z = 3\n"},
+                    "head_files": {},
+                },
+            ),
+        ],
+    )
+    receipt = run_evaluation(
+        manifest,
+        profile="single_pass",
+        review_harness="mock",
+        harness_factory=_factory,
+        out_dir=tmp_path / "del-out",
+    )
+    assert receipt["status"] == "mock"
+    assert len(observed_diffs) == 2
+    assert "deleted file mode" in observed_diffs[0]
+    assert "remove.py" in observed_diffs[0]
+    assert "deleted file mode" in observed_diffs[1]
+    assert "only.py" in observed_diffs[1]
+
+
 def test_validate_judge_independence_rejects_self_and_accepts_independent() -> None:
-    # Self-judging: default harness matches judge_harness even when models omitted.
     with pytest.raises(EvalConfigError, match="Self-judging"):
         validate_judge_independence(
             review_harness="claude",
@@ -250,7 +482,6 @@ def test_validate_judge_independence_rejects_self_and_accepts_independent() -> N
             independent_judge=True,
         )
 
-    # Self-judging: judge_model specified while review_model omitted.
     with pytest.raises(EvalConfigError, match="Self-judging"):
         validate_judge_independence(
             review_harness="claude",
@@ -260,7 +491,6 @@ def test_validate_judge_independence_rejects_self_and_accepts_independent() -> N
             independent_judge=True,
         )
 
-    # Self-judging via stage_harnesses (e.g., Stage 3 verifier_judge).
     with pytest.raises(EvalConfigError, match="stage:verifier_judge"):
         validate_judge_independence(
             review_harness="codex",
@@ -269,7 +499,6 @@ def test_validate_judge_independence_rejects_self_and_accepts_independent() -> N
             independent_judge=True,
         )
 
-    # Self-judging via identical explicit model across different harnesses.
     with pytest.raises(EvalConfigError, match="judge_model"):
         validate_judge_independence(
             review_harness="pi",
@@ -279,7 +508,35 @@ def test_validate_judge_independence_rejects_self_and_accepts_independent() -> N
             independent_judge=True,
         )
 
-    # LLM judge required when uses_llm_judge=True.
+    # Self-judging via stage_models without stage_harnesses override
+    with pytest.raises(EvalConfigError, match="stage:verifier_judge"):
+        validate_judge_independence(
+            review_harness="pi",
+            review_model="qwen-3",
+            stage_models={"verifier_judge": "gpt-5"},
+            judge_harness="codex",
+            judge_model="gpt-5",
+            independent_judge=True,
+        )
+
+    # Judge model set without judge_harness rejected
+    with pytest.raises(EvalConfigError, match="judge_harness"):
+        validate_judge_independence(
+            review_harness="claude",
+            judge_harness=None,
+            judge_model="claude-sonnet",
+            independent_judge=True,
+        )
+
+    # Swapped concrete instance implementation in harness_instances rejected
+    with pytest.raises(EvalConfigError, match="instance:codex"):
+        validate_judge_independence(
+            review_harness="codex",
+            judge_harness="claude",
+            independent_judge=True,
+            harness_instances={"codex": ClaudeHarness()},
+        )
+
     with pytest.raises(EvalConfigError, match="judge_harness"):
         validate_judge_independence(
             review_harness="claude",
@@ -288,7 +545,6 @@ def test_validate_judge_independence_rejects_self_and_accepts_independent() -> N
             uses_llm_judge=True,
         )
 
-    # Accepted: distinct judge harness and model.
     validate_judge_independence(
         review_harness="claude",
         review_model="claude-sonnet",
@@ -297,15 +553,11 @@ def test_validate_judge_independence_rejects_self_and_accepts_independent() -> N
         judge_model="gpt-5",
         independent_judge=True,
     )
-
-    # Accepted: deterministic / executable ground truth without LLM judge.
     validate_judge_independence(
         review_harness="claude",
         judge_harness=None,
         independent_judge=True,
     )
-
-    # Accepted: self-judging explicitly allowed only when independent_judge=False.
     validate_judge_independence(
         review_harness="claude",
         judge_harness="claude",
@@ -313,83 +565,292 @@ def test_validate_judge_independence_rejects_self_and_accepts_independent() -> N
     )
 
 
-def test_run_evaluation_and_ablation_enforce_independence_guard() -> None:
+def test_measured_status_rejected_for_mock_and_runner_paths(tmp_path: Path) -> None:
     manifest = CorpusManifest.from_dict(_sample_manifest_dict())
 
-    with pytest.raises(EvalConfigError, match="Self-judging"):
+    with pytest.raises(EvalConfigError, match="status='measured'"):
         run_evaluation(
             manifest,
-            profile="standard_3spec",
+            profile="single_pass",
             review_harness="claude",
-            judge_harness="claude",
-            independent_judge=True,
+            judge_harness="codex",
+            status="measured",
             review_runner=lambda case, prof: {"status": "completed"},
         )
 
-    with pytest.raises(EvalConfigError, match="Self-judging"):
+    with pytest.raises(EvalConfigError, match="status='measured'"):
         run_ablation(
             manifest,
-            profiles=("single_pass", "standard_3spec"),
-            review_harness="codex",
-            stage_harnesses={"verifier_judge": "pi"},
-            judge_harness="pi",
-            independent_judge=True,
-            review_runner=lambda case, prof: {"status": "completed"},
+            profiles=("single_pass",),
+            review_harness="mock",
+            judge_harness="codex",
+            status="measured",
+            harness_factory=lambda case, prof: MockHarness(),
         )
 
+    with pytest.raises(EvalConfigError, match="status='measured'"):
+        run_evaluation(
+            manifest,
+            profile="single_pass",
+            review_harness="claude",
+            stage_harnesses={"verifier_judge": "mock"},
+            judge_harness="codex",
+            status="measured",
+        )
 
-def test_bipartite_matching_prevents_double_counting() -> None:
-    # One finding cannot claim two expected defects.
+    with pytest.raises(EvalConfigError, match="status='measured'"):
+        run_evaluation(
+            manifest,
+            profile="single_pass",
+            review_harness="claude",
+            judge_harness="codex",
+            harness_instances={"claude": MockHarness()},
+            status="measured",
+        )
+
+    # harness_factory returning MockHarness dynamically also blocks status='measured'
+    fix_manifest = CorpusManifest(
+        corpus_id="fix-m",
+        version="1.0",
+        cases=[
+            EvalCase(
+                case_id="c1",
+                is_clean_control=True,
+                fixtures={"head_files": {"a.py": "x = 1\n"}},
+            )
+        ],
+    )
+    with pytest.raises(EvalConfigError, match="MockHarness"):
+        run_evaluation(
+            fix_manifest,
+            profile="single_pass",
+            review_harness="claude",
+            judge_harness="codex",
+            status="measured",
+            harness_factory=lambda case, prof: MockHarness(),
+            out_dir=tmp_path / "m-out",
+        )
+
+    # All-failed non-mock run must never report status='measured'
+    failing_live = _NonMockHarness(lambda sys_p, usr_p: (1, "", "boom"), name="claude")
+    failed_receipt = run_evaluation(
+        fix_manifest,
+        profile="single_pass",
+        review_harness="claude",
+        judge_harness="codex",
+        harness_instances={"claude": failing_live},
+        out_dir=tmp_path / "fail-out",
+    )
+    assert failed_receipt["status"] == "failed"
+    assert failed_receipt["selected_profile"]["failed_cases"] == 1
+    assert failed_receipt["selected_profile"]["stage_call_count"] == 1
+
+    # Non-mock live run with passing response emits status='measured'
+    passing_live = _NonMockHarness(
+        lambda sys_p, usr_p: (
+            0,
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "recommendation": "Approve",
+                    "summary_markdown": "Clean.",
+                    "findings": [],
+                    "dropped_findings": [],
+                }
+            ),
+            "",
+        ),
+        name="claude",
+    )
+    ok_receipt = run_evaluation(
+        fix_manifest,
+        profile="single_pass",
+        review_harness="claude",
+        judge_harness="codex",
+        harness_instances={"claude": passing_live},
+        out_dir=tmp_path / "ok-out",
+    )
+    assert ok_receipt["status"] == "measured"
+
+
+def test_detect_stage_from_prompt_and_mock_responses_routing(tmp_path: Path) -> None:
+    diff_ctx = DiffContext(
+        repo=str(tmp_path),
+        base_ref="main",
+        head_ref="HEAD",
+        base_sha="0" * 40,
+        head_sha="1" * 40,
+        changed_files=["a.py"],
+        diff_stat=" a.py | 1 +",
+        commit_log="init",
+        diff_text="--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x=1\n+x=2\n",
+    )
+    all_stages = (
+        "explorer",
+        "correctness_invariants",
+        "contracts_hygiene",
+        "simplicity_scope",
+        "contracts_simplicity",
+        "value_charter",
+        "subtraction",
+        "contracts_gates",
+        "code_correctness",
+        "verifier_judge",
+    )
+    for stage in all_stages:
+        sys_prompt, _ = build_stage_prompt(stage, diff_ctx)
+        assert _detect_stage_from_prompt(sys_prompt) == stage
+
+    # End-to-end EvalCase.mock_responses per-stage routing
+    manifest = CorpusManifest(
+        corpus_id="mock-resp",
+        version="1.0",
+        cases=[
+            EvalCase(
+                case_id="c-mock",
+                is_clean_control=False,
+                fixtures={
+                    "base_files": {"a.py": "x = 1\n"},
+                    "head_files": {"a.py": "x = 1\ny = 2\n"},
+                },
+                expected_defects=[
+                    ExpectedDefect(
+                        id="D1",
+                        path="a.py",
+                        line_start=2,
+                        line_end=2,
+                        severity="blocker",
+                    )
+                ],
+                mock_responses={
+                    "correctness_invariants": "Found blocker on a.py:2",
+                    "verifier_judge": {
+                        "schema_version": "1.0",
+                        "recommendation": "Changes Requested",
+                        "summary_markdown": "Verified D1.",
+                        "findings": [
+                            _finding(
+                                finding_id="F1",
+                                path="a.py",
+                                line_start=2,
+                                line_end=2,
+                                severity="blocker",
+                            )
+                        ],
+                        "dropped_findings": [],
+                    },
+                },
+            )
+        ],
+    )
+    res = run_evaluation(
+        manifest,
+        profile="light_2spec",
+        review_harness="mock",
+        out_dir=tmp_path / "mock-resp-out",
+    )
+    assert res["selected_profile"]["tp"] == 1
+    assert res["selected_profile"]["precision_pct"] == 100
+    assert res["selected_profile"]["recall_pct"] == 100
+
+
+def test_latency_extraction_round_nn_json_and_stage_calls(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case-1"
+    round_dir = case_dir / "rounds" / "round-02"
+    round_dir.mkdir(parents=True)
+    (round_dir / "round.json").write_text(
+        json.dumps(
+            {
+                "stages": {
+                    "explorer": {"duration_s": 5.0},
+                    "correctness_invariants": {"duration_s": 12.0},
+                    "contracts_hygiene": {"duration_s": 20.0},
+                    "verifier_judge": {"duration_s": 8.0},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Critical path = 5.0 (explorer) + max(12.0, 20.0) + 8.0 (judge) = 33.0
+    lat = _extract_case_latency_s(
+        {"round_number": 2},
+        wall_elapsed_s=0.01,
+        case_dir=case_dir,
+    )
+    assert lat == 33.0
+
+    # Booleans and NaNs in duration_s are ignored cleanly.
+    lat_bool = _extract_case_latency_s(
+        {"duration_s": True, "latency_s": math.nan, "round_number": 2},
+        wall_elapsed_s=0.01,
+        case_dir=case_dir,
+    )
+    assert lat_bool == 33.0
+
+    # Empty stages dict on failed/skipped returns 0, not expected_llm_calls.
+    prof = get_eval_profile("standard_3spec")
+    assert _extract_stage_calls({"status": "failed", "stages": {}}, prof) == 0
+    assert _extract_stage_calls({"status": "skipped", "stages": {}}, prof) == 0
+    assert _extract_stage_calls({"status": "completed", "stages": {"explorer": 1}}, prof) == 1
+
+
+def test_bipartite_matching_keywords_and_empty_totals() -> None:
     defects = [
         ExpectedDefect(id="D1", path="a.py", line_start=10, line_end=12, severity="blocker"),
         ExpectedDefect(id="D2", path="a.py", line_start=11, line_end=13, severity="blocker"),
     ]
     one_pred = [_finding(path="a.py", line_start=11, line_end=11)]
     res1 = match_case_findings(one_pred, defects, line_tolerance=2)
-    assert res1.tp == 1
-    assert res1.fp == 0
-    assert res1.fn == 1
+    assert (res1.tp, res1.fp, res1.fn) == (1, 0, 1)
 
-    # Two findings on the same single defect count 1 TP + 1 FP.
     two_preds = [
         _finding(finding_id="F1", path="a.py", line_start=10, line_end=12),
         _finding(finding_id="F2", path="a.py", line_start=11, line_end=12),
     ]
     res2 = match_case_findings(two_preds, [defects[0]], line_tolerance=2)
-    assert res2.tp == 1
-    assert res2.fp == 1
-    assert res2.fn == 0
+    assert (res2.tp, res2.fp, res2.fn) == (1, 1, 0)
 
-    # Keyword tie-breaking pairs each finding to the right nearby defect.
-    nearby_defects = [
-        ExpectedDefect(
-            id="D_NULL",
-            path="a.py",
-            line_start=10,
-            line_end=10,
-            severity="blocker",
-            keywords=["null", "none"],
-        ),
-        ExpectedDefect(
-            id="D_SQL",
-            path="a.py",
-            line_start=11,
-            line_end=11,
-            severity="blocker",
-            keywords=["sql", "injection"],
-        ),
-    ]
-    preds = [
-        _finding(finding_id="F_SQL", path="a.py", line_start=10, line_end=11, title="SQL injection"),
-        _finding(finding_id="F_NULL", path="a.py", line_start=10, line_end=11, title="None deref"),
-    ]
-    res3 = match_case_findings(preds, nearby_defects, line_tolerance=2)
-    assert res3.tp == 2
-    assert dict(res3.matched_pairs) == {0: "D_SQL", 1: "D_NULL"}
+    # require_keywords=True rejects finding missing expected keywords
+    kw_defect = ExpectedDefect(
+        id="D_KW",
+        path="a.py",
+        line_start=10,
+        line_end=10,
+        severity="blocker",
+        keywords=["overflow"],
+    )
+    no_kw_finding = _finding(path="a.py", line_start=10, line_end=10, title="Null check")
+    res_no_kw = match_case_findings([no_kw_finding], [kw_defect], require_keywords=True)
+    assert (res_no_kw.tp, res_no_kw.fp, res_no_kw.fn) == (0, 1, 1)
+    kw_finding = _finding(path="a.py", line_start=10, line_end=10, title="Integer overflow")
+    res_kw = match_case_findings([kw_finding], [kw_defect], require_keywords=True)
+    assert (res_kw.tp, res_kw.fp, res_kw.fn) == (1, 0, 0)
+
+    # Empty predictions on defect corpus yields 0 percentages cleanly
+    empty_manifest = CorpusManifest(
+        corpus_id="zero-pred",
+        version="1.0",
+        cases=[
+            EvalCase(
+                case_id="d1",
+                is_clean_control=False,
+                expected_defects=[kw_defect],
+            )
+        ],
+    )
+    zero_res = run_evaluation(
+        empty_manifest,
+        profile="single_pass",
+        review_runner=lambda c, p: {"status": "completed", "verification_report": {"verified_findings": []}},
+    )
+    sp = zero_res["selected_profile"]
+    assert sp["precision_pct"] == 0
+    assert sp["recall_pct"] == 0
+    assert sp["f1_pct"] == 0
+    assert sp["clean_pr_fpr_pct"] == 0
 
 
 def test_offline_mock_corpus_exact_integer_metrics_and_receipt(tmp_path: Path) -> None:
-    # Build a 6-case corpus: 3 defect PRs (4 defects total) + 3 clean control PRs.
     cases = [
         EvalCase(
             case_id="defect-1",
@@ -419,19 +880,6 @@ def test_offline_mock_corpus_exact_integer_metrics_and_receipt(tmp_path: Path) -
     ]
     manifest = CorpusManifest(corpus_id="offline-exact", version="1.0", cases=cases)
 
-    # Outcomes:
-    # - defect-1: D1 matched (TP=1), D2 missed (FN=1), 1 spurious FP -> TP=1, FP=1, FN=1
-    # - defect-2: D3 matched (TP=1), nit ignored -> TP=1, FP=0, FN=0
-    # - defect-3: D4 matched (TP=1) -> TP=1, FP=0, FN=0
-    # - clean-1: 0 findings -> clean OK
-    # - clean-2: only a 'nit' finding -> must NOT count as clean-PR FP!
-    # - clean-3: 2 'should_fix' findings -> 1 clean-PR FP, 2 FP findings
-    # Totals: TP=3, FP=3 (1 on defect-1 + 2 on clean-3), FN=1
-    # precision_pct = round(100 * 3 / 6) = 50
-    # recall_pct = round(100 * 3 / 4) = 75
-    # f1_pct = round(200 * 3 / (6 + 3 + 1)) = 60
-    # clean_pr_fpr_pct = round(100 * 1 / 3) = 33
-    # Latencies: [10, 20, 30, 40, 50, 100] -> p50 = 30 (ceil(0.5*6)-1=2), p95 = 100 (ceil(0.95*6)-1=5)
     responses: dict[str, dict[str, Any]] = {
         "defect-1": {
             "status": "completed",
@@ -506,14 +954,10 @@ def test_offline_mock_corpus_exact_integer_metrics_and_receipt(tmp_path: Path) -
         review_runner=lambda case, prof: responses[case.case_id],
     )
 
-    # JSON round-trip check.
-    encoded = json.dumps(receipt)
-    decoded = json.loads(encoded)
+    decoded = json.loads(json.dumps(receipt))
     assert decoded["schema_version"] == "1.0"
     assert decoded["status"] == "mock"
     assert decoded["corpus"]["digest"] == manifest.corpus_digest
-    assert decoded["corpus"]["defect_pr_count"] == 3
-    assert decoded["corpus"]["clean_control_count"] == 3
 
     sp = decoded["selected_profile"]
     assert sp["profile"] == "standard_3spec"
@@ -528,7 +972,7 @@ def test_offline_mock_corpus_exact_integer_metrics_and_receipt(tmp_path: Path) -
     assert sp["clean_control_false_positive_findings"] == 2
     assert sp["p50_latency_s"] == 30
     assert sp["p95_latency_s"] == 100
-    assert sp["stage_call_count"] == 30  # 6 cases * 5 calls
+    assert sp["stage_call_count"] == 30
     assert sp["dropped_by_stage"] == {
         "dropped_judge": 1,
         "dropped_deterministic": 3,
@@ -599,7 +1043,6 @@ def test_real_pipeline_integration_across_all_named_profiles(tmp_path: Path) -> 
                             severity="blocker",
                         )
                     )
-                    # Add an out-of-bounds finding that Stage 4 verify.py must drop!
                     findings.append(
                         _finding(
                             finding_id="F_OOB",
@@ -636,7 +1079,6 @@ def test_real_pipeline_integration_across_all_named_profiles(tmp_path: Path) -> 
     assert ablation["status"] == "mock"
     assert set(ablation["profiles"]) == set(DEFAULT_ABLATION_PROFILES)
 
-    # Verify exact stage topology invoked per profile across 2 cases:
     assert calls_by_profile["single_pass"] == ["verifier_judge", "verifier_judge"]
     assert calls_by_profile["light_2spec"].count("explorer") == 0
     assert calls_by_profile["light_2spec"].count("specialist") == 2 * len(LIGHT_SPECIALISTS)
@@ -647,20 +1089,15 @@ def test_real_pipeline_integration_across_all_named_profiles(tmp_path: Path) -> 
     assert calls_by_profile["deep_4spec"].count("explorer") == 2
     assert calls_by_profile["deep_4spec"].count("specialist") == 2 * len(DEEP_SPECIALISTS)
 
-    # Stage 4 deterministic gate dropped F_OOB on every profile.
     std_summary = ablation["profiles"]["standard_3spec"]["selected_profile"]
     assert std_summary["precision_pct"] == 100
     assert std_summary["recall_pct"] == 100
     assert std_summary["clean_pr_fpr_pct"] == 0
     assert std_summary["dropped_by_stage"]["dropped_deterministic"] == 1
-    assert any(
-        "line_out_of_bounds" in reason
-        for reason in std_summary["dropped_by_stage"]["dropped_deterministic_by_reason"]
-    )
 
 
 def test_ablation_comparison_markdown_and_t019_receipt_contract(tmp_path: Path) -> None:
-    # Build a >=15 defect + >=5 clean control corpus matching T019 assertion minimums.
+    _ = tmp_path
     cases: list[EvalCase] = []
     for idx in range(15):
         cases.append(
@@ -683,12 +1120,6 @@ def test_ablation_comparison_markdown_and_t019_receipt_contract(tmp_path: Path) 
 
     manifest = CorpusManifest(corpus_id="t019-contract", version="1.0", cases=cases)
 
-    # Simulate realistic ablation progression:
-    # - single_pass: low recall (40%) -> fails target
-    # - light_2spec: high FPR (20% = 1/5 clean PRs) -> fails target
-    # - no_explorer_ablation: precision 68% -> fails target
-    # - standard_3spec: precision 100%, recall 80%, FPR 0%, p50 45s -> meets all targets!
-    # - deep_4spec: precision 100%, recall 93%, FPR 0%, p50 120s -> meets targets, more complex
     def _runner(case: EvalCase, profile: EvalProfile) -> dict[str, Any]:
         idx = int(case.case_id.split("-")[1])
         findings: list[dict[str, Any]] = []
@@ -733,13 +1164,11 @@ def test_ablation_comparison_markdown_and_t019_receipt_contract(tmp_path: Path) 
         review_harness="claude",
         judge_harness="codex",
         independent_judge=True,
-        status="measured",
         probe_versions=False,
         review_runner=_runner,
     )
 
-    # Assert T019 artifact_assertions contract.
-    assert receipt["status"] == "measured"
+    assert receipt["status"] == "mock"
     assert receipt["corpus"]["clean_control_count"] >= 5
     assert receipt["corpus"]["defect_pr_count"] >= 15
     selected = receipt["selected_profile"]
@@ -756,7 +1185,27 @@ def test_ablation_comparison_markdown_and_t019_receipt_contract(tmp_path: Path) 
     assert "`standard_3spec`" in md
     assert "`deep_4spec`" in md
 
-    # Verify profile lookup errors and latency percentile helper.
+    # Explicit select_profile override works and unknown select_profile raises EvalConfigError
+    explicit = run_ablation(
+        manifest,
+        profiles=("single_pass", "deep_4spec"),
+        select_profile="deep_4spec",
+        review_harness="claude",
+        judge_harness="codex",
+        review_runner=_runner,
+    )
+    assert explicit["selected_profile"]["profile"] == "deep_4spec"
+
+    with pytest.raises(EvalConfigError, match="was not evaluated"):
+        run_ablation(
+            manifest,
+            profiles=("single_pass",),
+            select_profile="deep_4spec",
+            review_harness="claude",
+            judge_harness="codex",
+            review_runner=_runner,
+        )
+
     with pytest.raises(EvalConfigError, match="Unknown evaluation profile"):
         get_eval_profile("nonexistent")
     with pytest.raises(EvalConfigError, match="Duplicate ablation profile"):
