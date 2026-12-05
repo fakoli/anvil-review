@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import threading
@@ -56,11 +57,25 @@ def _init_git_repo(repo: Path) -> tuple[str, str]:
     return sha1, sha2
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def test_sandbox_config_validation_and_factory() -> None:
     with pytest.raises(SandboxError):
         SandboxConfig(backend="docker")
     with pytest.raises(SandboxError):
         SandboxConfig(workspace_dir="relative/path")
+    with pytest.raises(SandboxError, match="cannot combine 'template'"):
+        SandboxConfig(backend="openshell", template="review-base", cpu="2")
+    with pytest.raises(SandboxError, match="cannot combine 'template'"):
+        SandboxConfig(backend="openshell", template="review-base", memory="4Gi")
 
     assert isinstance(create_executor(SandboxConfig(backend="local")), LocalExecutor)
     assert isinstance(create_executor(SandboxConfig(backend="openshell")), OpenShellExecutor)
@@ -113,6 +128,19 @@ def test_local_executor_process_group_stdin_and_allowlisted_env(
     assert payload["has_path"] is True
 
 
+def test_local_executor_permission_and_invalid_launch_errors(tmp_path: Path) -> None:
+    executor = LocalExecutor()
+    non_exec = tmp_path / "script.sh"
+    non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+
+    perm_receipt = executor.execute([str(non_exec)], cwd=tmp_path)
+    assert perm_receipt.exit_code == 126
+
+    with pytest.raises(SandboxError, match="Failed to launch"):
+        executor.execute(["bad\x00cmd"], cwd=tmp_path)
+
+
 def test_local_executor_timeout_kills_process_group(tmp_path: Path) -> None:
     executor = LocalExecutor(grace_period_s=0.1)
     receipt = executor.execute(
@@ -125,6 +153,30 @@ def test_local_executor_timeout_kills_process_group(tmp_path: Path) -> None:
     assert receipt.custody_verified is True
     assert receipt.teardown_status == "timed_out"
     assert "timed out" in receipt.stderr.lower()
+
+
+def test_local_executor_kills_child_outliving_leader_holding_pipes(tmp_path: Path) -> None:
+    executor = LocalExecutor(grace_period_s=0.1)
+    child_pid_file = tmp_path / "child.pid"
+    child_code = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    leader_code = (
+        "import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}], stdout=sys.stdout, stderr=sys.stderr); "
+        "sys.exit(0)"
+    )
+
+    receipt = executor.execute([sys.executable, "-c", leader_code], cwd=tmp_path, timeout_s=1)
+    assert receipt.exit_code == 124
+    assert receipt.custody_verified is True
+    assert receipt.teardown_status == "timed_out"
+
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    time.sleep(0.05)
+    assert _pid_alive(child_pid) is False
 
 
 def test_local_executor_cancel_escalates_sigterm_to_sigkill(tmp_path: Path) -> None:
@@ -186,7 +238,6 @@ def test_openshell_fails_closed_when_binary_or_gateway_or_policy_missing(tmp_pat
     repo = tmp_path / "repo"
     _init_git_repo(repo)
 
-    # 1. Missing binary never falls back to local execution.
     exec_no_bin = OpenShellExecutor(
         SandboxConfig(backend="openshell", openshell_binary="nonexistent-openshell"),
         which=lambda _: None,
@@ -194,7 +245,6 @@ def test_openshell_fails_closed_when_binary_or_gateway_or_policy_missing(tmp_pat
     with pytest.raises(SandboxError, match="not found on PATH"):
         exec_no_bin.execute(["echo", "hi"], cwd=repo)
 
-    # 2. Gateway status check failure fails closed.
     calls: list[list[str]] = []
 
     def fail_gateway(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
@@ -211,11 +261,18 @@ def test_openshell_fails_closed_when_binary_or_gateway_or_policy_missing(tmp_pat
     assert calls[0][:4] == ["openshell", "status", "-o", "json"]
     assert "--gateway" in calls[0]
 
-    # 3. Missing policy file fails closed.
+    exec_disconnected = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=lambda cmd, **kw: (0, '{"status": "disconnected"}', ""),
+    )
+    with pytest.raises(SandboxError, match="not connected"):
+        exec_disconnected.execute(["echo", "hi"], cwd=repo)
+
     exec_bad_policy = OpenShellExecutor(
         SandboxConfig(backend="openshell", policy_path=str(tmp_path / "missing-policy.yaml")),
         which=lambda b: f"/usr/bin/{b}",
-        runner=lambda cmd, **kw: (0, "{}", ""),
+        runner=lambda cmd, **kw: (0, '{"status": "connected"}', ""),
     )
     with pytest.raises(SandboxError, match="policy file does not exist"):
         exec_bad_policy.execute(["echo", "hi"], cwd=repo)
@@ -223,9 +280,22 @@ def test_openshell_fails_closed_when_binary_or_gateway_or_policy_missing(tmp_pat
 
 @pytest.mark.parametrize(
     "bad_name",
-    ["default", "main", "prod", "production", "durable", "shared", "my-prod-box", "team_shared"],
+    [
+        "default",
+        "main",
+        "prod",
+        "production",
+        "durable",
+        "shared",
+        "my-prod-box",
+        "team_shared",
+        "Anvil-Rev-1",
+        " anvil-rev-1 ",
+    ],
 )
-def test_openshell_refuses_protected_sandbox_names(bad_name: str, tmp_path: Path) -> None:
+def test_openshell_refuses_protected_or_unnormalized_sandbox_names(
+    bad_name: str, tmp_path: Path
+) -> None:
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     with pytest.raises(SandboxError):
@@ -233,8 +303,36 @@ def test_openshell_refuses_protected_sandbox_names(bad_name: str, tmp_path: Path
             SandboxConfig(backend="openshell"),
             sandbox_name=bad_name,
             which=lambda b: f"/usr/bin/{b}",
-            runner=lambda cmd, **kw: (0, "{}", ""),
+            runner=lambda cmd, **kw: (0, '{"status": "connected"}', ""),
         )
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {"OPENAI_API_KEY": "sk-123"},
+        {"GITHUB_TOKEN": "ghp_123"},
+        {"MY_SECRET": "abc"},
+        {"DB_PASSWORD": "pw"},
+        {"CLOUD_CREDENTIAL": "cred"},
+        {"authorization": "Bearer x"},
+        {"--flag-inject": "1"},
+        {"BAD\x00KEY": "1"},
+        {"SAFE": "line1\nline2"},
+    ],
+)
+def test_openshell_rejects_secret_and_malformed_env_vars(
+    bad_env: dict[str, str], tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    executor = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=lambda cmd, **kw: (0, '{"status": "connected"}', ""),
+    )
+    with pytest.raises(SandboxError):
+        executor.execute(["echo", "hi"], cwd=repo, env=bad_env)
 
 
 def test_openshell_stages_clean_git_archive_and_preserves_confinement_flags(
@@ -258,7 +356,7 @@ def test_openshell_stages_clean_git_archive_and_preserves_confinement_flags(
         recorded.append({"cmd": list(cmd), "cwd": cwd, "stdin": stdin_text, "timeout_s": timeout_s})
         sub = cmd[1:3]
         if cmd[1] == "status":
-            return (0, '{"status":"ready"}', "")
+            return (0, '{"status":"connected"}', "")
         if sub == ["sandbox", "create"]:
             return (0, "", "")
         if sub == ["sandbox", "upload"]:
@@ -281,7 +379,6 @@ def test_openshell_stages_clean_git_archive_and_preserves_confinement_flags(
     cfg = SandboxConfig(
         backend="openshell",
         gateway="gw-local",
-        template="review-base",
         policy_path=str(policy),
         providers=("anthropic-ro", "openai-ro"),
         cpu="2",
@@ -323,21 +420,33 @@ def test_openshell_stages_clean_git_archive_and_preserves_confinement_flags(
     assert receipt.staged_archive_sha256 is not None
     assert len(receipt.staged_archive_sha256) == 64
 
-    # Verify clean git-archive snapshot at sha1 (no .git, no .env, no dirty.txt, v1 content).
     assert staged_snapshot["files"] == ["app.py"]
     assert staged_snapshot["app_py"] == "VALUE = 1\n"
 
-    # Verify exact openshell CLI sequence & flags.
     cmds = [entry["cmd"] for entry in recorded]
     assert cmds[0][:4] == ["openshell", "status", "-o", "json"]
     create_cmd = cmds[1]
-    assert create_cmd[:6] == ["openshell", "sandbox", "create", "--name", receipt.sandbox_name, "--no-tty"]
-    assert "--template" in create_cmd and create_cmd[create_cmd.index("--template") + 1] == "review-base"
+    assert create_cmd[:7] == [
+        "openshell",
+        "sandbox",
+        "create",
+        "--name",
+        receipt.sandbox_name,
+        "--detach",
+        "--no-tty",
+    ]
+    assert "--no-auto-providers" in create_cmd
     assert "--policy" in create_cmd and create_cmd[create_cmd.index("--policy") + 1] == str(policy)
     assert create_cmd.count("--provider") == 2
     assert "--cpu" in create_cmd and create_cmd[create_cmd.index("--cpu") + 1] == "2"
     assert "--memory" in create_cmd and create_cmd[create_cmd.index("--memory") + 1] == "4Gi"
     assert "--gateway" in create_cmd and create_cmd[create_cmd.index("--gateway") + 1] == "gw-local"
+
+    template_cmd = OpenShellExecutor(
+        SandboxConfig(backend="openshell", template="review-base")
+    ).build_create_command("anvil-rev-1234567890ab")
+    assert "--detach" in template_cmd
+    assert template_cmd[template_cmd.index("--template") + 1] == "review-base"
 
     upload_cmd = cmds[2]
     assert upload_cmd[:4] == ["openshell", "sandbox", "upload", "--no-git-ignore"]
@@ -361,18 +470,63 @@ def test_openshell_stages_clean_git_archive_and_preserves_confinement_flags(
     assert cmds[6][:5] == ["openshell", "sandbox", "get", "-o", "json"]
 
 
-def test_openshell_timeout_cancel_and_upload_failure_always_verify_custody(
+def test_openshell_staging_handles_empty_commit_and_rejects_worktree_and_dash_refs(
+    tmp_path: Path,
+) -> None:
+    empty_repo = tmp_path / "empty-repo"
+    empty_repo.mkdir()
+    subprocess.run(["git", "-C", str(empty_repo), "init"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(empty_repo), "config", "user.email", "t@e.test"], check=True)
+    subprocess.run(["git", "-C", str(empty_repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(empty_repo), "commit", "--allow-empty", "-m", "empty"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+    staged_files: list[str] = ["sentinel"]
+
+    def fake_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        if cmd[1:3] == ["sandbox", "upload"]:
+            staged_dir = Path(cmd[-2])
+            staged_files.clear()
+            staged_files.extend(str(p.relative_to(staged_dir)) for p in staged_dir.rglob("*"))
+            return (0, "", "")
+        if cmd[1:3] == ["sandbox", "get"]:
+            return (1, "", "not found")
+        return (0, "", "")
+
+    executor = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=fake_runner,
+    )
+
+    with pytest.raises(SandboxError, match="WORKTREE"):
+        executor.execute(["echo", "hi"], cwd=empty_repo, head_sha="WORKTREE")
+
+    with pytest.raises(SandboxError, match="Invalid git ref"):
+        executor.execute(["echo", "hi"], cwd=empty_repo, head_sha="--output=/tmp/evil")
+
+    receipt = executor.execute(["echo", "hi"], cwd=empty_repo, head_sha="HEAD")
+    assert receipt.exit_code == 0
+    assert receipt.custody_verified is True
+    assert staged_files == []
+
+
+def test_openshell_timeout_cancel_and_failures_always_verify_custody(
     tmp_path: Path,
 ) -> None:
     repo = tmp_path / "repo"
     _init_git_repo(repo)
 
-    # 1. Timeout during exec still runs stop + delete + get.
     seen_timeout_ops: list[tuple[str, ...]] = []
 
     def timeout_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
         if cmd[1] == "status":
-            return (0, "{}", "")
+            return (0, '{"status":"connected"}', "")
         op = (cmd[1], cmd[2])
         seen_timeout_ops.append(op)
         if op == ("sandbox", "exec"):
@@ -399,48 +553,46 @@ def test_openshell_timeout_cancel_and_upload_failure_always_verify_custody(
         ("sandbox", "get"),
     ]
 
-    # 2. Cancel during exec triggers stop + delete + get and records cancelled=True.
-    cancel_token = threading.Event()
-    seen_cancel_ops: list[tuple[str, ...]] = []
+    # Partial create failure also attempts best-effort stop + delete + get.
+    seen_create_fail_ops: list[tuple[str, ...]] = []
 
-    def cancel_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+    def create_fail_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
         if cmd[1] == "status":
-            return (0, "{}", "")
+            return (0, '{"status":"connected"}', "")
         op = (cmd[1], cmd[2])
-        seen_cancel_ops.append(op)
-        if op == ("sandbox", "exec"):
-            cancel_token.set()
-            return (0, "", "")
+        seen_create_fail_ops.append(op)
+        if op == ("sandbox", "create"):
+            return (1, "", "partial failure")
         if op == ("sandbox", "get"):
             return (1, "", "not found")
         return (0, "", "")
 
-    exec_cancel = OpenShellExecutor(
+    exec_cf = OpenShellExecutor(
         SandboxConfig(backend="openshell"),
         which=lambda b: f"/usr/bin/{b}",
-        runner=cancel_runner,
+        runner=create_fail_runner,
     )
-    res_cancel = exec_cancel.execute(["pi", "-p", "--tools", "read"], cwd=repo, cancel_token=cancel_token)
-    assert res_cancel.cancelled is True
-    assert res_cancel.exit_code == 130
-    assert res_cancel.custody_verified is True
-    assert res_cancel.teardown_status == "deleted"
-    assert seen_cancel_ops[-3:] == [
+    with pytest.raises(SandboxError, match="Failed to create"):
+        exec_cf.execute(["echo", "hi"], cwd=repo)
+    assert seen_create_fail_ops == [
+        ("sandbox", "create"),
         ("sandbox", "stop"),
         ("sandbox", "delete"),
         ("sandbox", "get"),
     ]
 
-    # 3. Upload failure after create still executes stop + delete + get before raising.
+    # Upload failure after create still executes stop + delete + get before raising.
     seen_upload_fail_ops: list[tuple[str, ...]] = []
 
     def upload_fail_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
         if cmd[1] == "status":
-            return (0, "{}", "")
+            return (0, '{"status":"connected"}', "")
         op = (cmd[1], cmd[2])
         seen_upload_fail_ops.append(op)
         if op == ("sandbox", "upload"):
             return (1, "", "upload error")
+        if op == ("sandbox", "get"):
+            return (1, "", "not found")
         return (0, "", "")
 
     exec_uf = OpenShellExecutor(
@@ -459,29 +611,140 @@ def test_openshell_timeout_cancel_and_upload_failure_always_verify_custody(
     ]
 
 
-def test_openshell_reports_teardown_failed_when_sandbox_still_running(tmp_path: Path) -> None:
+def test_openshell_fail_closed_custody_verification(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_git_repo(repo)
 
-    def stuck_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+    # 1. Transport error on `get` must NOT report custody_verified=True.
+    def transport_err_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
         if cmd[1] == "status":
-            return (0, "{}", "")
-        op = (cmd[1], cmd[2])
-        if op in {("sandbox", "stop"), ("sandbox", "delete")}:
-            return (1, "", "permission denied")
-        if op == ("sandbox", "get"):
-            return (0, '{"status": "running"}', "")
+            return (0, '{"status":"connected"}', "")
+        if cmd[1:3] == ["sandbox", "get"]:
+            return (1, "", "transport error: dial tcp timeout")
         return (0, "", "")
 
-    executor = OpenShellExecutor(
+    rec_transport = OpenShellExecutor(
         SandboxConfig(backend="openshell"),
         which=lambda b: f"/usr/bin/{b}",
-        runner=stuck_runner,
+        runner=transport_err_runner,
+    ).execute(["echo", "ok"], cwd=repo)
+    assert rec_transport.custody_verified is False
+    assert rec_transport.teardown_status == "teardown_failed"
+
+    # 2. Loose substring "cannot be stopped" must NOT be parsed as stopped.
+    def loose_text_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        if cmd[1:3] == ["sandbox", "get"]:
+            return (0, "error: sandbox cannot be stopped cleanly", "")
+        return (0, "", "")
+
+    rec_loose = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=loose_text_runner,
+    ).execute(["echo", "ok"], cwd=repo)
+    assert rec_loose.custody_verified is False
+    assert rec_loose.teardown_status == "teardown_failed"
+
+
+def test_openshell_real_subprocess_shim_interrupted_by_cancel_still_runs_teardown(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    log_file = tmp_path / "shim.log"
+    exec_marker = tmp_path / "exec.started"
+    upload_marker = tmp_path / "upload.started"
+
+    shim = tmp_path / "openshell"
+    shim.write_text(
+        f"""#!{sys.executable}
+import pathlib, sys, time
+
+log_path = pathlib.Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+
+if args[:1] == ["status"]:
+    print('{{"status": "connected"}}')
+    sys.exit(0)
+if args[:2] == ["sandbox", "create"]:
+    sys.exit(0)
+if args[:2] == ["sandbox", "upload"]:
+    if (pathlib.Path({str(tmp_path)!r}) / "hang_upload").exists():
+        pathlib.Path({str(upload_marker)!r}).write_text("1", encoding="utf-8")
+        time.sleep(30)
+    sys.exit(0)
+if args[:2] == ["sandbox", "exec"]:
+    pathlib.Path({str(exec_marker)!r}).write_text("1", encoding="utf-8")
+    time.sleep(30)
+if args[:2] in (["sandbox", "stop"], ["sandbox", "delete"]):
+    sys.exit(0)
+if args[:2] == ["sandbox", "get"]:
+    print("sandbox not found", file=sys.stderr)
+    sys.exit(1)
+sys.exit(1)
+""",
+        encoding="utf-8",
     )
-    receipt = executor.execute(["echo", "ok"], cwd=repo)
-    assert receipt.exit_code == 0
-    assert receipt.custody_verified is False
-    assert receipt.teardown_status == "teardown_failed"
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+
+    # 1. Interrupt mid-exec via executor.cancel(); teardown must still run on _teardown_tracker.
+    executor_exec = OpenShellExecutor(
+        SandboxConfig(backend="openshell", openshell_binary=str(shim)),
+        which=lambda _: str(shim),
+        grace_period_s=0.1,
+    )
+
+    def _cancel_exec() -> None:
+        deadline = time.monotonic() + 3.0
+        while not exec_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        executor_exec.cancel()
+
+    t1 = threading.Thread(target=_cancel_exec, daemon=True)
+    t1.start()
+    rec_exec = executor_exec.execute(["claude", "-p"], cwd=repo, timeout_s=20)
+    t1.join(timeout=2.0)
+
+    assert rec_exec.cancelled is True
+    assert rec_exec.custody_verified is True
+    assert rec_exec.teardown_status == "deleted"
+    logged_exec = log_file.read_text(encoding="utf-8").splitlines()
+    assert any("sandbox stop" in line for line in logged_exec)
+    assert any("sandbox delete" in line for line in logged_exec)
+    assert any("sandbox get" in line for line in logged_exec)
+
+    # 2. Interrupt mid-upload via cancel_token; teardown must still run and verify custody.
+    log_file.unlink()
+    (tmp_path / "hang_upload").write_text("1", encoding="utf-8")
+    upload_token = threading.Event()
+    executor_upload = OpenShellExecutor(
+        SandboxConfig(backend="openshell", openshell_binary=str(shim)),
+        which=lambda _: str(shim),
+        grace_period_s=0.1,
+    )
+
+    def _cancel_upload() -> None:
+        deadline = time.monotonic() + 3.0
+        while not upload_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        upload_token.set()
+
+    t2 = threading.Thread(target=_cancel_upload, daemon=True)
+    t2.start()
+    rec_upload = executor_upload.execute(["claude", "-p"], cwd=repo, cancel_token=upload_token)
+    t2.join(timeout=2.0)
+
+    assert rec_upload.cancelled is True
+    assert rec_upload.custody_verified is True
+    assert rec_upload.teardown_status == "deleted"
+    logged_upload = log_file.read_text(encoding="utf-8").splitlines()
+    assert any("sandbox stop" in line for line in logged_upload)
+    assert any("sandbox delete" in line for line in logged_upload)
+    assert any("sandbox get" in line for line in logged_upload)
 
 
 def test_openshell_non_git_cwd_fails_closed(tmp_path: Path) -> None:
@@ -490,7 +753,7 @@ def test_openshell_non_git_cwd_fails_closed(tmp_path: Path) -> None:
     executor = OpenShellExecutor(
         SandboxConfig(backend="openshell"),
         which=lambda b: f"/usr/bin/{b}",
-        runner=lambda cmd, **kw: (0, "{}", ""),
+        runner=lambda cmd, **kw: (0, '{"status": "connected"}', ""),
     )
     with pytest.raises(SandboxError, match="git archive"):
         executor.execute(["echo", "hi"], cwd=not_a_repo)
