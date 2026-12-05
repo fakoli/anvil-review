@@ -11,6 +11,9 @@ license = "MIT"
 requires-python = ">=3.12"
 dependencies = []
 
+[project.optional-dependencies]
+github = ["cryptography>=42"]
+
 [project.scripts]
 anvil-review = "anvil_review.cli:main"
 
