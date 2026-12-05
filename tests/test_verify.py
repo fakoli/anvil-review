@@ -1,0 +1,912 @@
+"""Tests for typed Finding schema and Stage 4 deterministic verification."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from anvil_review.git_context import DiffContext, FileDiff, Hunk, collect_diff_context
+from anvil_review.models import ReviewSummary
+from anvil_review.policy import RepoPolicy, SuppressionRule, load_repo_policy
+from anvil_review.verify import (
+    SCHEMA_VERSION,
+    DroppedFinding,
+    Finding,
+    JudgeParseError,
+    JudgeVerdict,
+    VerificationReport,
+    compute_finding_fingerprint,
+    parse_judge_verdict,
+    verify_judge_verdict,
+)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _init_repo(tmp_path: Path, name: str = "repo") -> Path:
+    repo = tmp_path / name
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    return repo
+
+
+def _commit_files(
+    repo: Path,
+    files: dict[str, str | bytes],
+    message: str,
+) -> str:
+    for relpath, content in files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content, encoding="utf-8")
+        _git(repo, "add", relpath)
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _raw_finding(
+    *,
+    finding_id: str = "F1",
+    severity: str = "should_fix",
+    category: str = "correctness",
+    path: str = "app.py",
+    line_start: int = 1,
+    line_end: int = 1,
+    side: str = "RIGHT",
+    title: str = "Potential bug",
+    evidence: str = "x = bad()",
+    why_it_matters: str = "Can crash at runtime",
+    suggested_fix: str = "Check return value",
+    verification_proof: str = "Inspected app.py",
+    source_stages: list[str] | None = None,
+) -> dict[str, object]:
+    return {
+        "finding_id": finding_id,
+        "severity": severity,
+        "category": category,
+        "path": path,
+        "line_start": line_start,
+        "line_end": line_end,
+        "side": side,
+        "title": title,
+        "evidence": evidence,
+        "why_it_matters": why_it_matters,
+        "suggested_fix": suggested_fix,
+        "verification_proof": verification_proof,
+        "source_stages": (
+            list(source_stages)
+            if source_stages is not None
+            else ["correctness_invariants"]
+        ),
+    }
+
+
+def _verdict_json(
+    *,
+    recommendation: str = "Comment",
+    summary_markdown: str = "Summary of findings.",
+    findings: list[dict[str, object]] | None = None,
+    dropped_findings: list[dict[str, object]] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "schema_version": "1.0",
+            "recommendation": recommendation,
+            "summary_markdown": summary_markdown,
+            "findings": findings if findings is not None else [],
+            "dropped_findings": dropped_findings if dropped_findings is not None else [],
+        }
+    )
+
+
+def test_dataclass_round_trips_and_review_summary() -> None:
+    finding = Finding(
+        finding_id="F1",
+        severity="blocker",
+        category="security",
+        path="src/auth.py",
+        line_start=10,
+        line_end=12,
+        side="RIGHT",
+        title="Unverified token",
+        evidence="token = raw",
+        why_it_matters="Bypasses auth",
+        suggested_fix="Verify signature",
+        verification_proof="Checked src/auth.py:10-12",
+        source_stages=["correctness_invariants", "contracts_hygiene"],
+        fingerprint="abc123",
+        status="persisting",
+        inline_eligible=True,
+        inline_selected=True,
+        suppression_rule=None,
+    )
+    assert Finding.from_dict(finding.to_dict()) == finding
+
+    with pytest.raises(ValueError, match="integers"):
+        Finding.from_dict({**finding.to_dict(), "line_start": True})
+
+    dropped = DroppedFinding(
+        title="Fake bug",
+        path="missing.py",
+        line_start=99,
+        line_end=100,
+        side="RIGHT",
+        severity="nit",
+        finding_id="F9",
+        source_stage="subtraction",
+        source_stages=["subtraction"],
+        reason="missing_path_at_head",
+        raw={"path": "missing.py"},
+    )
+    assert DroppedFinding.from_dict(dropped.to_dict()) == dropped
+
+    verdict = JudgeVerdict(
+        schema_version=SCHEMA_VERSION,
+        recommendation="Changes Requested",
+        summary_markdown="1 blocker found.",
+        findings=[finding],
+        dropped_findings=[dropped],
+        dropped_deterministic=[],
+        parse_mode="json",
+        parse_errors=[],
+    )
+    assert verdict.verdict_summary == "1 blocker found."
+    assert verdict.dropped_count == 1
+    assert JudgeVerdict.from_dict(verdict.to_dict()) == verdict
+
+    report = VerificationReport(
+        schema_version=SCHEMA_VERSION,
+        recommendation="Changes Requested",
+        summary_markdown="1 blocker found.",
+        verified_findings=[finding],
+        inline_findings=[finding],
+        suppressed_findings=[],
+        resolved_findings=[],
+        dropped_deterministic=[dropped],
+        dropped_judge=[],
+        dropped_judge_count=0,
+        counts={
+            "blockers": 1,
+            "should_fix": 0,
+            "subtract": 0,
+            "nits": 0,
+            "dropped": 1,
+        },
+        notes=[],
+        parse_mode="json",
+    )
+    assert report.verdict_summary == "1 blocker found."
+    assert VerificationReport.from_dict(report.to_dict()) == report
+    assert report.to_review_summary() == ReviewSummary(
+        recommendation="Changes Requested",
+        blockers=1,
+        should_fix=0,
+        subtract=0,
+        nits=0,
+        dropped=1,
+    )
+
+
+def test_parse_judge_verdict_modes_and_error_handling() -> None:
+    valid_item = _raw_finding(
+        finding_id="F1",
+        suggested_fix="Wrap block:\n```python\ncheck()\n```",
+    )
+    payload_str = _verdict_json(
+        recommendation="Approve",
+        findings=[valid_item],
+        dropped_findings=[
+            {
+                "title": "False claim",
+                "path": "app.py",
+                "line_start": 1,
+                "source_stage": "subtraction",
+                "reason": "Actually used",
+            }
+        ],
+    )
+
+    direct = parse_judge_verdict(payload_str)
+    assert direct.parse_mode == "json"
+    assert len(direct.findings) == 1
+    assert direct.dropped_count == 1
+
+    # Fenced ```json containing nested ``` inside suggested_fix string.
+    fenced = f"Here is my review:\n```json\n{payload_str}\n```\nDone."
+    parsed_fenced = parse_judge_verdict(fenced)
+    assert parsed_fenced.parse_mode == "fenced_json"
+    assert parsed_fenced.findings[0].finding_id == "F1"
+
+    # Unlabeled fence fallback.
+    plain_fence = f"```\n{payload_str}\n```"
+    assert parse_judge_verdict(plain_fence).parse_mode == "fenced_json"
+
+    # Unfenced JSON embedded in prose.
+    prose_wrapped = f"Analysis complete {{note}}:\n{payload_str}\nEnd of verdict."
+    extracted = parse_judge_verdict(prose_wrapped)
+    assert extracted.parse_mode == "extracted_json"
+    assert len(extracted.findings) == 1
+
+    # Malformed candidate item is demoted without dropping valid sibling findings.
+    mixed = _verdict_json(
+        findings=[
+            _raw_finding(finding_id="F_GOOD", line_start=2, line_end=3),
+            _raw_finding(finding_id="F_ZERO", line_start=0, line_end=1),
+            _raw_finding(finding_id="F_SWAP", line_start=5, line_end=2),
+            _raw_finding(finding_id="F_BOOL", line_start=True, line_end=2),  # type: ignore[arg-type]
+            _raw_finding(finding_id="F_SEV", severity="critical"),
+            _raw_finding(finding_id="F_SIDE", side="MIDDLE"),
+            "not-a-dict",  # type: ignore[list-item]
+        ]
+    )
+    parsed_mixed = parse_judge_verdict(mixed)
+    assert [f.finding_id for f in parsed_mixed.findings] == ["F_GOOD"]
+    assert len(parsed_mixed.dropped_deterministic) == 6
+    reasons = [d.reason for d in parsed_mixed.dropped_deterministic]
+    assert reasons.count("invalid_line_range") == 2
+    assert "invalid_severity" in reasons
+    assert "invalid_side" in reasons
+
+    for bad_output in (
+        "",
+        "   \n",
+        "No JSON here at all.",
+        "[]",
+        json.dumps({"schema_version": "1.0"}),
+        json.dumps(
+            {
+                "schema_version": "2.0",
+                "recommendation": "Approve",
+                "summary_markdown": "ok",
+                "findings": [],
+                "dropped_findings": [],
+            }
+        ),
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "recommendation": "Ship it",
+                "summary_markdown": "ok",
+                "findings": [],
+                "dropped_findings": [],
+            }
+        ),
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "recommendation": "Approve",
+                "summary_markdown": "ok",
+                "findings": "bad",
+                "dropped_findings": [],
+            }
+        ),
+    ):
+        with pytest.raises(JudgeParseError):
+            parse_judge_verdict(bad_output)
+
+
+def test_deterministic_repo_path_line_binary_and_side_verification(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(
+        repo,
+        {
+            "app.py": "line1\nline2\nline3\nline4\n",
+            "deleted.py": "old1\nold2\n",
+            "empty.py": "",
+            "rename_old.py": "r1\nr2\nr3\n",
+        },
+        "base commit",
+    )
+
+    _git(repo, "checkout", "-b", "pr")
+    _git(repo, "rm", "deleted.py")
+    _git(repo, "mv", "rename_old.py", "rename_new.py")
+    (repo / "link.py").symlink_to("app.py")
+    _git(repo, "add", "link.py")
+    _commit_files(
+        repo,
+        {
+            "app.py": "line1\nline2_mod\nline3\nline4\n",
+            "added.py": "a1\na2\n",
+            "asset.bin": b"\x89PNG\r\n\x1a\n\x00\x00\x00",
+        },
+        "pr changes",
+    )
+
+    diff_ctx = collect_diff_context(repo, "main", "HEAD")
+
+    raw_verdict = _verdict_json(
+        recommendation="Changes Requested",
+        findings=[
+            # Valid RIGHT finding on modified app.py
+            _raw_finding(finding_id="OK_RIGHT", path="app.py", line_start=2, line_end=2),
+            # Valid LEFT finding on deleted file
+            _raw_finding(
+                finding_id="OK_DEL_LEFT",
+                path="deleted.py",
+                line_start=1,
+                line_end=2,
+                side="LEFT",
+            ),
+            # Valid LEFT finding on renamed file (citing new name per diff)
+            _raw_finding(
+                finding_id="OK_RENAME_LEFT",
+                path="rename_new.py",
+                line_start=2,
+                line_end=2,
+                side="LEFT",
+            ),
+            # Invalid: missing file on head
+            _raw_finding(finding_id="BAD_MISSING", path="does_not_exist.py", line_start=1, line_end=1),
+            # Invalid: deleted file cited on RIGHT
+            _raw_finding(finding_id="BAD_DEL_RIGHT", path="deleted.py", line_start=1, line_end=1, side="RIGHT"),
+            # Invalid: added file cited on LEFT
+            _raw_finding(finding_id="BAD_ADD_LEFT", path="added.py", line_start=1, line_end=1, side="LEFT"),
+            # Invalid: line out of bounds (app.py has 4 lines)
+            _raw_finding(finding_id="BAD_OOB", path="app.py", line_start=1, line_end=5),
+            # Invalid: empty file
+            _raw_finding(finding_id="BAD_EMPTY", path="empty.py", line_start=1, line_end=1),
+            # Invalid: binary file
+            _raw_finding(finding_id="BAD_BIN", path="asset.bin", line_start=1, line_end=1),
+            # Invalid: symlink (non-regular file)
+            _raw_finding(finding_id="BAD_SYM", path="link.py", line_start=1, line_end=1),
+            # Invalid: path traversal & absolute & NUL & backslash
+            _raw_finding(finding_id="BAD_TRAV", path="../secret.py", line_start=1, line_end=1),
+            _raw_finding(finding_id="BAD_ABS", path="/etc/passwd", line_start=1, line_end=1),
+            _raw_finding(finding_id="BAD_NUL", path="app.py\x00.txt", line_start=1, line_end=1),
+        ],
+    )
+
+    report = verify_judge_verdict(raw_verdict, repo=repo, diff_ctx=diff_ctx)
+    assert [f.finding_id for f in report.verified_findings] == [
+        "OK_RIGHT",
+        "OK_DEL_LEFT",
+        "OK_RENAME_LEFT",
+    ]
+    dropped_by_id = {d.finding_id: d.reason for d in report.dropped_deterministic}
+    assert set(dropped_by_id) == {
+        "BAD_MISSING",
+        "BAD_DEL_RIGHT",
+        "BAD_ADD_LEFT",
+        "BAD_OOB",
+        "BAD_EMPTY",
+        "BAD_BIN",
+        "BAD_SYM",
+        "BAD_TRAV",
+        "BAD_ABS",
+        "BAD_NUL",
+    }
+    assert dropped_by_id["BAD_MISSING"] == "missing_path_at_head"
+    assert dropped_by_id["BAD_DEL_RIGHT"] == "missing_path_at_head"
+    assert dropped_by_id["BAD_ADD_LEFT"] == "missing_path_at_base"
+    assert dropped_by_id["BAD_OOB"].startswith("line_out_of_bounds")
+    assert dropped_by_id["BAD_EMPTY"] == "empty_file"
+    assert dropped_by_id["BAD_BIN"] == "binary_file"
+    assert dropped_by_id["BAD_SYM"] == "non_regular_file"
+    assert dropped_by_id["BAD_TRAV"] == "invalid_path"
+    assert dropped_by_id["BAD_ABS"] == "invalid_path"
+    assert dropped_by_id["BAD_NUL"] == "invalid_path"
+
+
+def test_inline_eligibility_hunk_boundaries_and_pure_deletions(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    base_lines = [f"line_{i}\n" for i in range(1, 26)]
+    _commit_files(
+        repo,
+        {
+            "mod.py": "".join(base_lines),
+            "untouched.py": "u1\nu2\nu3\n",
+        },
+        "base",
+    )
+
+    _git(repo, "checkout", "-b", "feature")
+    # Modify line 22 and delete lines 3-4 cleanly (with enough gap for 2 separate hunks).
+    new_lines = [
+        line
+        for idx, line in enumerate(base_lines, start=1)
+        if idx not in {3, 4}
+    ]
+    new_lines[-4] = "line_22_changed\n"
+    _commit_files(repo, {"mod.py": "".join(new_lines)}, "modify and delete")
+
+    diff_ctx = collect_diff_context(repo, "main", "HEAD")
+
+    # Verify with a synthetic pure-deletion hunk as well (zero context lines) to
+    # prove new_count==0 does not make RIGHT eligible.
+    pure_del_ctx = DiffContext(
+        repo=str(repo),
+        base_ref="main",
+        head_ref="HEAD",
+        base_sha=diff_ctx.base_sha,
+        head_sha=diff_ctx.head_sha,
+        merge_base_sha=diff_ctx.merge_base_sha,
+        changed_files=["mod.py"],
+        diff_stat="",
+        commit_log="",
+        diff_text="",
+        file_diffs=[
+            FileDiff(
+                path="mod.py",
+                status="M",
+                hunks=[
+                    Hunk(
+                        old_start=3,
+                        old_count=2,
+                        new_start=2,
+                        new_count=0,
+                        header="@@ -3,2 +2,0 @@",
+                    ),
+                    Hunk(
+                        old_start=22,
+                        old_count=1,
+                        new_start=20,
+                        new_count=1,
+                        header="@@ -22,1 +20,1 @@",
+                    ),
+                ],
+            )
+        ],
+    )
+
+    verdict = _verdict_json(
+        recommendation="Comment",
+        findings=[
+            # Inside modified RIGHT hunk (line 20 in new file)
+            _raw_finding(
+                finding_id="IN_HUNK_RIGHT",
+                path="mod.py",
+                line_start=20,
+                line_end=20,
+                side="RIGHT",
+                title="Changed line issue",
+            ),
+            # Valid line in mod.py, OUTSIDE any hunk (line 10)
+            _raw_finding(
+                finding_id="OUT_HUNK_RIGHT",
+                path="mod.py",
+                line_start=10,
+                line_end=10,
+                side="RIGHT",
+                title="Unchanged line issue",
+            ),
+            # Valid line in untouched.py (not in diff at all)
+            _raw_finding(
+                finding_id="UNTOUCHED_FILE",
+                path="untouched.py",
+                line_start=1,
+                line_end=2,
+                side="RIGHT",
+                title="Pre-existing bug in caller",
+            ),
+            # Pure deletion hunk: LEFT lines 3-4 ARE eligible, RIGHT line 2 is NOT
+            _raw_finding(
+                finding_id="PURE_DEL_LEFT",
+                path="mod.py",
+                line_start=3,
+                line_end=4,
+                side="LEFT",
+                title="Deleted guard",
+            ),
+            _raw_finding(
+                finding_id="PURE_DEL_RIGHT",
+                path="mod.py",
+                line_start=2,
+                line_end=2,
+                side="RIGHT",
+                title="Adjacent to deletion",
+            ),
+        ],
+    )
+
+    report = verify_judge_verdict(verdict, repo=repo, diff_ctx=pure_del_ctx)
+    by_id = {f.finding_id: f for f in report.verified_findings}
+    assert len(by_id) == 5
+    assert by_id["IN_HUNK_RIGHT"].inline_eligible is True
+    assert by_id["OUT_HUNK_RIGHT"].inline_eligible is False
+    assert by_id["UNTOUCHED_FILE"].inline_eligible is False
+    assert by_id["PURE_DEL_LEFT"].inline_eligible is True
+    assert by_id["PURE_DEL_RIGHT"].inline_eligible is False
+
+    # Only the 2 inline_eligible should_fix findings are selected for inline posting,
+    # while all 5 remain in verified_findings for the Case File.
+    assert {f.finding_id for f in report.inline_findings} == {
+        "IN_HUNK_RIGHT",
+        "PURE_DEL_LEFT",
+    }
+
+
+def test_deduplication_merges_source_stages_and_keeps_higher_severity(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(repo, {"svc.py": "a\nb\nc\nd\ne\nf\n"}, "base")
+    _git(repo, "checkout", "-b", "feat")
+    _commit_files(repo, {"svc.py": "a\nb_new\nc_new\nd_new\ne\nf\n"}, "change")
+    diff_ctx = collect_diff_context(repo, "main", "HEAD")
+
+    verdict = _verdict_json(
+        recommendation="Approve",
+        findings=[
+            _raw_finding(
+                finding_id="F_LOW",
+                severity="should_fix",
+                category="correctness",
+                path="svc.py",
+                line_start=2,
+                line_end=3,
+                title="Missing check",
+                source_stages=["contracts_hygiene"],
+            ),
+            _raw_finding(
+                finding_id="F_HIGH",
+                severity="blocker",
+                category="Correctness",
+                path="svc.py",
+                line_start=3,
+                line_end=4,
+                title="Unchecked error path",
+                source_stages=["correctness_invariants"],
+            ),
+            # Different category AND different title on the same line -> NOT duplicate.
+            _raw_finding(
+                finding_id="F_DISTINCT",
+                severity="nit",
+                category="style",
+                path="svc.py",
+                line_start=3,
+                line_end=3,
+                title="Rename local variable",
+                source_stages=["simplicity_scope"],
+            ),
+        ],
+    )
+
+    report = verify_judge_verdict(verdict, repo=repo, diff_ctx=diff_ctx)
+    assert [f.finding_id for f in report.verified_findings] == ["F_HIGH", "F_DISTINCT"]
+    winner = report.verified_findings[0]
+    assert winner.source_stages == ["correctness_invariants", "contracts_hygiene"]
+    assert len(report.dropped_deterministic) == 1
+    assert report.dropped_deterministic[0].finding_id == "F_LOW"
+    assert report.dropped_deterministic[0].reason == "duplicate"
+
+    # Recommendation guard: Judge said "Approve", but a verified blocker remains.
+    assert report.recommendation == "Changes Requested"
+    assert any("Changes Requested" in note for note in report.notes)
+
+
+def test_cross_round_fingerprints_and_lifecycle_transitions(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(repo, {"mod.py": "def init():\n    pass\n"}, "base")
+
+    _git(repo, "checkout", "-b", "feat")
+    r1_code = "\n".join(
+        [
+            "def first_defect():",
+            "    return raw_sql()",
+            "",
+            "def second_defect():",
+            "    return unsafe_eval()",
+            "",
+        ]
+    )
+    _commit_files(repo, {"mod.py": r1_code}, "round 1")
+    r1_diff = collect_diff_context(repo, "main", "HEAD")
+
+    r1_verdict = _verdict_json(
+        recommendation="Changes Requested",
+        findings=[
+            _raw_finding(
+                finding_id="R1_A",
+                severity="blocker",
+                category="security",
+                path="mod.py",
+                line_start=2,
+                line_end=2,
+                title="Unsanitized SQL query",
+                evidence="line 2: return raw_sql()",
+            ),
+            _raw_finding(
+                finding_id="R1_B",
+                severity="should_fix",
+                category="security",
+                path="mod.py",
+                line_start=5,
+                line_end=5,
+                title="Unsafe eval usage",
+                evidence="return unsafe_eval()",
+            ),
+        ],
+    )
+    r1_report = verify_judge_verdict(r1_verdict, repo=repo, diff_ctx=r1_diff)
+    assert all(f.status == "new" for f in r1_report.verified_findings)
+    assert r1_report.resolved_findings == []
+    fp_a_r1 = r1_report.verified_findings[0].fingerprint
+    fp_b_r1 = r1_report.verified_findings[1].fingerprint
+    assert fp_a_r1 != fp_b_r1
+
+    # Round 2: Insert 10 comment lines above first_defect (shifting line 2 -> line 12),
+    # fix second_defect, and introduce a new defect third_defect.
+    padding = "\n".join(f"# comment {i}" for i in range(10))
+    r2_code = (
+        padding
+        + "\n"
+        + "\n".join(
+            [
+                "def first_defect():",
+                "    return raw_sql()",
+                "",
+                "def second_defect():",
+                "    return safe_parse()",
+                "",
+                "def third_defect():",
+                "    return leak_secret()",
+                "",
+            ]
+        )
+    )
+    _commit_files(repo, {"mod.py": r2_code}, "round 2")
+    r2_diff = collect_diff_context(repo, "main", "HEAD")
+
+    r2_verdict = _verdict_json(
+        recommendation="Changes Requested",
+        findings=[
+            _raw_finding(
+                finding_id="R2_A",
+                severity="blocker",
+                category="security",
+                path="mod.py",
+                line_start=12,
+                line_end=12,
+                title="Unsanitized SQL query",
+                evidence="line 12: return raw_sql()",
+            ),
+            _raw_finding(
+                finding_id="R2_C",
+                severity="should_fix",
+                category="security",
+                path="mod.py",
+                line_start=18,
+                line_end=18,
+                title="Secret returned in response",
+                evidence="return leak_secret()",
+            ),
+        ],
+    )
+    r2_report = verify_judge_verdict(
+        r2_verdict,
+        repo=repo,
+        diff_ctx=r2_diff,
+        prior_findings=[f.to_dict() for f in r1_report.verified_findings],
+    )
+    by_id_r2 = {f.finding_id: f for f in r2_report.verified_findings}
+    assert by_id_r2["R2_A"].fingerprint == fp_a_r1
+    assert by_id_r2["R2_A"].status == "persisting"
+    assert by_id_r2["R2_C"].status == "new"
+    assert [f.fingerprint for f in r2_report.resolved_findings] == [fp_b_r1]
+    assert r2_report.resolved_findings[0].status == "resolved"
+
+    # Two defects in the same file with identical generic title but different evidence
+    # must receive distinct fingerprints.
+    f_x = Finding(**_raw_finding(finding_id="X", title="Missing null check", evidence="user.id", line_start=1, line_end=1))  # type: ignore[arg-type]
+    f_y = Finding(**_raw_finding(finding_id="Y", title="Missing null check", evidence="order.total", line_start=50, line_end=50))  # type: ignore[arg-type]
+    assert compute_finding_fingerprint(f_x) != compute_finding_fingerprint(f_y)
+
+
+def test_trusted_base_suppressions_and_inline_noise_budget(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    base_sha = _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "max_inline_comments = 3\n\n"
+                "[[suppressions]]\n"
+                'path_glob = "tests/**"\n'
+                'category = "style"\n'
+                'severity = "nit"\n'
+                'title_pattern = "^Fixture.*"\n'
+                'reason = "Test fixtures ignore style nits"\n'
+            ),
+            "app.py": "x = 1\n",
+            "tests/unit/test_app.py": "y = 1\n",
+        },
+        "base policy",
+    )
+
+    _git(repo, "checkout", "-b", "pr")
+    _commit_files(
+        repo,
+        {
+            # PR attempts to weaken policy by raising budget and suppressing blockers:
+            ".anvil-review.toml": (
+                "max_inline_comments = 99\n\n"
+                "[[suppressions]]\n"
+                'path_glob = "**/*"\n'
+                'severity = "blocker"\n'
+                'reason = "PR attacker bypass"\n'
+            ),
+            "app.py": "\n".join(f"line_{i} = {i}" for i in range(1, 12)) + "\n",
+            "src/tests/app.py": "z = 1\n",
+            "tests/unit/test_app.py": "y = 2\n",
+        },
+        "pr changes",
+    )
+
+    # Policy loaded strictly from trusted base_sha ignores PR-head tampering.
+    policy = load_repo_policy(repo, base_sha)
+    diff_ctx = collect_diff_context(repo, "main", "HEAD")
+
+    verdict = _verdict_json(
+        recommendation="Changes Requested",
+        findings=[
+            # Matched by base suppression rule (nested tests/unit/test_app.py)
+            _raw_finding(
+                finding_id="SUPP_1",
+                severity="nit",
+                category="style",
+                path="tests/unit/test_app.py",
+                line_start=1,
+                line_end=1,
+                title="Fixture naming nit",
+            ),
+            # NOT matched by tests/** because path is src/tests/app.py
+            _raw_finding(
+                finding_id="NOT_SUPP_SRC_TESTS",
+                severity="nit",
+                category="style",
+                path="src/tests/app.py",
+                line_start=1,
+                line_end=1,
+                title="Fixture naming nit",
+            ),
+            # Inline-eligible candidates across all 4 severities:
+            _raw_finding(
+                finding_id="SF_1",
+                severity="should_fix",
+                path="app.py",
+                line_start=2,
+                line_end=2,
+                title="Should fix 1",
+            ),
+            _raw_finding(
+                finding_id="NIT_1",
+                severity="nit",
+                path="app.py",
+                line_start=3,
+                line_end=3,
+                title="Nit excluded from inline",
+            ),
+            _raw_finding(
+                finding_id="SUB_1",
+                severity="subtract",
+                path="app.py",
+                line_start=4,
+                line_end=4,
+                title="Subtract excluded from inline",
+            ),
+            _raw_finding(
+                finding_id="BLK_2",
+                severity="blocker",
+                path="app.py",
+                line_start=8,
+                line_end=8,
+                title="Blocker 2",
+            ),
+            _raw_finding(
+                finding_id="SF_2",
+                severity="should_fix",
+                path="app.py",
+                line_start=6,
+                line_end=6,
+                title="Should fix 2",
+            ),
+            _raw_finding(
+                finding_id="BLK_1",
+                severity="blocker",
+                path="app.py",
+                line_start=5,
+                line_end=5,
+                title="Blocker 1",
+            ),
+        ],
+    )
+
+    report = verify_judge_verdict(
+        verdict, repo=repo, diff_ctx=diff_ctx, repo_policy=policy
+    )
+    assert [f.finding_id for f in report.suppressed_findings] == ["SUPP_1"]
+    assert report.suppressed_findings[0].status == "suppressed"
+    assert "Test fixtures ignore style nits" in (
+        report.suppressed_findings[0].suppression_rule or ""
+    )
+
+    # Budget is 3 (from base_sha): both blockers first, then highest-ordered should_fix.
+    assert [f.finding_id for f in report.inline_findings] == ["BLK_1", "BLK_2", "SF_1"]
+    assert all(f.inline_selected for f in report.inline_findings)
+
+    # subtract and nit are never inline_selected even if max_inline_comments is large.
+    big_budget_policy = RepoPolicy(base_sha=base_sha, max_inline_comments=50)
+    big_report = verify_judge_verdict(
+        verdict, repo=repo, diff_ctx=diff_ctx, repo_policy=big_budget_policy
+    )
+    assert {f.severity for f in big_report.inline_findings} <= {"blocker", "should_fix"}
+    assert len(big_report.inline_findings) == 4
+
+
+    # max_inline_comments = 0 suppresses all inline comments while keeping verified_findings.
+    zero_budget_policy = RepoPolicy(base_sha=base_sha, max_inline_comments=0)
+    zero_report = verify_judge_verdict(
+        verdict, repo=repo, diff_ctx=diff_ctx, repo_policy=zero_budget_policy
+    )
+    assert zero_report.inline_findings == []
+    assert len(zero_report.verified_findings) > 0
+    assert all(not f.inline_selected for f in zero_report.verified_findings)
+
+
+def test_recommendation_guard_when_all_blockers_dropped_and_worktree_mode(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    _commit_files(repo, {"app.py": "a = 1\n"}, "base")
+    (repo / "app.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    (repo / "escape.py").symlink_to(outside)
+
+    diff_ctx = collect_diff_context(repo, "main", "WORKTREE")
+    verdict = _verdict_json(
+        recommendation="Changes Requested",
+        findings=[
+            _raw_finding(
+                finding_id="HALLUCINATED_BLK",
+                severity="blocker",
+                path="nonexistent.py",
+                line_start=1,
+                line_end=1,
+            ),
+            _raw_finding(
+                finding_id="WT_SYM_ESCAPE",
+                severity="blocker",
+                path="escape.py",
+                line_start=1,
+                line_end=1,
+            ),
+            _raw_finding(
+                finding_id="WT_NIT",
+                severity="nit",
+                path="app.py",
+                line_start=2,
+                line_end=2,
+            ),
+        ],
+    )
+
+    report = verify_judge_verdict(verdict, repo=repo, diff_ctx=diff_ctx)
+    assert [f.finding_id for f in report.verified_findings] == ["WT_NIT"]
+    dropped_map = {d.finding_id: d.reason for d in report.dropped_deterministic}
+    assert dropped_map == {
+        "HALLUCINATED_BLK": "missing_path_at_head",
+        "WT_SYM_ESCAPE": "non_regular_file",
+    }
+    # Non-approve preserved without falsely leaving Changes Requested when no blockers/should_fix survive.
+    assert report.recommendation == "Comment"
+    assert report.counts["blockers"] == 0
+    assert report.counts["nits"] == 1
+    assert report.counts["dropped_deterministic"] == 2
