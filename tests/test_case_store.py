@@ -101,13 +101,15 @@ def test_redact_text_covers_all_secret_families_without_false_positives() -> Non
     gh_server = "ghs_" + "LiveServerToken998877"
     aws_akia = "AKIA" + "IOSFODNN7EXAMPLE"
     aws_asia = "ASIA" + "1234567890ABCDEF"
-    aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    aws_secret = "wJalrXUtnFEMI/" + "K7MDENG/bPxRfiCYEXAMPLEKEY"
     sk_ant = "sk-ant-" + "api03_secret_1234567890"
     sk_proj = "sk-proj-" + "openai_secret_1234567890"
     sk_gen = "sk-" + "abcdefghijklmnopqrstuvwxyz1234"
     g_api = "AIza" + "SyDaGmWKa4JsXZ-HjGw7ISLn_3nam"
     bearer_tok = "tok_live_9876543210abcdef"
     basic_b64 = "dXNlcjpzZWNyZXRwYXNz"
+    url_secret_1 = "v1.1234567890abcdef"
+    url_secret_2 = "super_url_pass_99"
     pem_block = (
         "-----BEGIN RSA PRIVATE KEY-----\n"
         "MIIEowIBAAKCAQEAsomeSecretKeyBodyLine1\n"
@@ -122,22 +124,34 @@ def test_redact_text_covers_all_secret_families_without_false_positives() -> Non
             f"token3={gh_server}",
             f"aws_id={aws_akia} temp={aws_asia}",
             f"AWS_SECRET_ACCESS_KEY={aws_secret}",
+            f"AWS_SECRET_ACCESS_KEY = {aws_secret}",
             f"ANTHROPIC_API_KEY=\"{sk_ant}\"",
             f"OPENAI_API_KEY: {sk_proj}",
             f"legacy={sk_gen}",
             f"google={g_api}",
             f"Authorization: Bearer {bearer_tok}",
             f"Proxy-Authorization: Basic {basic_b64}",
-            f"Bearer standalone-secret-1234",
+            "Bearer standalone-secret-1234",
+            "Bearer v1.opaque_dot_token",
             f"GITHUB_TOKEN=raw_gh_env_secret_value",
             f"GH_TOKEN = 'raw_gh_cli_secret_value'",
+            f"https://x-access-token:{url_secret_1}@github.com/org/repo.git",
+            f"https://oauth2:{url_secret_2}@gitlab.example/org/repo",
             pem_block,
             # Benign code / prose that must NOT be mangled:
             'val = os.environ.get("GITHUB_TOKEN")',
-            'if GITHUB_TOKEN == expected:',
+            "if GITHUB_TOKEN == expected:",
+            "if GITHUB_TOKEN==expected:",
+            "GITHUB_TOKEN: str",
+            "GITHUB_TOKEN: os.environ['GITHUB_TOKEN']",
             "def get_github_token(): return None",
-            "Bearer token is always scrubbed.",
+            "Must scrub Bearer token.",
+            "Bearer auth-header",
+            "Supports Bearer / Basic auth",
+            "Bearer\n0123456789abcdef0123456789abcdef01234567",
             "GITHUB_TOKEN = os.getenv('GITHUB_TOKEN')",
+            "https://github.com/org/repo",
+            "https://example.com/foo/@user/bar",
         ]
     )
 
@@ -156,7 +170,10 @@ def test_redact_text_covers_all_secret_families_without_false_positives() -> Non
         g_api,
         bearer_tok,
         basic_b64,
+        url_secret_1,
+        url_secret_2,
         "standalone-secret-1234",
+        "v1.opaque_dot_token",
         "raw_gh_env_secret_value",
         "raw_gh_cli_secret_value",
         "MIIEowIBAAKCAQEAsomeSecretKeyBodyLine1",
@@ -168,11 +185,22 @@ def test_redact_text_covers_all_secret_families_without_false_positives() -> Non
     assert "[REDACTED:GITHUB_TOKEN]" in redacted
     assert "[REDACTED:AWS_ACCESS_KEY]" in redacted
     assert "[REDACTED:API_KEY]" in redacted
+    assert "https://[REDACTED]@github.com/org/repo.git" in redacted
+    assert "https://[REDACTED]@gitlab.example/org/repo" in redacted
+    assert "AWS_SECRET_ACCESS_KEY = [REDACTED]" in redacted
     assert 'os.environ.get("GITHUB_TOKEN")' in redacted
     assert "if GITHUB_TOKEN == expected:" in redacted
+    assert "if GITHUB_TOKEN==expected:" in redacted
+    assert "GITHUB_TOKEN: str" in redacted
+    assert "GITHUB_TOKEN: os.environ['GITHUB_TOKEN']" in redacted
     assert "def get_github_token(): return None" in redacted
-    assert "Bearer token is always scrubbed." in redacted
+    assert "Must scrub Bearer token." in redacted
+    assert "Bearer auth-header" in redacted
+    assert "Supports Bearer / Basic auth" in redacted
+    assert "Bearer\n0123456789abcdef0123456789abcdef01234567" in redacted
     assert "GITHUB_TOKEN = os.getenv('GITHUB_TOKEN')" in redacted
+    assert "https://github.com/org/repo" in redacted
+    assert "https://example.com/foo/@user/bar" in redacted
     # Idempotency
     assert redact_text(redacted) == redacted
 
@@ -197,17 +225,31 @@ def test_redact_data_non_mutating_ordered_and_depth_bounded() -> None:
         "a_key": ["ok", f"Bearer {secret}", True, 3.14, None],
         "tuple_key": (f"AKIA1234567890ABCDEF", 42),
         "GITHUB_TOKEN": "direct_secret_value",
+        "Authorization": "Basic dXNlcjpzZWNyZXQ=",
+        "Proxy-Authorization": "Token opaque_proxy_tok",
+        "x-access-token": "v1.installation_tok",
+        "webhook_secret": "whsec_abcdef123456",
+        "title": "Keep title intact",
+        "evidence": "Keep evidence intact",
+        "sha256": "deadbeef1234",
     }
     snapshot = copy.deepcopy(original)
 
     redacted = redact_data(original)
 
     assert original == snapshot
-    assert list(redacted.keys()) == ["z_key", "a_key", "tuple_key", "GITHUB_TOKEN"]
+    assert list(redacted.keys()) == list(original.keys())
     assert isinstance(redacted["tuple_key"], tuple)
     assert secret not in str(redacted)
     assert "AKIA1234567890ABCDEF" not in str(redacted)
     assert redacted["GITHUB_TOKEN"] == "[REDACTED]"
+    assert redacted["Authorization"] == "[REDACTED]"
+    assert redacted["Proxy-Authorization"] == "[REDACTED]"
+    assert redacted["x-access-token"] == "[REDACTED]"
+    assert redacted["webhook_secret"] == "[REDACTED]"
+    assert redacted["title"] == "Keep title intact"
+    assert redacted["evidence"] == "Keep evidence intact"
+    assert redacted["sha256"] == "deadbeef1234"
     assert redacted["a_key"][2] is True
     assert redacted["a_key"][3] == 3.14
     assert redacted["a_key"][4] is None
@@ -571,6 +613,50 @@ def test_path_containment_and_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         read_prior_explorer(case_dir, bad_case)
 
+    # read_prior_explorer returns (head_sha, None) when report_relpath is empty
+    empty_exp_round = _make_sample_round(1, relpath="")
+    empty_exp_case = CaseRecord(
+        case_id="c-empty",
+        title="Empty explorer path",
+        repo="https://x-access-token:secret_tok_999@github.com/org/repo.git",
+        base_ref="main",
+        created_at=utc_now_iso(),
+        rounds=[empty_exp_round],
+    )
+    assert read_prior_explorer(case_dir, empty_exp_case) == (empty_exp_round.head_sha, None)
+
+    # URL repo label preserves URL without Path.resolve() and redacts userinfo
+    url_case = load_or_create_case(
+        tmp_path / "url-case",
+        repo="https://x-access-token:secret_tok_999@github.com/org/repo.git",
+        base_ref="main",
+    )
+    assert url_case.repo == "https://[REDACTED]@github.com/org/repo.git"
+
+    # Symlink escape rejected for case.json and round artifacts
+    outside_file = tmp_path / "outside-secret.txt"
+    outside_file.write_text("outside", encoding="utf-8")
+    sym_case_dir = tmp_path / "sym-case"
+    sym_case_dir.mkdir()
+    (sym_case_dir / "case.json").symlink_to(outside_file)
+    with pytest.raises(ValueError, match="escapes case directory"):
+        load_case(sym_case_dir)
+    with pytest.raises(ValueError, match="escapes case directory"):
+        save_case(sym_case_dir, bad_case)
+
+    sym_round_dir = sym_case_dir / "rounds" / "round-01"
+    sym_round_dir.mkdir(parents=True)
+    (sym_round_dir / "explorer.md").symlink_to(outside_file)
+    with pytest.raises(ValueError, match="escapes case directory"):
+        read_prior_explorer(sym_case_dir, CaseRecord(
+            case_id="c-sym",
+            title="Symlink",
+            repo="org/repo",
+            base_ref="main",
+            created_at=utc_now_iso(),
+            rounds=[_make_sample_round(1, relpath="rounds/round-01/explorer.md")],
+        ))
+
     # Missing case / round files raise FileNotFoundError without creating directory
     missing_dir = tmp_path / "never-created"
     with pytest.raises(FileNotFoundError):
@@ -580,10 +666,25 @@ def test_path_containment_and_validation_errors(tmp_path: Path) -> None:
         load_round_record(missing_dir, 1)
     assert not missing_dir.exists()
 
-    # Unsupported schema_version raises ValueError
+    # Unsupported schema_version raises ValueError (top-level and nested round)
     (case_dir / "case.json").write_text(
         json.dumps({"schema_version": "99.0", "case_id": "x", "title": "t", "repo": "r", "base_ref": "m", "created_at": "2026-01-01T00:00:00Z", "rounds": []}),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="schema_version"):
+        load_case(case_dir)
+
+    (case_dir / "case.json").write_text(
+        json.dumps({
+            "schema_version": SCHEMA_VERSION,
+            "case_id": "x",
+            "title": "t",
+            "repo": "r",
+            "base_ref": "m",
+            "created_at": "2026-01-01T00:00:00Z",
+            "rounds": [{"schema_version": "99.0", "round_number": 1}],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="rounds\\[0\\]\\.schema_version"):
         load_case(case_dir)

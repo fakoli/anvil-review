@@ -17,19 +17,40 @@ _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
         "gh_token",
         "anthropic_api_key",
         "openai_api_key",
+        "authorization",
+        "proxy_authorization",
+        "private_key",
+        "webhook_secret",
+        "client_secret",
+        "access_token",
+        "installation_token",
+        "x_access_token",
+        "api_key",
+        "secret_key",
+        "session_token",
     }
 )
 
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 -]{0,40}PRIVATE KEY-----")
 
+_URL_USERINFO_RE = re.compile(
+    r"(?i)\b((?:https?|git|ssh)://)(?!\[REDACTED\b)([^\s/@\"'<>`]+@)"
+)
+
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)((?:Proxy-)?Authorization[\"']?\s*[:=]\s*[\"']?(?:Bearer|Basic|Token)\s+)"
+    r"(?i)((?:Proxy-)?Authorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:Bearer|Basic|Token)[ \t]+)"
     r"(?!\[REDACTED\b)([^\s\"',;}\]\\]+)"
 )
 _BEARER_TOKEN_RE = re.compile(
-    r"(?i)(\bBearer\s+)(?!\[REDACTED\b)"
-    r"([A-Za-z0-9._~+/=-]*[0-9._~+/=-][A-Za-z0-9._~+/=-]*|[A-Za-z0-9._~+/=-]{16,})"
+    r"(?i)(\bBearer[ \t]+)(?!\[REDACTED\b)"
+    r"("
+    r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"
+    r"|[A-Za-z.~-]*[0-9][A-Za-z0-9._~+/=-]*"
+    r"|[.~-]*[A-Za-z][A-Za-z.~-]*[_+/=][A-Za-z0-9._~+/=-]*"
+    r"|[_+/=]+[A-Za-z0-9][A-Za-z0-9._~+/=-]*"
+    r"|[A-Za-z0-9][A-Za-z0-9._~+/=-]{15,}"
+    r")"
 )
 
 _GITHUB_TOKEN_RE = re.compile(
@@ -49,13 +70,13 @@ _ENV_NAMES = (
     "GITHUB_TOKEN|GH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY"
 )
 _ENV_QUOTED_RE = re.compile(
-    rf"(?i)\b({_ENV_NAMES})([\"']?\s*[:=](?!=)\s*)([\"'])"
+    rf"(?i)\b({_ENV_NAMES})([\"']?[ \t]*[:=](?!=)[ \t]*)([\"'])"
     r"(?!\$|\$\{|\[REDACTED\b)([^\"'\r\n]{3,})\3"
 )
 _ENV_UNQUOTED_RE = re.compile(
-    rf"(?i)\b({_ENV_NAMES})(\s*:\s*|=)(?!["
-    r"\"'\s\r\n]|\[REDACTED\b|\$|\bNone\b|\bnull\b|\btrue\b|\bfalse\b)"
-    r"([^\s\"',;}\]\\()]{3,})"
+    rf"(?i)\b({_ENV_NAMES})([ \t]*[:=](?!=)[ \t]*)"
+    r"(?![\"'\s\r\n]|\[REDACTED\b|\$|\b(?:None|null|true|false|str|int|bool|float|Any)\b)"
+    r"([^\s\"',;}\]\\()\[\]]{3,})(?=$|[\s,;}\]#])"
 )
 
 
@@ -88,13 +109,14 @@ def _redact_pem_blocks(text: str) -> str:
 
 
 def redact_text(text: str) -> str:
-    """Scrub credentials, tokens, API keys, and PEM private keys from ``text``."""
+    """Scrub credentials, tokens, API keys, URL userinfo, and PEM keys from ``text``."""
     if not isinstance(text, str):
         raise TypeError(f"redact_text expects str, got {type(text).__name__}")
     if not text:
         return text
 
     scrubbed = _redact_pem_blocks(text)
+    scrubbed = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", scrubbed)
     scrubbed = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
     scrubbed = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
     scrubbed = _GITHUB_TOKEN_RE.sub("[REDACTED:GITHUB_TOKEN]", scrubbed)
@@ -109,6 +131,10 @@ def redact_text(text: str) -> str:
 def _is_already_redacted_or_env_ref(value: str) -> bool:
     stripped = value.strip()
     return not stripped or stripped.startswith("[REDACTED") or stripped.startswith("$")
+
+
+def _normalize_sensitive_key(key: str) -> str:
+    return key.strip().lower().replace("-", "_")
 
 
 def _redact_recursive(
@@ -137,7 +163,7 @@ def _redact_recursive(
                 red_key = redact_text(key) if isinstance(key, str) else key
                 if (
                     isinstance(key, str)
-                    and key.strip().lower() in _SENSITIVE_KEY_NAMES
+                    and _normalize_sensitive_key(key) in _SENSITIVE_KEY_NAMES
                     and isinstance(val, str)
                     and not _is_already_redacted_or_env_ref(val)
                 ):

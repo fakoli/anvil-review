@@ -88,48 +88,51 @@ def case_lock(case_dir: str | Path) -> Iterator[Path]:
     depths = _get_thread_depths()
     depth = depths.get(root, 0)
     fd: int | None = None
+    locked = False
+    entered = False
     try:
         if depth == 0:
             root.mkdir(parents=True, exist_ok=True)
             lock_path = root / _LOCK_FILENAME
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-            try:
-                _lock_fd(fd)
-            except BaseException:
-                os.close(fd)
-                fd = None
-                raise
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o644)
+            _lock_fd(fd)
+            locked = True
         depths[root] = depth + 1
+        entered = True
+        yield root
+    finally:
         try:
-            yield root
-        finally:
-            remaining = depths.get(root, 1) - 1
-            if remaining <= 0:
-                depths.pop(root, None)
-            else:
-                depths[root] = remaining
+            if entered:
+                remaining = depths.get(root, 1) - 1
+                if remaining <= 0:
+                    depths.pop(root, None)
+                else:
+                    depths[root] = remaining
             if fd is not None:
                 try:
-                    _unlock_fd(fd)
+                    if locked:
+                        _unlock_fd(fd)
                 finally:
                     os.close(fd)
-    finally:
-        rlock.release()
+        finally:
+            rlock.release()
 
 
 def _atomic_write_text(target: Path, text: str) -> Path:
     """Write ``text`` to a same-directory temp file, fsync, chmod, and atomically replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
-    tmp_file = tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        delete=False,
-    )
+    tmp_file = None
     try:
+        tmp_file = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        )
         tmp_path = Path(tmp_file.name)
         tmp_file.write(text)
         tmp_file.flush()
@@ -138,6 +141,7 @@ def _atomic_write_text(target: Path, text: str) -> Path:
         except OSError:
             pass
         tmp_file.close()
+        tmp_file = None
         try:
             os.chmod(tmp_path, 0o644)
         except OSError:
@@ -146,7 +150,7 @@ def _atomic_write_text(target: Path, text: str) -> Path:
         tmp_path = None
         return target
     finally:
-        if not tmp_file.closed:
+        if tmp_file is not None and not tmp_file.closed:
             tmp_file.close()
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -189,12 +193,25 @@ def _parse_versioned_json(path: Path, *, label: str) -> dict[str, object]:
         raise ValueError(
             f"Unsupported {label} schema_version {version!r}; expected {SCHEMA_VERSION!r}"
         )
+    if label == "case.json":
+        rounds = data.get("rounds")
+        if isinstance(rounds, list):
+            for idx, item in enumerate(rounds):
+                if isinstance(item, dict):
+                    rnd_version = item.get("schema_version", SCHEMA_VERSION)
+                    if rnd_version != SCHEMA_VERSION:
+                        raise ValueError(
+                            f"Unsupported rounds[{idx}].schema_version {rnd_version!r}; "
+                            f"expected {SCHEMA_VERSION!r}"
+                        )
     return data
 
 
 def _normalize_repo_label(repo: str, root: Path) -> str:
     if not repo:
         return str(root)
+    if repo.startswith(("http://", "https://", "ssh://", "git://")):
+        return redact_text(repo)
     repo_path = Path(repo)
     if repo_path.is_absolute() or repo_path.exists():
         return str(repo_path.resolve())
@@ -211,10 +228,10 @@ def utc_now_iso() -> str:
 def load_case(case_dir: str | Path) -> CaseRecord:
     """Load an existing ``case.json`` under advisory case lock."""
     root = Path(case_dir).resolve()
-    case_file = root / "case.json"
-    if not root.is_dir() or not case_file.is_file():
-        raise FileNotFoundError(f"Case file not found: {case_file}")
+    if not root.is_dir():
+        raise FileNotFoundError(f"Case file not found: {root / 'case.json'}")
     with case_lock(root):
+        case_file = _resolve_contained_path(root, "case.json")
         if not case_file.is_file():
             raise FileNotFoundError(f"Case file not found: {case_file}")
         data = _parse_versioned_json(case_file, label="case.json")
@@ -240,7 +257,7 @@ def load_or_create_case(
 
     root = Path(case_dir).resolve()
     with case_lock(root):
-        case_file = root / "case.json"
+        case_file = _resolve_contained_path(root, "case.json")
         if case_file.exists():
             data = _parse_versioned_json(case_file, label="case.json")
             case = CaseRecord.from_dict(data)
@@ -281,7 +298,8 @@ def save_case(case_dir: str | Path, case: CaseRecord) -> Path:
     payload.setdefault("schema_version", SCHEMA_VERSION)
     serialized = json.dumps(payload, indent=2) + "\n"
     with case_lock(root):
-        return _atomic_write_text(root / "case.json", serialized)
+        case_file = _resolve_contained_path(root, "case.json")
+        return _atomic_write_text(case_file, serialized)
 
 
 def save_round_artifact(
@@ -295,9 +313,9 @@ def save_round_artifact(
     safe_stage = _validate_stage_name(stage)
     root = Path(case_dir).resolve()
     relpath = f"rounds/round-{rnd_num:02d}/{safe_stage}.md"
-    target = _resolve_contained_path(root, relpath)
     redacted_body = redact_text(content).rstrip() + "\n"
     with case_lock(root):
+        target = _resolve_contained_path(root, relpath)
         _atomic_write_text(target, redacted_body)
     return relpath, target
 
@@ -307,11 +325,11 @@ def save_round_record(case_dir: str | Path, round_record: RoundRecord) -> Path:
     rnd_num = _validate_round_number(round_record.round_number)
     root = Path(case_dir).resolve()
     relpath = f"rounds/round-{rnd_num:02d}/round.json"
-    target = _resolve_contained_path(root, relpath)
     payload = redact_data(round_record.to_dict())
     payload.setdefault("schema_version", SCHEMA_VERSION)
     serialized = json.dumps(payload, indent=2) + "\n"
     with case_lock(root):
+        target = _resolve_contained_path(root, relpath)
         return _atomic_write_text(target, serialized)
 
 
@@ -320,10 +338,10 @@ def load_round_record(case_dir: str | Path, round_number: int) -> RoundRecord:
     rnd_num = _validate_round_number(round_number)
     root = Path(case_dir).resolve()
     relpath = f"rounds/round-{rnd_num:02d}/round.json"
-    target = _resolve_contained_path(root, relpath)
-    if not root.is_dir() or not target.is_file():
-        raise FileNotFoundError(f"Round record not found: {target}")
+    if not root.is_dir():
+        raise FileNotFoundError(f"Round record not found: {root / relpath}")
     with case_lock(root):
+        target = _resolve_contained_path(root, relpath)
         if not target.is_file():
             raise FileNotFoundError(f"Round record not found: {target}")
         data = _parse_versioned_json(target, label="round.json")
@@ -336,13 +354,14 @@ def read_prior_explorer(case_dir: str | Path, case: CaseRecord) -> tuple[str | N
         return None, None
     last = case.rounds[-1]
     explorer = last.stages.get("explorer")
-    if explorer is None:
+    if explorer is None or not explorer.report_relpath:
         return last.head_sha, None
     root = Path(case_dir).resolve()
-    path = _resolve_contained_path(root, explorer.report_relpath)
-    if not root.is_dir() or not path.is_file():
+    if not root.is_dir():
+        _resolve_contained_path(root, explorer.report_relpath)
         return last.head_sha, None
     with case_lock(root):
+        path = _resolve_contained_path(root, explorer.report_relpath)
         if not path.is_file():
             return last.head_sha, None
         return last.head_sha, path.read_text(encoding="utf-8")
