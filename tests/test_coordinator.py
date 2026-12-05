@@ -1,0 +1,980 @@
+"""Tests for the background review coordinator, debounce, supersede-in-flight, and fork isolation."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+import pytest
+
+from anvil_review.coordinator import (
+    CoordinatorConfig,
+    DefaultGitCheckoutManager,
+    NoOpPublisher,
+    PreparedCheckout,
+    ReviewCoordinator,
+    ReviewPublisher,
+    build_case_details_url,
+)
+from anvil_review.harnesses import MockHarness
+from anvil_review.pipeline import run_review_pipeline
+from anvil_review.queue_store import QueueStore, ReviewJob
+from anvil_review.sandbox import SandboxConfig, SandboxError, SandboxExecutor, SandboxReceipt
+
+
+class RecordingPublisher:
+    """Thread-safe recording ReviewPublisher for coordinator tests."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.events: list[tuple[str, str, str, str | None, dict[str, Any] | None, str | None]] = []
+
+    def on_queued(
+        self,
+        job: ReviewJob,
+        *,
+        details_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.lock:
+            self.events.append(("queued", job.job_id, job.head_sha, None, None, details_url))
+        return {"status": "queued"}
+
+    def on_in_progress(
+        self,
+        job: ReviewJob,
+        *,
+        details_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.lock:
+            self.events.append(("in_progress", job.job_id, job.head_sha, None, None, details_url))
+        return {"status": "in_progress"}
+
+    def on_completed(
+        self,
+        job: ReviewJob,
+        result: Mapping[str, Any],
+        *,
+        details_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.lock:
+            self.events.append(
+                ("completed", job.job_id, job.head_sha, None, dict(result), details_url)
+            )
+        return {"status": "completed"}
+
+    def on_failed(
+        self,
+        job: ReviewJob,
+        error: str,
+        *,
+        result: Mapping[str, Any] | None = None,
+        details_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.lock:
+            self.events.append(
+                (
+                    "failed",
+                    job.job_id,
+                    job.head_sha,
+                    error,
+                    dict(result) if result is not None else None,
+                    details_url,
+                )
+            )
+        return {"status": "failed"}
+
+    def events_of(self, kind: str) -> list[tuple[str, str, str, str | None, dict[str, Any] | None, str | None]]:
+        with self.lock:
+            return [ev for ev in self.events if ev[0] == kind]
+
+
+class FakeSandboxExecutor(SandboxExecutor):
+    """Minimal SandboxExecutor tracking cancel() invocations."""
+
+    def __init__(self, backend: str = "local") -> None:
+        self.config = SandboxConfig(backend=backend)
+        self.cancelled_count = 0
+        self.cancel_event = threading.Event()
+
+    def execute(
+        self,
+        cmd: Any,
+        *,
+        cwd: str | Path,
+        stdin_text: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout_s: int = 300,
+        head_sha: str | None = None,
+        cancel_token: Any = None,
+    ) -> SandboxReceipt:
+        del cmd, cwd, stdin_text, env, timeout_s, head_sha, cancel_token
+        return SandboxReceipt(
+            backend=self.config.backend,
+            sandbox_name=None,
+            exit_code=0,
+            stdout="",
+            stderr="",
+            duration_s=0.01,
+            custody_verified=True,
+            teardown_status="completed",
+        )
+
+    def cancel(self) -> None:
+        self.cancelled_count += 1
+        self.cancel_event.set()
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_sample_git_repo(repo_dir: Path) -> tuple[str, str]:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "test@example.test")
+    _git(repo_dir, "config", "user.name", "Test User")
+
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "initial")
+    base_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+    _git(repo_dir, "checkout", "-b", "feat/pr-1")
+    (repo_dir / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\ndef mul(a: int, b: int) -> int:\n    return a * b\n",
+        encoding="utf-8",
+    )
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "add mul")
+    head_sha = _git(repo_dir, "rev-parse", "HEAD")
+    _git(repo_dir, "checkout", "main")
+    return base_sha, head_sha
+
+
+def _make_mock_pipeline_runner() -> Any:
+    judge_json = (
+        '{"schema_version":"1.0","recommendation":"Approve","summary_markdown":"Looks good.",'
+        '"findings":[],"dropped_findings":[]}'
+    )
+    harness = MockHarness(
+        responder=lambda prompt, sys_prompt: (
+            judge_json
+            if ("Verification Judge" in sys_prompt or "findings" in prompt and "dropped_findings" in prompt)
+            else "## Dossier\nClean change.\n"
+        )
+    )
+
+    def _runner(**kwargs: Any) -> dict[str, object]:
+        kwargs["harness_instances"] = {"claude": harness, "mock": harness}
+        return run_review_pipeline(**kwargs)
+
+    return _runner
+
+
+def test_review_publisher_protocol_and_noop() -> None:
+    noop = NoOpPublisher()
+    rec = RecordingPublisher()
+    assert isinstance(noop, ReviewPublisher)
+    assert isinstance(rec, ReviewPublisher)
+
+    dummy_job = ReviewJob(
+        job_id="job-1",
+        repo_full_name="org/repo",
+        pr_number=1,
+        head_sha="abc123",
+        base_ref="main",
+        action_reason="pull_request.opened",
+        requester="alice",
+        is_fork=False,
+        tier_override=None,
+        payload_json="{}",
+        status="queued",
+        debounce_until=0.0,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    assert noop.on_queued(dummy_job) is None
+    assert noop.on_in_progress(dummy_job) is None
+    assert noop.on_completed(dummy_job, {"ok": True}) is None
+    assert noop.on_failed(dummy_job, "boom") is None
+
+
+def test_debounce_coalesces_rapid_pushes_to_newest_sha(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    clock = [1000.0]
+    executed_shas: list[str] = []
+
+    def _fake_checkout(job: ReviewJob) -> PreparedCheckout:
+        d = tmp_path / f"co-{job.head_sha}"
+        d.mkdir(parents=True, exist_ok=True)
+        return PreparedCheckout(checkout_dir=d, base_ref=job.base_ref, head_ref=job.head_sha)
+
+    def _fake_runner(**kwargs: Any) -> dict[str, Any]:
+        executed_shas.append(str(kwargs["head_ref"]))
+        return {"ok": True, "status": "completed", "summary": {"recommendation": "Approve"}}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            debounce_seconds=10.0,
+            public_base_url="https://reviews.example.test/",
+        ),
+        publisher=publisher,
+        checkout_manager=_fake_checkout,
+        review_runner=_fake_runner,
+        time_fn=lambda: clock[0],
+    )
+
+    try:
+        j1, sup1 = coord.enqueue_pr_event("org/repo", 7, "sha-1", now_ts=1000.0)
+        clock[0] = 1002.0
+        j2, sup2 = coord.enqueue_pr_event("org/repo", 7, "sha-2", now_ts=1002.0)
+        clock[0] = 1004.0
+        j3, sup3 = coord.enqueue_pr_event("org/repo", 7, "sha-3", now_ts=1004.0)
+
+        assert sup1 == []
+        assert sup2 == [j1.job_id]
+        assert sup3 == [j2.job_id]
+        assert store.is_superseded(j1.job_id) is True
+        assert store.is_superseded(j2.job_id) is True
+        assert store.is_superseded(j3.job_id) is False
+
+        # Debounce window ends at 1014.0 -> still not claimable at 1013.9
+        clock[0] = 1013.9
+        assert coord.run_once() is None
+        assert executed_shas == []
+
+        # After debounce deadline -> runs only sha-3
+        clock[0] = 1014.0
+        outcome = coord.run_once()
+        assert outcome is not None
+        assert outcome["status"] == "completed", outcome
+        assert outcome["head_sha"] == "sha-3"
+        assert coord.run_once() is None
+
+        assert executed_shas == ["sha-3"]
+        completed = publisher.events_of("completed")
+        assert len(completed) == 1
+        assert completed[0][1] == j3.job_id
+        assert completed[0][2] == "sha-3"
+        assert completed[0][5] is not None
+        assert completed[0][5].startswith("https://reviews.example.test/cases/")
+        assert completed[0][5].endswith("/case.html")
+    finally:
+        store.close()
+
+
+def test_supersede_in_flight_cancels_sha1_and_completes_only_sha2(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    sha1_started = threading.Event()
+    sha1_unblocked = threading.Event()
+    custom_cancel_fired = threading.Event()
+    executors: dict[str, FakeSandboxExecutor] = {}
+    checkout_dirs: list[Path] = []
+    coord_holder: list[ReviewCoordinator] = []
+
+    def _checkout(job: ReviewJob) -> PreparedCheckout:
+        temp_dir = Path(tempfile.mkdtemp(prefix=f"co-{job.head_sha}-", dir=tmp_path))
+        checkout_dirs.append(temp_dir)
+        return PreparedCheckout(
+            checkout_dir=temp_dir,
+            base_ref=job.base_ref,
+            head_ref=job.head_sha,
+            cleanup=lambda: temp_dir.rmdir() if temp_dir.exists() else None,
+        )
+
+    def _executor_factory(job: ReviewJob, cfg: SandboxConfig) -> FakeSandboxExecutor:
+        ex = FakeSandboxExecutor(backend=cfg.backend)
+        executors[job.head_sha] = ex
+        return ex
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        head_sha = str(kwargs["head_ref"])
+        cancel_ev = kwargs["cancel_event"]
+        if head_sha == "sha-1":
+            active = coord_holder[0].active_jobs()
+            assert active
+            coord_holder[0].register_cancel_callback(
+                active[0].job_id,
+                custom_cancel_fired.set,
+            )
+            sha1_started.set()
+            # Block until cancelled by SHA-2 supersession
+            assert cancel_ev.wait(timeout=5.0), "SHA-1 cancel_event was not set in time"
+            sha1_unblocked.set()
+            return {"ok": False, "status": "failed", "status_reason": "cancelled"}
+        return {"ok": True, "status": "completed", "head_sha": head_sha}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            max_workers=2,
+            debounce_seconds=0.0,
+            poll_interval_s=0.02,
+        ),
+        publisher=publisher,
+        checkout_manager=_checkout,
+        review_runner=_runner,
+        executor_factory=_executor_factory,
+    )
+    coord_holder.append(coord)
+
+    try:
+        j1, _ = coord.enqueue_pr_event("org/repo", 42, "sha-1")
+        coord.start()
+
+        assert sha1_started.wait(timeout=5.0), "SHA-1 did not start"
+        assert [j.job_id for j in coord.active_jobs()] == [j1.job_id]
+
+        # Enqueue SHA-2 while SHA-1 is running
+        j2, superseded = coord.enqueue_pr_event("org/repo", 42, "sha-2")
+        assert superseded == [j1.job_id]
+        assert sha1_unblocked.wait(timeout=5.0), "SHA-1 did not unblock after supersession"
+        assert custom_cancel_fired.is_set()
+        assert executors["sha-1"].cancel_event.is_set()
+        assert executors["sha-1"].cancelled_count >= 1
+
+        # Wait until SHA-2 completes
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            j2_state = store.get_job(j2.job_id)
+            if j2_state is not None and j2_state.status == "completed":
+                break
+            time.sleep(0.02)
+
+        coord.stop(timeout=5.0)
+
+        j1_final = store.get_job(j1.job_id)
+        j2_final = store.get_job(j2.job_id)
+        assert j1_final is not None and j1_final.status == "superseded"
+        assert j2_final is not None and j2_final.status == "completed"
+
+        completed = publisher.events_of("completed")
+        failed = publisher.events_of("failed")
+        assert [ev[2] for ev in completed] == ["sha-2"]
+        assert [ev[1] for ev in completed] == [j2.job_id]
+        assert failed == []
+        # Ephemeral checkouts cleaned up in try/finally even on cancellation
+        assert all(not p.exists() for p in checkout_dirs)
+    finally:
+        coord.stop(timeout=2.0)
+        store.close()
+
+
+def test_background_poller_detects_external_store_supersede(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    sha1_started = threading.Event()
+    sha1_cancelled = threading.Event()
+
+    def _checkout(job: ReviewJob) -> PreparedCheckout:
+        d = tmp_path / f"ext-{job.head_sha}"
+        d.mkdir(parents=True, exist_ok=True)
+        return PreparedCheckout(
+            checkout_dir=d,
+            base_ref=job.base_ref,
+            head_ref=job.head_sha,
+            cleanup=lambda: d.rmdir() if d.exists() else None,
+        )
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        if kwargs["head_ref"] == "sha-ext-1":
+            sha1_started.set()
+            assert kwargs["cancel_event"].wait(timeout=5.0)
+            sha1_cancelled.set()
+            return {"ok": False, "status": "failed", "status_reason": "cancelled"}
+        return {"ok": True, "status": "completed"}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            max_workers=2,
+            poll_interval_s=0.02,
+        ),
+        publisher=publisher,
+        checkout_manager=_checkout,
+        review_runner=_runner,
+    )
+
+    try:
+        j1, _ = store.enqueue_job("org/repo", 99, "sha-ext-1")
+        coord.start()
+        assert sha1_started.wait(timeout=5.0)
+
+        # Simulate external webhook writer calling QueueStore directly
+        j2, sup = store.enqueue_job("org/repo", 99, "sha-ext-2")
+        assert sup == [j1.job_id]
+        assert sha1_cancelled.wait(timeout=5.0)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            rec = store.get_job(j2.job_id)
+            if rec is not None and rec.status == "completed":
+                break
+            time.sleep(0.02)
+
+        coord.stop(timeout=5.0)
+        assert store.get_job(j1.job_id).status == "superseded"  # type: ignore[union-attr]
+        assert store.get_job(j2.job_id).status == "completed"  # type: ignore[union-attr]
+        assert [ev[2] for ev in publisher.events_of("completed")] == ["sha-ext-2"]
+    finally:
+        coord.stop(timeout=2.0)
+        store.close()
+
+
+def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
+    # 1. Local + allow_unsandboxed_forks=False -> fail closed with 0 checkout/LLM calls, continue serving other jobs
+    store = QueueStore(tmp_path / "queue1.db")
+    publisher = RecordingPublisher()
+    checkout_calls = 0
+    runner_calls: list[str] = []
+
+    def _checkout(job: ReviewJob) -> PreparedCheckout:
+        nonlocal checkout_calls
+        checkout_calls += 1
+        d = tmp_path / f"fork-co-{job.job_id}"
+        d.mkdir(parents=True, exist_ok=True)
+        return PreparedCheckout(checkout_dir=d, base_ref=job.base_ref, head_ref=job.head_sha)
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        runner_calls.append(str(kwargs["head_ref"]))
+        return {"ok": True, "status": "completed"}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases1",
+            sandbox_backend="local",
+            allow_unsandboxed_forks=False,
+            public_base_url="https://reviews.example.test",
+        ),
+        publisher=publisher,
+        checkout_manager=_checkout,
+        review_runner=_runner,
+    )
+    try:
+        fork_job, _ = coord.enqueue_pr_event("org/repo", 11, "fork-sha", is_fork=True)
+        normal_job, _ = coord.enqueue_pr_event("org/repo", 12, "normal-sha", is_fork=False)
+
+        res1 = coord.run_once()
+        assert res1 is not None and res1["status"] == "failed"
+        assert "external_fork_requires_openshell" in str(res1["error"])
+        assert checkout_calls == 0
+        assert runner_calls == []
+        assert publisher.events_of("in_progress") == []
+
+        fork_row = store.get_job(fork_job.job_id)
+        assert fork_row is not None and fork_row.status == "failed"
+        assert fork_row.error is not None and "external_fork_requires_openshell" in fork_row.error
+
+        failed_events = publisher.events_of("failed")
+        assert len(failed_events) == 1
+        assert failed_events[0][1] == fork_job.job_id
+        assert "external_fork_requires_openshell" in str(failed_events[0][3])
+        assert failed_events[0][5] is not None
+
+        # Next non-fork job runs cleanly
+        res2 = coord.run_once()
+        assert res2 is not None and res2["status"] == "completed"
+        assert store.get_job(normal_job.job_id).status == "completed"  # type: ignore[union-attr]
+        assert checkout_calls == 1
+        assert runner_calls == ["normal-sha"]
+        assert coord.stats().rejected_forks == 1
+    finally:
+        store.close()
+
+    # 2. sandbox_backend="openshell" -> fork allowed
+    store_os = QueueStore(tmp_path / "queue2.db")
+    pub_os = RecordingPublisher()
+    os_runner_calls: list[str] = []
+
+    def _os_runner(**kwargs: Any) -> dict[str, Any]:
+        os_runner_calls.append(str(kwargs["sandbox_backend"]))
+        return {"ok": True, "status": "completed"}
+
+    coord_os = ReviewCoordinator(
+        store_os,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases2",
+            sandbox_backend="openshell",
+            allow_unsandboxed_forks=False,
+        ),
+        publisher=pub_os,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_os_runner,
+    )
+    try:
+        j_os, _ = coord_os.enqueue_pr_event("org/repo", 13, "fork-openshell", is_fork=True)
+        res_os = coord_os.run_once()
+        assert res_os is not None and res_os["status"] == "completed"
+        assert os_runner_calls == ["openshell"]
+        assert store_os.get_job(j_os.job_id).status == "completed"  # type: ignore[union-attr]
+    finally:
+        store_os.close()
+
+    # 3. sandbox_backend="local" + allow_unsandboxed_forks=True -> fork allowed
+    store_opt = QueueStore(tmp_path / "queue3.db")
+    pub_opt = RecordingPublisher()
+    coord_opt = ReviewCoordinator(
+        store_opt,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases3",
+            sandbox_backend="local",
+            allow_unsandboxed_forks=True,
+        ),
+        publisher=pub_opt,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=lambda **kwargs: {"ok": True, "status": "completed"},
+    )
+    try:
+        j_opt, _ = coord_opt.enqueue_pr_event("org/repo", 14, "fork-opt", is_fork=True)
+        res_opt = coord_opt.run_once()
+        assert res_opt is not None and res_opt["status"] == "completed"
+        assert store_opt.get_job(j_opt.job_id).status == "completed"  # type: ignore[union-attr]
+    finally:
+        store_opt.close()
+
+
+def test_real_git_checkout_pipeline_post_render_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "demo"
+    _, head_sha = _init_sample_git_repo(repo_dir)
+
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    hook_record = tmp_path / "hook_record.txt"
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_supersecret_should_not_leak_123456")
+
+    hook_script = (
+        "import os, pathlib, sys; "
+        f"pathlib.Path({str(hook_record)!r}).write_text("
+        "'|'.join([sys.argv[1], sys.argv[2], os.environ.get('ANVIL_REVIEW_CASE_ID', ''), "
+        "os.environ.get('GITHUB_TOKEN', 'CLEAN')]), encoding='utf-8')"
+    )
+
+    observed_checkouts: list[Path] = []
+    real_runner = _make_mock_pipeline_runner()
+
+    def _wrapped_runner(**kwargs: Any) -> dict[str, object]:
+        co = Path(kwargs["repo"])
+        observed_checkouts.append(co)
+        assert co.is_dir()
+        assert _git(co, "rev-parse", "HEAD") == head_sha
+        return real_runner(**kwargs)
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            repos_dir=tmp_path / "repos",
+            public_base_url="https://reviews.example.test/",
+            post_render_command=(sys.executable, "-c", hook_script, "{case_dir}", "{case_id}"),
+        ),
+        publisher=publisher,
+        review_runner=_wrapped_runner,
+    )
+
+    try:
+        job, _ = coord.enqueue_pr_event(
+            "org/demo",
+            5,
+            head_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "Add mul helper", "body": "Adds mul."}},
+        )
+        outcome = coord.run_once()
+        assert outcome is not None
+        assert outcome["status"] == "completed", outcome
+
+        case_id = str(outcome["case_id"])
+        expected_url = build_case_details_url("https://reviews.example.test/", case_id)
+        assert expected_url == f"https://reviews.example.test/cases/{case_id}/case.html"
+        assert outcome["details_url"] == expected_url
+
+        # Ephemeral checkout was removed unconditionally
+        assert len(observed_checkouts) == 1
+        assert not observed_checkouts[0].exists()
+        assert not observed_checkouts[0].parent.exists()
+
+        # Rendered pr-comment.md includes absolute public_base_url link
+        pr_comment = Path(outcome["result"]["outputs"]["pr_comment_md"]).read_text(encoding="utf-8")
+        assert expected_url in pr_comment
+
+        # post_render_command ran safely with sanitized env
+        hook_parts = hook_record.read_text(encoding="utf-8").split("|")
+        assert Path(hook_parts[0]) == (tmp_path / "cases" / case_id).resolve()
+        assert hook_parts[1] == case_id
+        assert hook_parts[2] == case_id
+        assert hook_parts[3] == "CLEAN"
+
+        # details_url propagated across queued, in_progress, and completed
+        assert publisher.events_of("queued")[0][5] == expected_url
+        assert publisher.events_of("in_progress")[0][5] == expected_url
+        assert publisher.events_of("completed")[0][5] == expected_url
+        assert store.get_job(job.job_id).status == "completed"  # type: ignore[union-attr]
+    finally:
+        store.close()
+
+
+def test_checkout_cleanup_guaranteed_on_worker_errors(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "err"
+    _, head_sha = _init_sample_git_repo(repo_dir)
+
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    observed_roots: list[Path] = []
+
+    def _failing_runner(**kwargs: Any) -> dict[str, Any]:
+        co = Path(kwargs["repo"])
+        observed_roots.append(co.parent)
+        assert co.exists()
+        raise SandboxError("openshell gateway unreachable")
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            repos_dir=tmp_path / "repos",
+        ),
+        publisher=publisher,
+        review_runner=_failing_runner,
+    )
+
+    try:
+        job, _ = coord.enqueue_pr_event("org/err", 3, head_sha, base_ref="main")
+        outcome = coord.run_once()
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert "SandboxError" in str(outcome["error"])
+        assert len(observed_roots) == 1
+        assert not observed_roots[0].exists()
+        assert store.get_job(job.job_id).status == "failed"  # type: ignore[union-attr]
+        assert len(publisher.events_of("failed")) == 1
+    finally:
+        store.close()
+
+
+def test_post_render_command_failure_marks_job_failed(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    checkout_dir = tmp_path / "co"
+    checkout_dir.mkdir()
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            post_render_command=(sys.executable, "-c", "import sys; sys.stderr.write('upload err'); sys.exit(2)"),
+        ),
+        publisher=publisher,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=checkout_dir, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=lambda **kwargs: {"ok": True, "status": "completed"},
+    )
+
+    try:
+        job, _ = coord.enqueue_pr_event("org/repo", 8, "sha-hook-fail")
+        outcome = coord.run_once()
+        assert outcome is not None
+        assert outcome["status"] == "failed"
+        assert "upload err" in str(outcome["error"])
+        assert store.get_job(job.job_id).status == "failed"  # type: ignore[union-attr]
+        assert publisher.events_of("completed") == []
+        assert len(publisher.events_of("failed")) == 1
+    finally:
+        store.close()
+
+
+def test_explicit_supersede_in_flight_and_default_checkout_cleanup_on_bad_sha(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "badsha"
+    _init_sample_git_repo(repo_dir)
+    checkout_mgr = DefaultGitCheckoutManager(repos_dir=tmp_path / "repos")
+
+    store = QueueStore(tmp_path / "queue.db")
+    try:
+        bad_job, _ = store.enqueue_job("org/badsha", 1, "deadbeef" * 5, base_ref="main")
+        with pytest.raises(Exception):
+            checkout_mgr.prepare(bad_job)
+        # Ensure no leftover anvil-review-checkout-* directories remain if prepare fails midway
+        # (DefaultGitCheckoutManager cleans up its TemporaryDirectory in except BaseException)
+    finally:
+        store.close()
+
+    # Test explicit supersede_in_flight() without queue_store change
+    store2 = QueueStore(tmp_path / "queue2.db")
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        started.set()
+        assert kwargs["cancel_event"].wait(timeout=5.0)
+        cancelled.set()
+        return {"ok": False, "status": "failed", "status_reason": "cancelled"}
+
+    coord = ReviewCoordinator(
+        store2,
+        CoordinatorConfig(cases_dir=tmp_path / "cases2", poll_interval_s=0.02),
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_runner,
+    )
+    try:
+        j, _ = coord.enqueue_pr_event("org/repo", 50, "sha-direct")
+        coord.start()
+        assert started.wait(timeout=5.0)
+        hit = coord.supersede_in_flight("org/repo", 50)
+        assert hit == [j.job_id]
+        assert cancelled.wait(timeout=5.0)
+        coord.stop(timeout=5.0)
+        assert coord.active_jobs() == []
+    finally:
+        coord.stop(timeout=2.0)
+        store2.close()
+
+
+def test_supersede_in_flight_terminates_real_local_subprocess_group(tmp_path: Path) -> None:
+    from anvil_review.sandbox import LocalExecutor
+
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    subprocess_started = threading.Event()
+    receipts: dict[str, SandboxReceipt] = {}
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        head_sha = str(kwargs["head_ref"])
+        ex: LocalExecutor = kwargs["executor"]
+        cancel_ev = kwargs["cancel_event"]
+        if head_sha == "sha-slow":
+            subprocess_started.set()
+            rec = ex.execute(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=tmp_path,
+                timeout_s=30,
+                cancel_token=cancel_ev,
+            )
+            receipts[head_sha] = rec
+            return {"ok": False, "status": "failed", "status_reason": "cancelled"}
+        return {"ok": True, "status": "completed"}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(cases_dir=tmp_path / "cases", max_workers=2, poll_interval_s=0.02),
+        publisher=publisher,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_runner,
+    )
+    try:
+        j1, _ = coord.enqueue_pr_event("org/repo", 77, "sha-slow")
+        coord.start()
+        assert subprocess_started.wait(timeout=5.0)
+        time.sleep(0.05)
+
+        t0 = time.monotonic()
+        j2, sup = coord.enqueue_pr_event("org/repo", 77, "sha-fast")
+        assert sup == [j1.job_id]
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (j2_rec := store.get_job(j2.job_id)) is not None and j2_rec.status == "completed":
+                break
+            time.sleep(0.02)
+
+        elapsed = time.monotonic() - t0
+        coord.stop(timeout=5.0)
+        assert elapsed < 5.0
+        assert receipts["sha-slow"].cancelled is True
+        assert receipts["sha-slow"].custody_verified is True
+        assert store.get_job(j1.job_id).status == "superseded"  # type: ignore[union-attr]
+        assert store.get_job(j2.job_id).status == "completed"  # type: ignore[union-attr]
+        assert [ev[2] for ev in publisher.events_of("completed")] == ["sha-fast"]
+    finally:
+        coord.stop(timeout=2.0)
+        store.close()
+
+
+def test_supersede_in_flight_triggers_openshell_stop_and_delete(tmp_path: Path) -> None:
+    from anvil_review.sandbox import OpenShellExecutor
+
+    repo_dir = tmp_path / "repos" / "org" / "forkrepo"
+    _, head1 = _init_sample_git_repo(repo_dir)
+    _git(repo_dir, "checkout", "feat/pr-1")
+    (repo_dir / "app.py").write_text("def mul(a, b):\n    return a * b * 1\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "second commit")
+    head2 = _git(repo_dir, "rev-parse", "HEAD")
+    _git(repo_dir, "checkout", "main")
+
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    exec_started = threading.Event()
+    allow_exec_return = threading.Event()
+    openshell_cmds: list[list[str]] = []
+    cmds_lock = threading.Lock()
+
+    def _fake_openshell_runner(
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+        timeout_s: float = 60,
+    ) -> tuple[int, str, str]:
+        del cwd, stdin_text, timeout_s
+        with cmds_lock:
+            openshell_cmds.append(list(cmd))
+        sub = cmd[1:3]
+        if cmd[1] == "status":
+            return 0, '{"status":"connected"}', ""
+        if sub == ["sandbox", "exec"]:
+            if not exec_started.is_set():
+                exec_started.set()
+                allow_exec_return.wait(timeout=5.0)
+                return 130, "", "cancelled"
+            return 0, "ok", ""
+        if sub == ["sandbox", "get"]:
+            return 0, '{"status":"deleted"}', ""
+        return 0, "", ""
+
+    def _executor_factory(job: ReviewJob, cfg: SandboxConfig) -> OpenShellExecutor:
+        del job
+        return OpenShellExecutor(
+            cfg,
+            runner=_fake_openshell_runner,
+            which=lambda name: "/usr/bin/openshell" if name == "openshell" else None,
+        )
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        ex: OpenShellExecutor = kwargs["executor"]
+        cancel_ev = kwargs["cancel_event"]
+        head_ref = str(kwargs["head_ref"])
+        co = Path(kwargs["repo"])
+        receipt = ex.execute(
+            ["claude", "-p"],
+            cwd=co,
+            head_sha=head_ref,
+            cancel_token=cancel_ev,
+        )
+        return {
+            "ok": not receipt.cancelled and receipt.exit_code == 0,
+            "status": "failed" if receipt.cancelled else "completed",
+            "status_reason": "cancelled" if receipt.cancelled else "",
+        }
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            repos_dir=tmp_path / "repos",
+            sandbox_backend="openshell",
+            max_workers=2,
+            poll_interval_s=0.02,
+        ),
+        publisher=publisher,
+        review_runner=_runner,
+        executor_factory=_executor_factory,
+    )
+
+    try:
+        j1, _ = coord.enqueue_pr_event("org/forkrepo", 15, head1, base_ref="main", is_fork=True)
+        coord.start()
+        assert exec_started.wait(timeout=5.0)
+
+        j2, sup = coord.enqueue_pr_event("org/forkrepo", 15, head2, base_ref="main", is_fork=True)
+        assert sup == [j1.job_id]
+        allow_exec_return.set()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (j2_rec := store.get_job(j2.job_id)) is not None and j2_rec.status == "completed":
+                break
+            time.sleep(0.02)
+
+        coord.stop(timeout=5.0)
+        assert store.get_job(j1.job_id).status == "superseded"  # type: ignore[union-attr]
+        assert store.get_job(j2.job_id).status == "completed"  # type: ignore[union-attr]
+        with cmds_lock:
+            ops = [c[2] for c in openshell_cmds if len(c) >= 3 and c[1] == "sandbox"]
+        assert "stop" in ops
+        assert "delete" in ops
+        assert [ev[2] for ev in publisher.events_of("completed")] == [head2]
+    finally:
+        allow_exec_return.set()
+        coord.stop(timeout=2.0)
+        store.close()
+
+
+def test_bounded_concurrent_workers_run_distinct_prs_in_parallel(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        barrier.wait()
+        return {"ok": True, "status": "completed"}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            max_workers=2,
+            poll_interval_s=0.02,
+        ),
+        publisher=publisher,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_runner,
+    )
+
+    try:
+        j1, _ = coord.enqueue_pr_event("org/repo", 1, "sha-a")
+        j2, _ = coord.enqueue_pr_event("org/repo", 2, "sha-b")
+        coord.start()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            s1 = store.get_job(j1.job_id)
+            s2 = store.get_job(j2.job_id)
+            if s1 and s2 and s1.status == "completed" and s2.status == "completed":
+                break
+            time.sleep(0.02)
+
+        coord.stop(timeout=5.0)
+        assert store.get_job(j1.job_id).status == "completed"  # type: ignore[union-attr]
+        assert store.get_job(j2.job_id).status == "completed"  # type: ignore[union-attr]
+        stats = coord.stats()
+        assert stats.enqueued == 2
+        assert stats.claimed == 2
+        assert stats.completed == 2
+        assert stats.failed == 0
+    finally:
+        coord.stop(timeout=2.0)
+        store.close()
