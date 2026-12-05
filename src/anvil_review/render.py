@@ -260,8 +260,17 @@ def _sanitize_link_url(raw_url: str) -> str | None:
     path_only = candidate.split("#", 1)[0].split("?", 1)[0]
     if not path_only:
         return None
-    segments = path_only.split("/")
-    if any(seg in {"", ".."} for seg in segments):
+    decoded_path = html.unescape(urllib.parse.unquote(path_only))
+    if (
+        not decoded_path
+        or _RAW_CONTROL_RE.search(decoded_path)
+        or "\\" in decoded_path
+        or decoded_path.startswith("/")
+    ):
+        return None
+    if any(seg in {"", ".."} for seg in path_only.split("/")):
+        return None
+    if any(seg in {"", ".."} for seg in decoded_path.split("/")):
         return None
     return redact_text(candidate)
 
@@ -273,7 +282,12 @@ def _sanitize_public_base_url(public_base_url: str | None) -> str | None:
     cleaned = public_base_url.strip()
     if not cleaned:
         return None
-    if _RAW_CONTROL_RE.search(cleaned) or any(ch.isspace() for ch in cleaned) or "\\" in cleaned:
+    if (
+        _RAW_CONTROL_RE.search(cleaned)
+        or any(ch.isspace() for ch in cleaned)
+        or "\\" in cleaned
+        or ")" in cleaned
+    ):
         return None
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -288,12 +302,25 @@ def _sanitize_public_base_url(public_base_url: str | None) -> str | None:
     return f"{parsed.scheme.lower()}://{parsed.netloc}{norm_path}"
 
 
-def _build_link_bracket_map(text: str) -> dict[int, int]:
-    """Compute matching ``[`` -> ``]`` indices for ``[label](url)`` in O(N) time."""
+def _is_backslash_escaped(text: str, index: int) -> bool:
+    """Return True if ``text[index]`` is preceded by an odd number of backslashes."""
+    slashes = 0
+    j = index - 1
+    while j >= 0 and text[j] == "\\":
+        slashes += 1
+        j -= 1
+    return (slashes % 2) == 1
+
+
+def _build_link_and_paren_maps(text: str) -> tuple[dict[int, int], dict[int, int]]:
+    """Compute matching ``[`` -> ``]`` and ``(`` -> ``)`` indices in O(N) time."""
     if "[" not in text or "](" not in text:
-        return {}
-    matches: dict[int, int] = {}
-    stack: list[int] = []
+        return {}, {}
+    link_map: dict[int, int] = {}
+    paren_map: dict[int, int] = {}
+    bracket_stack: list[int] = []
+    paren_stack: list[int] = []
+    exhausted_ticks: set[int] = set()
     i = 0
     n = len(text)
     while i < n:
@@ -305,42 +332,33 @@ def _build_link_bracket_map(text: str) -> dict[int, int]:
             tick_len = 1
             while i + tick_len < n and text[i + tick_len] == "`":
                 tick_len += 1
-            close = text.find("`" * tick_len, i + tick_len)
-            if close == -1:
-                i += tick_len
-            else:
-                i = close + tick_len
+            if tick_len not in exhausted_ticks:
+                close = text.find("`" * tick_len, i + tick_len)
+                while close != -1 and close + tick_len < n and text[close + tick_len] == "`":
+                    while close < n and text[close] == "`":
+                        close += 1
+                    close = text.find("`" * tick_len, close)
+                if close != -1:
+                    i = close + tick_len
+                    continue
+                exhausted_ticks.add(tick_len)
+            i += tick_len
             continue
-        if ch == "[":
-            stack.append(i)
-        elif ch == "]" and stack:
-            open_idx = stack.pop()
+        if ch in "\r\n":
+            paren_stack.clear()
+        elif ch == "[":
+            bracket_stack.append(i)
+        elif ch == "]" and bracket_stack:
+            open_idx = bracket_stack.pop()
             if i + 1 < n and text[i + 1] == "(":
-                matches[open_idx] = i
+                link_map[open_idx] = i
+        elif ch == "(":
+            paren_stack.append(i)
+        elif ch == ")" and paren_stack:
+            open_p = paren_stack.pop()
+            paren_map[open_p] = i
         i += 1
-    return matches
-
-
-def _find_matching_paren(text: str, start: int) -> int:
-    """Find matching ``)`` for ``(`` at ``start`` with single-level balanced parens in O(N)."""
-    depth = 0
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-        elif ch in "\r\n":
-            return -1
-        i += 1
-    return -1
+    return link_map, paren_map
 
 
 def _is_word_char(ch: str) -> bool:
@@ -362,19 +380,38 @@ def _find_closing_emphasis(
         idx = text.find(marker, pos)
         if idx == -1:
             return -1
-        if idx > 0 and text[idx - 1] == "\\":
+        if _is_backslash_escaped(text, idx):
             pos = idx + mlen
             continue
-        # Skip inline code spans while searching for closing emphasis.
-        backtick = text.find("`", pos, idx)
-        if backtick != -1:
+        # Skip unescaped inline code spans while searching for closing emphasis.
+        scan_bt = pos
+        skipped_code = False
+        while scan_bt < idx:
+            backtick = text.find("`", scan_bt, idx)
+            if backtick == -1:
+                break
+            if _is_backslash_escaped(text, backtick):
+                scan_bt = backtick + 1
+                continue
             tick_len = 1
             while backtick + tick_len < n and text[backtick + tick_len] == "`":
                 tick_len += 1
             code_end = text.find("`" * tick_len, backtick + tick_len)
+            while (
+                code_end != -1
+                and code_end + tick_len < n
+                and text[code_end + tick_len] == "`"
+            ):
+                while code_end < n and text[code_end] == "`":
+                    code_end += 1
+                code_end = text.find("`" * tick_len, code_end)
             if code_end != -1:
                 pos = code_end + tick_len
-                continue
+                skipped_code = True
+                break
+            scan_bt = backtick + tick_len
+        if skipped_code:
+            continue
         if idx == start:
             return -1
         if underscore_boundary:
@@ -397,13 +434,15 @@ def _inline_html(text: str, *, _depth: int = 0) -> str:
     if _depth >= 8:
         return html.escape(text, quote=True)
 
-    link_map = _build_link_bracket_map(text)
+    link_map, paren_map = _build_link_and_paren_maps(text)
     out: list[str] = []
     n = len(text)
     pos = 0
     exhausted_ticks: set[int] = set()
     exhausted_markers: set[str] = set()
-    exhausted_angle_links = False
+    last_gt = text.rfind(">")
+    cached_next_gt = -1
+    skip_autolink_lt_until = -1
 
     while pos < n:
         ch = text[pos]
@@ -447,48 +486,50 @@ def _inline_html(text: str, *, _depth: int = 0) -> str:
         # Markdown link [label](url)
         if ch == "[" and pos in link_map:
             close_bracket = link_map[pos]
-            if close_bracket + 1 < n and text[close_bracket + 1] == "(":
-                close_paren = _find_matching_paren(text, close_bracket + 1)
-                if close_paren != -1:
-                    raw_label = text[pos + 1 : close_bracket]
-                    raw_url = text[close_bracket + 2 : close_paren]
-                    rendered_label = _inline_html(raw_label, _depth=_depth + 1)
-                    safe_url = _sanitize_link_url(raw_url)
-                    if safe_url is not None:
-                        rel_attr = (
-                            ' rel="noopener noreferrer"'
-                            if safe_url.startswith(("http://", "https://"))
-                            else ""
-                        )
-                        out.append(
-                            f'<a href="{html.escape(safe_url, quote=True)}"{rel_attr}>'
-                            f"{rendered_label}</a>"
-                        )
-                    else:
-                        out.append(rendered_label)
-                    pos = close_paren + 1
-                    continue
+            open_paren = close_bracket + 1
+            close_paren = paren_map.get(open_paren, -1)
+            if close_paren != -1:
+                raw_label = text[pos + 1 : close_bracket]
+                raw_url = text[open_paren + 1 : close_paren]
+                rendered_label = _inline_html(raw_label, _depth=_depth + 1)
+                safe_url = _sanitize_link_url(raw_url)
+                if safe_url is not None:
+                    rel_attr = (
+                        ' rel="noopener noreferrer"'
+                        if safe_url.lower().startswith(("http://", "https://"))
+                        else ""
+                    )
+                    out.append(
+                        f'<a href="{html.escape(safe_url, quote=True)}"{rel_attr}>'
+                        f"{rendered_label}</a>"
+                    )
+                else:
+                    out.append(rendered_label)
+                pos = close_paren + 1
+                continue
 
         # Safe angle-bracket autolink <https://...> / <http://...>
         if (
             ch == "<"
-            and not exhausted_angle_links
+            and pos + 1 <= last_gt
+            and pos >= skip_autolink_lt_until
             and text[pos + 1 : pos + 9].lower().startswith(("http://", "https://"))
         ):
-            gt = text.find(">", pos + 1, min(n, pos + 2048))
-            if gt == -1:
-                if ">" not in text[pos + 1 :]:
-                    exhausted_angle_links = True
-            else:
-                inner = text[pos + 1 : gt]
-                if "<" not in inner:
+            if cached_next_gt <= pos:
+                cached_next_gt = text.find(">", pos + 1)
+            if cached_next_gt != -1 and cached_next_gt - pos <= 2048:
+                inner_lt = text.rfind("<", pos + 1, cached_next_gt)
+                if inner_lt != -1:
+                    skip_autolink_lt_until = inner_lt
+                else:
+                    inner = text[pos + 1 : cached_next_gt]
                     safe_url = _sanitize_link_url(inner)
                     if safe_url is not None:
                         esc = html.escape(safe_url, quote=True)
                         out.append(
                             f'<a href="{esc}" rel="noopener noreferrer">{esc}</a>'
                         )
-                        pos = gt + 1
+                        pos = cached_next_gt + 1
                         continue
 
         # Strong (**...** or __...__)
@@ -554,7 +595,7 @@ def _split_table_row(line: str) -> list[str]:
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
-    if s.endswith("|") and not s.endswith("\\|"):
+    if s.endswith("|") and not _is_backslash_escaped(s, len(s) - 1):
         s = s[:-1]
 
     cells: list[str] = []
@@ -565,8 +606,8 @@ def _split_table_row(line: str) -> list[str]:
     tick_len = 0
     while i < n:
         ch = s[i]
-        if ch == "\\" and i + 1 < n and s[i + 1] == "|":
-            buf.append("|")
+        if ch == "\\" and i + 1 < n and s[i + 1] in {"\\", "|"}:
+            buf.append("|" if s[i + 1] == "|" else "\\\\")
             i += 2
             continue
         if ch == "`":
@@ -636,7 +677,7 @@ def _markdown_to_html_lines(lines: list[str], *, depth: int = 0) -> str:
     out: list[str] = []
     n = len(lines)
     i = 0
-    list_stack: list[tuple[int, str]] = []
+    list_stack: list[list[Any]] = []
     para_lines: list[str] = []
 
     def flush_para() -> None:
@@ -647,15 +688,17 @@ def _markdown_to_html_lines(lines: list[str], *, depth: int = 0) -> str:
 
     def close_lists_to(target_indent: int = -1, target_tag: str | None = None) -> None:
         while list_stack:
-            top_indent, top_tag = list_stack[-1]
-            if top_indent > target_indent:
-                out.append(f"</{top_tag}>")
-                list_stack.pop()
-            elif (
+            top_indent, top_tag, li_open = list_stack[-1]
+            if top_indent > target_indent or (
                 top_indent == target_indent
                 and target_tag is not None
                 and top_tag != target_tag
             ):
+                if li_open:
+                    if out and out[-1].startswith("<li>") and not out[-1].endswith("</li>"):
+                        out[-1] += "</li>"
+                    else:
+                        out.append("</li>")
                 out.append(f"</{top_tag}>")
                 list_stack.pop()
             else:
@@ -794,8 +837,15 @@ def _markdown_to_html_lines(lines: list[str], *, depth: int = 0) -> str:
             close_lists_to(indent, tag)
             if not list_stack or list_stack[-1][0] < indent:
                 out.append(f"<{tag}>")
-                list_stack.append((indent, tag))
-            out.append(f"<li>{_inline_html(item_text)}</li>")
+                list_stack.append([indent, tag, False])
+            elif list_stack[-1][2]:
+                if out and out[-1].startswith("<li>") and not out[-1].endswith("</li>"):
+                    out[-1] += "</li>"
+                else:
+                    out.append("</li>")
+                list_stack[-1][2] = False
+            out.append(f"<li>{_inline_html(item_text)}")
+            list_stack[-1][2] = True
             i += 1
             continue
 
@@ -888,7 +938,12 @@ def _effective_counts(
     if report is not None:
         c = report.counts
         dropped_det = int(c.get("dropped_deterministic", len(report.dropped_deterministic)))
-        dropped_judge = int(c.get("dropped_judge", report.dropped_judge_count))
+        dropped_judge = int(
+            c.get(
+                "dropped_judge",
+                report.dropped_judge_count or len(report.dropped_judge),
+            )
+        )
         dropped_total = int(c.get("dropped", dropped_det + dropped_judge))
         return {
             "blockers": int(c.get("blockers", s.blockers)),
@@ -935,12 +990,13 @@ def _render_finding_card_html(finding: Finding) -> str:
         finding.path, finding.line_start, finding.line_end, finding.side
     )
     inline_badge = ""
-    if finding.inline_selected:
-        inline_badge = '<span class="pill ok">inline-selected</span>'
-    elif finding.inline_eligible:
-        inline_badge = '<span class="pill info">inline-eligible</span>'
-    else:
-        inline_badge = '<span class="pill muted">off-hunk</span>'
+    if finding.status not in {"resolved", "suppressed"}:
+        if finding.inline_selected:
+            inline_badge = '<span class="pill ok">inline-selected</span>'
+        elif finding.inline_eligible:
+            inline_badge = '<span class="pill info">inline-eligible</span>'
+        else:
+            inline_badge = '<span class="pill muted">off-hunk</span>'
 
     suppression_badge = ""
     if finding.suppression_rule:
@@ -1017,11 +1073,16 @@ def _render_dropped_audit_html(
             f"<li>{_inline_html(n)}</li>" for n in round_rec.notes
         )
         notes_block = f"<ul>{notes_items}</ul>" if notes_items else ""
+        fallback_msg = (
+            f"No verification report recorded (round {round_rec.status})."
+            if round_rec.status in {"skipped", "failed"}
+            else "Legacy round without structured verification_report; "
+            "judge and deterministic drop breakdown is unavailable."
+        )
         return (
             f'<details class="audit-details">'
             f"<summary>Dropped on verification ({total_dropped})</summary>"
-            f'<p class="meta">Legacy round without structured verification_report; '
-            f"judge and deterministic drop breakdown is unavailable.</p>"
+            f'<p class="meta">{html.escape(fallback_msg, quote=True)}</p>'
             f"{notes_block}"
             f"</details>"
         )
@@ -1067,10 +1128,36 @@ def _collapse_single_line(text: str, *, max_len: int = 180) -> str:
     return collapsed[: max_len - 1].rstrip() + "…"
 
 
+def _inline_code_text(text: str, *, max_len: int = 180) -> str:
+    return _collapse_single_line(text, max_len=max_len).replace("`", "")
+
+
 def _sanitize_marker_id(case_id: str) -> str:
     # Prevent HTML comment breakout while preserving standard case IDs verbatim.
     cleaned = redact_text(case_id).replace("\r", "").replace("\n", "")
-    return cleaned.replace("<", "").replace(">", "").replace("--", "-")
+    cleaned = cleaned.replace("<", "").replace(">", "")
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "-")
+    return cleaned
+
+
+def _normalize_report_relpath(raw_relpath: str) -> str | None:
+    """Validate and normalize a case-relative artifact path, rejecting traversal/schemes."""
+    if not isinstance(raw_relpath, str):
+        return None
+    rel = raw_relpath.strip()
+    if (
+        not rel
+        or _RAW_CONTROL_RE.search(rel)
+        or "\\" in rel
+        or ":" in rel
+        or rel.startswith("/")
+    ):
+        return None
+    parts = rel.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+    return "/".join(parts)
 
 
 def _judge_report_relpath(
@@ -1079,10 +1166,10 @@ def _judge_report_relpath(
     case_dir: Path | None = None,
 ) -> str | None:
     art = round_rec.stages.get("verifier_judge")
-    if art is None or not art.report_relpath:
+    if art is None:
         return None
-    rel = art.report_relpath.strip().lstrip("/")
-    if not rel or ".." in Path(rel).parts:
+    rel = _normalize_report_relpath(art.report_relpath)
+    if rel is None:
         return None
     if case_dir is not None:
         try:
@@ -1091,6 +1178,12 @@ def _judge_report_relpath(
             return None
         if not target.is_file():
             return None
+        rel_posix = target.relative_to(case_dir).as_posix()
+        if _normalize_report_relpath(rel_posix) is None or _sanitize_link_url(rel_posix) is None:
+            return None
+        return rel_posix
+    if _sanitize_link_url(rel) is None:
+        return None
     return rel
 
 
@@ -1115,7 +1208,10 @@ def format_pr_comment(
     marker_id = _sanitize_marker_id(redacted_case.case_id)
     marker = f"<!-- anvil-review:case={marker_id} -->"
     base_url = _sanitize_public_base_url(public_base_url)
+    safe_case_segment = redacted_case.case_id.strip()
+    valid_case_url_id = bool(safe_case_segment) and safe_case_segment not in {".", ".."}
     encoded_case = urllib.parse.quote(redacted_case.case_id, safe="")
+    display_case_id = _inline_code_text(redacted_case.case_id)
     root_path = Path(case_dir).resolve() if case_dir is not None else None
 
     if target_round is None:
@@ -1123,26 +1219,31 @@ def format_pr_comment(
             marker,
             "## Anvil Review",
             "",
-            f"- **Case:** `{redacted_case.case_id}` · No completed rounds.",
+            f"- **Case:** `{display_case_id}` · No completed rounds.",
         ]
-        if base_url is not None:
+        if base_url is not None and valid_case_url_id:
             case_url = f"{base_url}/cases/{encoded_case}/case.html"
             lines.append(f"- **Case File:** [Open Case File]({case_url})")
         return "\n".join(lines) + "\n"
 
     report = _parse_verification_report(target_round.verification_report)
     counts = _effective_counts(target_round, report)
-    rec = report.recommendation if report is not None else target_round.summary.recommendation
-    status = target_round.status
-    tier = target_round.resolved_tier
+    rec = _inline_code_text(
+        report.recommendation if report is not None else target_round.summary.recommendation
+    )
+    status = _inline_code_text(target_round.status)
+    tier = _inline_code_text(target_round.resolved_tier)
+    harness = _inline_code_text(target_round.harness)
+    head_short = _inline_code_text(target_round.head_sha[:12])
+    base_short = _inline_code_text(target_round.base_sha[:12])
 
     lines = [
         marker,
         f"## Anvil Review — Round {target_round.round_number}",
         "",
         f"- **Verdict:** `{rec}` · **Status:** `{status}` · **Tier:** `{tier}` · "
-        f"**Head:** `{target_round.head_sha[:12]}` · **Base:** `{target_round.base_sha[:12]}` · "
-        f"**Harness:** `{target_round.harness}`",
+        f"**Head:** `{head_short}` · **Base:** `{base_short}` · "
+        f"**Harness:** `{harness}`",
         f"- **Blockers:** {counts['blockers']} · **Should Fix:** {counts['should_fix']} · "
         f"**Subtract / Simplify:** {counts['subtract']} · **Nits:** {counts['nits']} · "
         f"**Suppressed:** {counts['suppressed']} · **Resolved:** {counts['resolved']} · "
@@ -1150,18 +1251,18 @@ def format_pr_comment(
         f"(judge: {counts['dropped_judge']}, deterministic: {counts['dropped_deterministic']})",
     ]
 
-    if status in {"skipped", "degraded", "failed"} or target_round.status_reason:
+    if target_round.status in {"skipped", "degraded", "failed"} or target_round.status_reason:
         reason = _collapse_single_line(
             target_round.status_reason or f"Round ended with status={status}", max_len=200
         )
         lines.append(f"- **Round notice ({status}):** {reason}")
 
-    if base_url is not None:
+    if base_url is not None and valid_case_url_id:
         case_url = f"{base_url}/cases/{encoded_case}/case.html"
         judge_rel = _judge_report_relpath(target_round, case_dir=root_path)
-        if judge_rel is not None and status not in {"skipped", "failed"}:
+        if judge_rel is not None and target_round.status not in {"skipped", "failed"}:
             encoded_rel = "/".join(
-                urllib.parse.quote(part, safe="") for part in Path(judge_rel).parts
+                urllib.parse.quote(part, safe="") for part in judge_rel.split("/")
             )
             judge_url = f"{base_url}/cases/{encoded_case}/{encoded_rel}"
             lines.append(
@@ -1172,7 +1273,7 @@ def format_pr_comment(
             lines.append(f"- **Reports:** [Open Case File]({case_url})")
     else:
         lines.append(
-            f"- **Case File:** `{redacted_case.case_id}` (Round {target_round.round_number})"
+            f"- **Case File:** `{display_case_id}` (Round {target_round.round_number})"
         )
 
     # Up to 5 concise key-takeaway bullets from top verified findings.
@@ -1193,10 +1294,13 @@ def format_pr_comment(
                 if f.line_start == f.line_end
                 else f"{f.line_start}-{f.line_end}"
             )
+            sev_s = _inline_code_text(f.severity)
+            st_s = _inline_code_text(f.status)
+            path_s = _inline_code_text(f.path)
             title_s = _collapse_single_line(f.title, max_len=100)
             why_s = _collapse_single_line(f.why_it_matters, max_len=120)
             detail = f"{title_s} — {why_s}" if why_s else title_s
-            lines.append(f"- **[`{f.severity}` · `{f.status}`] `{f.path}:{span}`:** {detail}")
+            lines.append(f"- **[`{sev_s}` · `{st_s}`] `{path_s}:{span}`:** {detail}")
     elif report is not None and report.summary_markdown.strip():
         lines.extend(
             ["", "### Summary", _collapse_single_line(report.summary_markdown, max_len=280)]
@@ -1337,15 +1441,24 @@ def render_case_bundle(
                 md_body = ""
                 source_exists = False
                 source_rel = ""
-                if art.report_relpath:
+                norm_rel = _normalize_report_relpath(art.report_relpath)
+                if norm_rel is not None:
                     try:
-                        src_md_path = _resolve_contained_path(root, art.report_relpath)
+                        src_md_path = _resolve_contained_path(root, norm_rel)
                     except ValueError:
                         src_md_path = None
                     if src_md_path is not None and src_md_path.is_file():
                         md_body = redact_text(src_md_path.read_text(encoding="utf-8"))
-                        source_exists = True
-                        source_rel = art.report_relpath.strip().lstrip("/")
+                        rel_parts = src_md_path.relative_to(root).parts
+                        rel_posix = "/".join(rel_parts)
+                        if (
+                            _normalize_report_relpath(rel_posix) is not None
+                            and _sanitize_link_url(rel_posix) is not None
+                        ):
+                            source_exists = True
+                            source_rel = "/".join(
+                                urllib.parse.quote(p, safe="") for p in rel_parts
+                            )
                 if st == "verifier_judge":
                     latest_judge_md = md_body
 

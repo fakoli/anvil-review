@@ -157,21 +157,21 @@ def test_markdown_to_html_constructs_and_xss_defense() -> None:
 
 
 def test_markdown_to_html_linear_time_on_adversarial_inputs() -> None:
-    adversarial = "\n\n".join(
-        [
-            "*" * 40000,
-            "_" * 40000,
-            "[" * 40000 + "](https://example.com)",
-            "`" * 40000,
-            "<http://" * 4000,
-            "| a " * 10000,
-        ]
-    )
-    start = time.monotonic()
-    out = markdown_to_html(adversarial)
-    elapsed = time.monotonic() - start
-    assert elapsed < 1.0
-    assert isinstance(out, str)
+    adversarial_cases = [
+        "*" * 40000,
+        "_" * 40000,
+        "[" * 40000 + "](https://example.com)",
+        "`" * 40000,
+        "[a](" * 10000,
+        "<http://" * 10000 + ">",
+        "| a " * 10000,
+    ]
+    for payload in adversarial_cases:
+        start = time.monotonic()
+        out = markdown_to_html(payload)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.2, f"slow render ({elapsed:.3f}s) for payload prefix {payload[:20]!r}"
+        assert isinstance(out, str)
 
 
 def test_render_structured_finding_cards_lifecycle_and_dropped_audit(
@@ -588,3 +588,202 @@ def test_render_redacts_secrets_from_html_md_and_pr_comment(tmp_path: Path) -> N
             assert secret not in content
     exp_html = (case_dir / "reports/round-01-explorer.html").read_text(encoding="utf-8")
     assert gh_pat not in exp_html
+
+
+def test_markdown_backslash_escapes_percent_traversal_and_nested_lists() -> None:
+    md = "\n".join(
+        [
+            "| H1 | H2 |",
+            "| --- | --- |",
+            "| foo \\\\| bar |",
+            "| x | y \\\\|",
+            "",
+            "*foo\\\\* and *bar \\` baz*",
+            "",
+            "1. First",
+            "2. Second",
+            "   - Nested A",
+            "   - Nested B",
+            "3. Third",
+            "",
+            "[pct-dot](%2e%2e/secret) [pct-nested](reports/%2e%2e/%2e%2e/secret) "
+            "[pct-slash](%2fetc%2fpasswd) [upper](HTTPS://example.com/Path)",
+        ]
+    )
+    rendered = markdown_to_html(md)
+    _assert_strict_csp_html(rendered)
+
+    assert "<td>foo \\</td>" in rendered or "foo \\" in rendered
+    assert "<td>y \\</td>" in rendered or "y \\" in rendered
+    assert "<em>foo\\</em>" in rendered
+    assert "<em>bar ` baz</em>" in rendered
+    assert (
+        "<li>Second<ul><li>Nested A</li><li>Nested B</li></ul></li><li>Third</li>"
+        in rendered.replace("\n", "")
+    )
+    assert "%2e%2e" not in rendered.lower()
+    assert "%2fetc" not in rendered.lower()
+    assert '<a href="HTTPS://example.com/Path" rel="noopener noreferrer">upper</a>' in rendered
+
+
+def test_raw_link_normalization_marker_sanitization_and_failed_round_comment(
+    tmp_path: Path,
+) -> None:
+    # 1. Unsafe report_relpath values (traversal, javascript:, spaces) never leak as Raw/judge links
+    case_dir = tmp_path / "case-unsafe-rel"
+    (case_dir / "case.json").parent.mkdir(parents=True, exist_ok=True)
+    (case_dir / "case.json").write_text("{}", encoding="utf-8")
+    rounds_dir = case_dir / "rounds" / "round-01"
+    rounds_dir.mkdir(parents=True, exist_ok=True)
+    (rounds_dir / "my report.md").write_text("# Space report\n", encoding="utf-8")
+    (rounds_dir / "javascript:alert(1)").write_text("# JS name\n", encoding="utf-8")
+
+    rnd_unsafe = RoundRecord(
+        round_number=1,
+        created_at="2026-12-05T12:20:00+00:00",
+        base_sha="aaaa",
+        head_sha="bbbb",
+        prior_head_sha=None,
+        harness="claude",
+        stages={
+            "explorer": StageArtifact("explorer", "claude", None, 0, 0.1, "rounds/round-01/../../case.json"),
+            "subtraction": StageArtifact("subtraction", "claude", None, 0, 0.1, "rounds/round-01/javascript:alert(1)"),
+            "verifier_judge": StageArtifact("verifier_judge", "claude", None, 0, 0.1, "rounds/round-01/my report.md"),
+        },
+        summary=ReviewSummary("Comment"),
+    )
+    case_unsafe = CaseRecord(
+        case_id="a---b",
+        title="Unsafe paths",
+        repo="org/repo",
+        base_ref="main",
+        created_at="2026-12-05T12:20:00+00:00",
+        rounds=[rnd_unsafe],
+    )
+    outs = render_case_bundle(
+        case_dir, case_unsafe, public_base_url="https://reviews.example.com"
+    )
+    case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
+    _assert_strict_csp_html(case_html)
+    assert "case.json" not in case_html
+    assert "javascript:alert" not in case_html
+    assert "my%20report.md" not in case_html
+    assert ">Raw<" not in case_html
+
+    pr_comment = Path(outs["pr_comment_md"]).read_text(encoding="utf-8")
+    assert "<!-- anvil-review:case=a-b -->" in pr_comment
+    assert "--" not in pr_comment.splitlines()[0].removeprefix("<!-- ").removesuffix(" -->")
+    assert "my%20report.md" not in pr_comment
+    assert "verifier_judge" not in pr_comment
+
+    # 2. Failed round PR comment, '..' / newline / backtick case_id, and ')' in public_base_url
+    failed_rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-05T12:25:00+00:00",
+        base_sha="aaaa",
+        head_sha="bbbb",
+        prior_head_sha=None,
+        harness="codex",
+        stages={"verifier_judge": StageArtifact("verifier_judge", "codex", None, 1, 0.5, "rounds/round-01/verifier_judge.md")},
+        summary=ReviewSummary("Error"),
+        status="failed",
+        tier="standard",
+        status_reason="Judge timed out after 300s",
+    )
+    (case_dir / "rounds/round-01/verifier_judge.md").write_text("# Error\n", encoding="utf-8")
+    failed_case = CaseRecord(
+        case_id="case-failed",
+        title="Failed round",
+        repo="org/repo",
+        base_ref="main",
+        created_at="2026-12-05T12:25:00+00:00",
+        rounds=[failed_rnd],
+    )
+    outs_failed = render_case_bundle(
+        case_dir, failed_case, public_base_url="https://reviews.example.com"
+    )
+    failed_html = Path(outs_failed["case_html"]).read_text(encoding="utf-8")
+    assert "Legacy round without structured verification_report" not in failed_html
+    assert "No verification report recorded (round failed)." in failed_html
+    failed_comment = Path(outs_failed["pr_comment_md"]).read_text(encoding="utf-8")
+    assert "https://reviews.example.com/cases/case-failed/case.html" in failed_comment
+    assert "verifier_judge.md" not in failed_comment
+    assert "Judge timed out after 300s" in failed_comment
+
+    dotdot_case = CaseRecord("..", "DotDot", "org/repo", "main", "2026-12-05T12:25:00+00:00", [failed_rnd])
+    dotdot_comment = format_pr_comment(
+        dotdot_case, latest_round=failed_rnd, public_base_url="https://reviews.example.com"
+    )
+    assert "/cases/../case.html" not in dotdot_comment
+    assert "https://reviews.example.com" not in dotdot_comment
+
+    bad_paren_comment = format_pr_comment(
+        failed_case, latest_round=failed_rnd, public_base_url="https://reviews.example.com/a)b"
+    )
+    assert "https://reviews.example.com/a)b" not in bad_paren_comment
+
+    nl_case = CaseRecord("c\n`bad`", "NL", "org/repo", "main", "2026-12-05T12:25:00+00:00", [failed_rnd])
+    nl_comment = format_pr_comment(nl_case, latest_round=failed_rnd)
+    assert "`c bad`" in nl_comment
+
+
+def test_suppressed_resolved_omit_off_hunk_and_dropped_judge_count_fallback(
+    tmp_path: Path,
+) -> None:
+    case_dir = tmp_path / "case-nits"
+    f_supp = Finding(
+        finding_id="FS1",
+        severity="nit",
+        category="style",
+        path="src/a.py",
+        line_start=1,
+        line_end=1,
+        side="RIGHT",
+        title="Suppressed item",
+        evidence="e",
+        why_it_matters="w",
+        suggested_fix="s",
+        verification_proof="p",
+        status="suppressed",
+        suppression_rule="severity=nit",
+    )
+    f_res = Finding(
+        finding_id="FR1",
+        severity="should_fix",
+        category="correctness",
+        path="src/b.py",
+        line_start=2,
+        line_end=2,
+        side="RIGHT",
+        title="Resolved item",
+        evidence="e",
+        why_it_matters="w",
+        suggested_fix="s",
+        verification_proof="p",
+        status="resolved",
+    )
+    rep = VerificationReport(
+        recommendation="Approve",
+        suppressed_findings=[f_supp],
+        resolved_findings=[f_res],
+        dropped_judge=[DroppedFinding(title="Claim", reason="Unproven")],
+        dropped_judge_count=0,
+        counts={},
+    )
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-05T12:30:00+00:00",
+        base_sha="aaa",
+        head_sha="bbb",
+        prior_head_sha=None,
+        harness="claude",
+        summary=ReviewSummary("Approve"),
+        verification_report=rep.to_dict(),
+    )
+    outs = render_case_bundle(
+        case_dir,
+        CaseRecord("c-nits", "Nits", "org/repo", "main", "2026-12-05T12:30:00+00:00", [rnd]),
+    )
+    case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
+    assert "off-hunk" not in case_html
+    assert "Dropped on verification (1: 1 judge, 0 deterministic)" in case_html
