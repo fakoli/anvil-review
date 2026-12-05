@@ -1,29 +1,148 @@
-"""CLI interface for Anvil Review."""
+"""Thin CLI interface for Anvil Review."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
-from pathlib import Path
 import os
-from typing import Sequence
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+from typing import Any, Callable, Sequence
 
 from .case_store import load_or_create_case
-from .github_app import route_github_event, verify_webhook_signature
-from .harnesses import probe_harnesses
-from .models import SPECIALIST_STAGES
+from .coordinator import (
+    CoordinatorConfig,
+    CoordinatorError,
+    NoOpPublisher,
+    ReviewCoordinator,
+    ReviewPublisher,
+)
+from .eval_harness import (
+    DEFAULT_ABLATION_PROFILES,
+    EVAL_PROFILES,
+    format_ablation_markdown,
+    run_ablation,
+    run_evaluation,
+    write_eval_receipt,
+)
+from .github_app import (
+    AppServers,
+    DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+    GitHubAppConfig,
+    _validate_public_base_url,
+    create_app_servers,
+    route_github_event,
+    verify_webhook_signature,
+)
+from .github_client import (
+    GitHubAPIError,
+    GitHubAppClient,
+    GitHubAuthError,
+    load_private_key_pem,
+)
+from .github_publisher import GitHubReviewPublisher
+from .harnesses import HarnessError, probe_harnesses
+from .models import REVIEW_TIERS
 from .pipeline import run_review_pipeline
+from .queue_store import QueueStore
+from .redact import redact_text
 from .render import render_case_bundle
+from .sandbox import SandboxConfig, SandboxError
+from .verify import DEFAULT_MAX_INLINE_COMMENTS
 
 
-def _parse_stage_overrides(items: list[str]) -> dict[str, str]:
+@dataclass(slots=True)
+class ServeRuntime:
+    """Resolved runtime components for ``anvil-review serve``."""
+
+    app_config: GitHubAppConfig
+    coordinator_config: CoordinatorConfig
+    store: QueueStore
+    publisher: ReviewPublisher
+    coordinator: ReviewCoordinator
+    client: GitHubAppClient | None
+    cases_dir: Path
+    github_configured: bool
+
+
+def _parse_stage_overrides(items: Sequence[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in items:
         if "=" not in item:
             raise ValueError(f"Expected STAGE=HARNESS, got {item!r}")
         stage, harness = item.split("=", 1)
-        out[stage.strip()] = harness.strip()
+        stage_name = stage.strip()
+        harness_name = harness.strip()
+        if not stage_name or not harness_name:
+            raise ValueError(f"Expected non-empty STAGE=HARNESS, got {item!r}")
+        out[stage_name] = harness_name
     return out
+
+
+def _add_openshell_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--sandbox-backend",
+        choices=("local", "openshell"),
+        default="local",
+        help="Execution isolation backend",
+    )
+    parser.add_argument(
+        "--openshell-binary",
+        default="openshell",
+        help="OpenShell CLI binary name or path",
+    )
+    parser.add_argument(
+        "--openshell-gateway",
+        default=None,
+        help="Optional OpenShell gateway name",
+    )
+    parser.add_argument(
+        "--openshell-template",
+        default=None,
+        help="Optional OpenShell sandbox template",
+    )
+    parser.add_argument(
+        "--openshell-policy",
+        default=None,
+        help="Optional OpenShell policy YAML/JSON file path",
+    )
+    parser.add_argument(
+        "--openshell-provider",
+        action="append",
+        default=[],
+        help="OpenShell provider attachment (repeatable)",
+    )
+    parser.add_argument(
+        "--openshell-cpu",
+        default=None,
+        help="Optional OpenShell CPU allocation",
+    )
+    parser.add_argument(
+        "--openshell-memory",
+        default=None,
+        help="Optional OpenShell memory allocation",
+    )
+
+
+def _build_sandbox_config(args: argparse.Namespace) -> SandboxConfig:
+    try:
+        return SandboxConfig(
+            backend=args.sandbox_backend,
+            openshell_binary=args.openshell_binary,
+            gateway=args.openshell_gateway,
+            template=args.openshell_template,
+            policy_path=args.openshell_policy,
+            providers=tuple(args.openshell_provider),
+            cpu=args.openshell_cpu,
+            memory=args.openshell_memory,
+        )
+    except SandboxError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -37,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_h = sub.add_parser("harnesses", help="Inspect available local CLI harnesses")
     p_h.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_run = sub.add_parser("run", help="Run 3-stage adversarial review and render Case File")
+    p_run = sub.add_parser("run", help="Run adversarial review and render Case File")
     p_run.add_argument("--repo", required=True, help="Target git repository path")
     p_run.add_argument("--base", required=True, help="Base git ref/SHA to diff against")
     p_run.add_argument("--head", default="HEAD", help="Head git ref/SHA or WORKTREE")
@@ -55,22 +174,702 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
     p_run.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
     p_run.add_argument(
+        "--tier",
+        choices=REVIEW_TIERS,
+        default="auto",
+        help="Review depth tier (auto, skip, light, standard, deep)",
+    )
+    p_run.add_argument(
         "--stages",
-        default=",".join(SPECIALIST_STAGES),
-        help="Comma-separated specialist stages to run in Stage 2",
+        default=None,
+        help="Comma-separated specialist stages to run in Stage 2 (overrides tier specialists)",
+    )
+    _add_openshell_flags(p_run)
+    p_run.add_argument(
+        "--public-base-url",
+        default=None,
+        help="Optional public HTTP/HTTPS base URL for Case File links",
+    )
+    p_run.add_argument(
+        "--no-language-hints",
+        action="store_true",
+        help="Disable language-specific review hint overlays",
+    )
+    p_run.add_argument(
+        "--strict-specialists",
+        action="store_true",
+        help="Fail the review round if any Stage 2 specialist fails",
     )
     p_run.add_argument("--json", action="store_true", help="Emit JSON summary")
 
     p_ren = sub.add_parser("render", help="Re-render static HTML/Markdown from an existing Case File")
     p_ren.add_argument("--case-dir", required=True, help="Existing Case File directory")
+    p_ren.add_argument(
+        "--public-base-url",
+        default=None,
+        help="Optional public HTTP/HTTPS base URL for Case File links",
+    )
+    p_ren.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_wh = sub.add_parser("webhook-check", help="Dry-run GitHub webhook signature & routing")
     p_wh.add_argument("--event", required=True, help="GitHub event header (e.g. pull_request)")
     p_wh.add_argument("--payload", required=True, help="Path to JSON payload file")
     p_wh.add_argument("--signature", default=None, help="Optional X-Hub-Signature-256 value")
     p_wh.add_argument("--secret-env", default=None, help="Env var holding webhook secret")
+    p_wh.add_argument("--bot-mention", default="@anvil-review", help="Bot mention trigger")
+    p_wh.add_argument(
+        "--opt-out-tag",
+        default="#anvil-review:ignore",
+        help="Opt-out marker tag",
+    )
+    p_wh.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_srv = sub.add_parser("serve", help="Run loopback webhook listener, Case File server, and queue coordinator")
+    p_srv.add_argument("--bind-host", default="127.0.0.1", help="Loopback bind IP (default 127.0.0.1)")
+    p_srv.add_argument("--bind-port", type=int, default=8787, help="Webhook HTTP bind port")
+    p_srv.add_argument(
+        "--cases-bind-port",
+        type=int,
+        default=None,
+        help="Optional separate port for read-only static Case File serving",
+    )
+    p_srv.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        help="Allow binding to a non-loopback address",
+    )
+    p_srv.add_argument(
+        "--public-base-url",
+        default=None,
+        help="Optional public HTTP/HTTPS base URL for Case File links",
+    )
+    p_srv.add_argument(
+        "--cases-dir",
+        default=".anvil-review/cases",
+        help="Root directory for rendered Case Files",
+    )
+    p_srv.add_argument(
+        "--db-path",
+        default=".anvil-review/queue.sqlite3",
+        help="SQLite queue database path",
+    )
+    p_srv.add_argument(
+        "--debounce-seconds",
+        type=float,
+        default=15.0,
+        help="Per-PR webhook debounce window in seconds",
+    )
+    p_srv.add_argument(
+        "--max-webhook-body-bytes",
+        type=int,
+        default=DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+        help="Maximum allowed webhook request body size in bytes",
+    )
+    p_srv.add_argument(
+        "--max-workers",
+        type=int,
+        default=2,
+        help="Maximum concurrent PR review jobs",
+    )
+    p_srv.add_argument("--harness", default="claude", help="Default CLI harness")
+    p_srv.add_argument(
+        "--stage-harness",
+        action="append",
+        default=[],
+        help="Override harness for one stage (STAGE=HARNESS)",
+    )
+    p_srv.add_argument(
+        "--tier",
+        choices=REVIEW_TIERS,
+        default="auto",
+        help="Default review depth tier",
+    )
+    p_srv.add_argument("--model", default=None, help="Optional model override")
+    p_srv.add_argument("--effort", default=None, help="Optional reasoning/effort override")
+    p_srv.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
+    _add_openshell_flags(p_srv)
+    p_srv.add_argument(
+        "--allow-unsandboxed-forks",
+        action="store_true",
+        default=False,
+        help="Allow reviewing external fork PRs without OpenShell isolation",
+    )
+    p_srv.add_argument("--repos-dir", default=None, help="Optional local bare/mirror repos root")
+    p_srv.add_argument(
+        "--repo-url-template",
+        default=None,
+        help="Optional git clone URL template ({repo_full_name}, {owner}, {repo})",
+    )
+    p_srv.add_argument("--bot-mention", default="@anvil-review", help="Bot mention trigger")
+    p_srv.add_argument(
+        "--opt-out-tag",
+        default="#anvil-review:ignore",
+        help="Opt-out marker tag",
+    )
+    p_srv.add_argument("--app-id", default=None, help="Optional GitHub App ID")
+    p_srv.add_argument(
+        "--app-id-env",
+        default="ANVIL_REVIEW_APP_ID",
+        help="Env var holding GitHub App ID",
+    )
+    p_srv.add_argument(
+        "--webhook-secret-env",
+        default="ANVIL_REVIEW_WEBHOOK_SECRET",
+        help="Env var holding GitHub webhook secret",
+    )
+    p_srv.add_argument(
+        "--private-key-path",
+        default=None,
+        help="Path to GitHub App PEM private key file (or ANVIL_REVIEW_PRIVATE_KEY_PATH env)",
+    )
+    p_srv.add_argument(
+        "--private-key-env",
+        default="ANVIL_REVIEW_PRIVATE_KEY_PEM",
+        help="Env var holding GitHub App PEM private key",
+    )
+    p_srv.add_argument(
+        "--api-base-url",
+        default="https://api.github.com",
+        help="GitHub REST API base URL",
+    )
+    p_srv.add_argument("--check-name", default="Anvil Review", help="GitHub Check Run name")
+    p_srv.add_argument(
+        "--max-inline-comments",
+        type=int,
+        default=DEFAULT_MAX_INLINE_COMMENTS,
+        help="Maximum inline review comments per round",
+    )
+    p_srv.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate configuration and exit without binding ports",
+    )
+    p_srv.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_eval = sub.add_parser("eval", help="Run empirical corpus evaluation or stage ablation")
+    p_eval.add_argument("--manifest", required=True, help="Path to corpus manifest JSON")
+    p_eval.add_argument("--out", default=None, help="Optional output JSON receipt path")
+    p_eval.add_argument(
+        "--markdown-out",
+        default=None,
+        help="Optional output Markdown ablation table path",
+    )
+    p_eval.add_argument(
+        "--ablation",
+        action="store_true",
+        help="Run multi-profile stage-count ablation",
+    )
+    p_eval.add_argument(
+        "--profile",
+        default="standard_3spec",
+        choices=tuple(EVAL_PROFILES.keys()),
+        help="Single evaluation profile name",
+    )
+    p_eval.add_argument(
+        "--profiles",
+        default=None,
+        help="Comma-separated list of ablation profile names",
+    )
+    p_eval.add_argument(
+        "--select-profile",
+        default=None,
+        help="Explicitly select a winning ablation profile",
+    )
+    p_eval.add_argument("--harness", default="claude", help="Default review CLI harness")
+    p_eval.add_argument("--model", default=None, help="Optional review model override")
+    p_eval.add_argument("--effort", default=None, help="Optional reasoning/effort override")
+    p_eval.add_argument(
+        "--stage-harness",
+        action="append",
+        default=[],
+        help="Override harness for one stage (STAGE=HARNESS)",
+    )
+    p_eval.add_argument("--judge-harness", default=None, help="Optional evaluation judge harness")
+    p_eval.add_argument("--judge-model", default=None, help="Optional evaluation judge model")
+    p_eval.add_argument(
+        "--no-independent-judge",
+        action="store_true",
+        help="Disable independent-judge enforcement",
+    )
+    p_eval.add_argument(
+        "--sandbox-backend",
+        choices=("local", "openshell"),
+        default="local",
+        help="Execution isolation backend",
+    )
+    p_eval.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
+    p_eval.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
+    p_eval.add_argument("--out-dir", default=None, help="Optional evaluation Case Files output dir")
+    p_eval.add_argument("--json", action="store_true", help="Emit JSON output")
 
     return parser
+
+
+def _format_harness_summary_line(name: str, info: dict[str, Any]) -> str:
+    available = bool(info.get("available"))
+    path_val = info.get("path") if available else "missing"
+    version_val = info.get("version") or "-"
+    parts = [
+        f"{name:8s}",
+        f"available={str(available):5s}",
+        f"version={version_val}",
+        f"path={path_val}",
+    ]
+    for key in (
+        "read_only_mode",
+        "confinement_mode",
+        "sandbox_compatible",
+        "supports_json_schema",
+        "supports_effort",
+        "supports_model",
+        "auth_status",
+    ):
+        if key in info and info[key] is not None:
+            parts.append(f"{key}={info[key]}")
+    return " ".join(parts)
+
+
+def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
+    """Validate flags/env and build the non-blocking ``serve`` runtime bundle."""
+    webhook_secret = os.environ.get(args.webhook_secret_env, "")
+    if not webhook_secret:
+        raise ValueError(
+            f"Missing webhook secret in environment variable {args.webhook_secret_env!r}"
+        )
+
+    if isinstance(args.max_inline_comments, bool) or args.max_inline_comments < 0:
+        raise ValueError("max_inline_comments must be a non-negative integer")
+
+    app_id = (
+        args.app_id.strip()
+        if isinstance(args.app_id, str)
+        else os.environ.get(args.app_id_env, "").strip()
+    )
+    key_path = args.private_key_path or os.environ.get("ANVIL_REVIEW_PRIVATE_KEY_PATH", "").strip()
+    private_key_pem: str | None = None
+    if key_path:
+        private_key_pem = load_private_key_pem(key_path)
+    else:
+        env_pem = os.environ.get(args.private_key_env, "")
+        if env_pem.strip():
+            private_key_pem = env_pem
+
+    if bool(app_id) != bool(private_key_pem):
+        raise ValueError(
+            "Both GitHub App ID and private key must be configured together "
+            "for GitHub publishing"
+        )
+
+    cases_dir = Path(args.cases_dir).resolve()
+    raw_db_path = str(args.db_path)
+    db_path: Path | str = ":memory:" if raw_db_path == ":memory:" else Path(raw_db_path).resolve()
+
+    overrides = _parse_stage_overrides(args.stage_harness)
+    sandbox_cfg = _build_sandbox_config(args)
+
+    app_config = GitHubAppConfig(
+        app_id=app_id,
+        webhook_secret=webhook_secret,
+        bot_mention=args.bot_mention,
+        opt_out_tag=args.opt_out_tag,
+        bind_host=args.bind_host,
+        bind_port=args.bind_port,
+        cases_bind_port=args.cases_bind_port,
+        public_base_url=args.public_base_url,
+        cases_dir=cases_dir,
+        debounce_seconds=args.debounce_seconds,
+        max_webhook_body_bytes=args.max_webhook_body_bytes,
+        private_key_pem=None,
+        harness=args.harness,
+        allow_non_loopback=args.allow_non_loopback,
+    )
+
+    coordinator_config = CoordinatorConfig(
+        cases_dir=cases_dir,
+        sandbox_backend=args.sandbox_backend,
+        sandbox_config=sandbox_cfg,
+        allow_unsandboxed_forks=args.allow_unsandboxed_forks,
+        max_workers=args.max_workers,
+        debounce_seconds=args.debounce_seconds,
+        harness_name=args.harness,
+        stage_harnesses=overrides or None,
+        model=args.model,
+        effort=args.effort,
+        tier=args.tier,
+        timeout_s=args.timeout,
+        public_base_url=app_config.public_base_url,
+        repos_dir=args.repos_dir,
+        repo_url_template=args.repo_url_template,
+    )
+
+    client: GitHubAppClient | None = None
+    github_configured = bool(app_id and private_key_pem)
+    if github_configured:
+        assert private_key_pem is not None
+        client = GitHubAppClient(
+            app_id,
+            private_key_pem,
+            api_base_url=args.api_base_url,
+        )
+
+    store = QueueStore(db_path)
+    try:
+        publisher: ReviewPublisher
+        if client is not None:
+            publisher = GitHubReviewPublisher(
+                client,
+                store,
+                cases_root=cases_dir,
+                public_base_url=app_config.public_base_url,
+                check_name=args.check_name,
+                max_inline_comments=args.max_inline_comments,
+            )
+        else:
+            publisher = NoOpPublisher()
+
+        coordinator = ReviewCoordinator(
+            store,
+            coordinator_config,
+            publisher=publisher,
+        )
+    except BaseException:
+        store.close()
+        raise
+
+    return ServeRuntime(
+        app_config=app_config,
+        coordinator_config=coordinator_config,
+        store=store,
+        publisher=publisher,
+        coordinator=coordinator,
+        client=client,
+        cases_dir=cases_dir,
+        github_configured=github_configured,
+    )
+
+
+def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "mode": "split" if runtime.app_config.cases_bind_port is not None else "combined",
+        "bind_host": runtime.app_config.bind_host,
+        "bind_port": runtime.app_config.bind_port,
+        "cases_bind_port": runtime.app_config.cases_bind_port,
+        "public_base_url": runtime.app_config.public_base_url,
+        "cases_dir": str(runtime.cases_dir),
+        "db_path": str(runtime.store.db_path),
+        "sandbox_backend": runtime.coordinator_config.sandbox_backend,
+        "allow_unsandboxed_forks": runtime.coordinator_config.allow_unsandboxed_forks,
+        "tier": runtime.coordinator_config.tier,
+        "harness": runtime.coordinator_config.harness_name,
+        "github_configured": runtime.github_configured,
+        "app_id": runtime.app_config.app_id or None,
+        "api_base_url": runtime.client.api_base_url if runtime.client is not None else None,
+    }
+
+
+def run_serve_loop(
+    runtime: ServeRuntime,
+    *,
+    stop_event: threading.Event | None = None,
+    on_ready: Callable[[AppServers], None] | None = None,
+    emit_json: bool = False,
+) -> int:
+    """Start coordinator and HTTP servers and block until ``stop_event`` or signal."""
+    active_stop = stop_event or threading.Event()
+    servers: AppServers | None = None
+    wh_thread: threading.Thread | None = None
+    cases_thread: threading.Thread | None = None
+    wh_started = False
+    cases_started = False
+    sigterm_received = False
+    prev_sigterm: Any = None
+    installed_sigterm = False
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            def _handle_signal(signum: int, frame: Any) -> None:
+                nonlocal sigterm_received
+                del signum, frame
+                sigterm_received = True
+
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_signal)
+            installed_sigterm = True
+
+        runtime.cases_dir.mkdir(parents=True, exist_ok=True)
+        servers = create_app_servers(
+            runtime.app_config,
+            queue_store=runtime.store,
+            on_job_enqueued=lambda job: runtime.coordinator.supersede_in_flight(
+                job.repo_full_name, job.pr_number, active_job_id=job.job_id
+            ),
+            cases_dir=runtime.cases_dir,
+        )
+        runtime.coordinator.start()
+
+        wh_thread = threading.Thread(
+            target=servers.webhook_server.serve_forever,
+            name="anvil-review-webhook-http",
+            daemon=True,
+        )
+        wh_thread.start()
+        wh_started = True
+
+        if servers.cases_server is not None:
+            cases_thread = threading.Thread(
+                target=servers.cases_server.serve_forever,
+                name="anvil-review-cases-http",
+                daemon=True,
+            )
+            cases_thread.start()
+            cases_started = True
+
+        webhook_port = int(servers.webhook_server.server_address[1])
+        cases_port = (
+            int(servers.cases_server.server_address[1])
+            if servers.cases_server is not None
+            else None
+        )
+        ready_info = {
+            "ok": True,
+            "status": "listening",
+            "bind_host": runtime.app_config.bind_host,
+            "webhook_port": webhook_port,
+            "cases_port": cases_port,
+            "github_configured": runtime.github_configured,
+        }
+        if emit_json:
+            print(json.dumps(ready_info), flush=True)
+        else:
+            cases_note = (
+                f" cases_port={cases_port}" if cases_port is not None else " mode=combined"
+            )
+            print(
+                f"Listening on {runtime.app_config.bind_host}:{webhook_port}"
+                f"{cases_note} github_configured={runtime.github_configured}",
+                flush=True,
+            )
+
+        try:
+            if on_ready is not None:
+                on_ready(servers)
+            while not sigterm_received and not active_stop.wait(timeout=0.25):
+                pass
+            if sigterm_received:
+                active_stop.set()
+        except KeyboardInterrupt:
+            active_stop.set()
+        return 0
+    finally:
+        if servers is not None:
+            try:
+                try:
+                    if wh_started:
+                        servers.webhook_server.shutdown()
+                finally:
+                    try:
+                        servers.webhook_server.server_close()
+                    finally:
+                        if servers.cases_server is not None:
+                            try:
+                                if cases_started:
+                                    servers.cases_server.shutdown()
+                            finally:
+                                servers.cases_server.server_close()
+            finally:
+                if wh_started and wh_thread is not None:
+                    wh_thread.join(timeout=2.0)
+                if cases_started and cases_thread is not None:
+                    cases_thread.join(timeout=2.0)
+        try:
+            runtime.coordinator.stop(cancel_in_flight=True)
+        finally:
+            try:
+                runtime.store.close()
+            finally:
+                if installed_sigterm:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+def _handle_harnesses(args: argparse.Namespace) -> int:
+    data = probe_harnesses()
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        for name, info in data.items():
+            print(_format_harness_summary_line(name, info))
+    return 0
+
+
+def _handle_run(args: argparse.Namespace) -> int:
+    specialists: tuple[str, ...] | None = None
+    if args.stages is not None:
+        parsed_stages = tuple(s.strip() for s in args.stages.split(",") if s.strip())
+        if not parsed_stages:
+            raise ValueError("--stages must specify at least one specialist stage")
+        specialists = parsed_stages
+
+    overrides = _parse_stage_overrides(args.stage_harness)
+    sandbox_cfg = _build_sandbox_config(args)
+    public_base_url = _validate_public_base_url(args.public_base_url)
+
+    result = run_review_pipeline(
+        repo=args.repo,
+        base_ref=args.base,
+        head_ref=args.head,
+        out_dir=args.out,
+        harness_name=args.harness,
+        stage_harnesses=overrides,
+        model=args.model,
+        effort=args.effort,
+        title=args.title,
+        timeout_s=args.timeout,
+        max_workers=args.max_workers,
+        specialists=specialists,
+        tier=args.tier,
+        sandbox_backend=args.sandbox_backend,
+        sandbox_config=sandbox_cfg,
+        include_language_hints=not args.no_language_hints,
+        strict_specialists=args.strict_specialists,
+    )
+
+    if public_base_url is not None:
+        out_path = Path(args.out).resolve()
+        case = load_or_create_case(
+            out_path,
+            repo=str(args.repo),
+            base_ref=str(args.base),
+            title=str(args.title),
+        )
+        result["outputs"] = render_case_bundle(
+            out_path,
+            case,
+            public_base_url=public_base_url,
+        )
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        s: Any = result["summary"]
+        outs: Any = result["outputs"]
+        print(
+            f"Round {result['round_number']} {result.get('status', 'completed')} "
+            f"({str(result['head_sha'])[:12]}, tier={result.get('tier', 'auto')}): "
+            f"{s['recommendation']} "
+            f"[blockers={s['blockers']} should_fix={s['should_fix']} "
+            f"subtract={s['subtract']} nits={s['nits']} dropped={s['dropped']}]"
+        )
+        print(f"Case HTML: {outs['case_html']}")
+        print(f"PR Comment: {outs['pr_comment_md']}")
+
+    return 0 if result.get("ok") else 1
+
+
+def _handle_render(args: argparse.Namespace) -> int:
+    case_dir = Path(args.case_dir).resolve()
+    public_base_url = _validate_public_base_url(args.public_base_url)
+    case = load_or_create_case(case_dir, repo=str(case_dir), base_ref="HEAD")
+    outs = render_case_bundle(case_dir, case, public_base_url=public_base_url)
+    print(json.dumps(outs, indent=2))
+    return 0
+
+
+def _handle_webhook_check(args: argparse.Namespace) -> int:
+    raw = Path(args.payload).read_bytes()
+    sig_ok: bool | None = None
+    if args.secret_env:
+        secret = os.environ.get(args.secret_env, "")
+        sig_ok = verify_webhook_signature(secret, raw, args.signature)
+    payload_obj = json.loads(raw.decode("utf-8"))
+    decision = route_github_event(
+        args.event,
+        payload_obj,
+        bot_mention=args.bot_mention,
+        opt_out_tag=args.opt_out_tag,
+    )
+    out = {"signature_valid": sig_ok, **decision.to_dict()}
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _handle_serve(args: argparse.Namespace) -> int:
+    runtime = build_serve_runtime(args)
+    if args.check_config:
+        try:
+            print(json.dumps(_serve_config_summary(runtime), indent=2))
+        finally:
+            runtime.store.close()
+        return 0
+    return run_serve_loop(runtime, emit_json=args.json)
+
+
+def _handle_eval(args: argparse.Namespace) -> int:
+    overrides = _parse_stage_overrides(args.stage_harness)
+    is_ablation = bool(args.ablation or args.profiles is not None)
+    if args.markdown_out and not is_ablation:
+        raise ValueError("--markdown-out requires --ablation or --profiles")
+    if args.select_profile is not None and not is_ablation:
+        raise ValueError("--select-profile requires --ablation or --profiles")
+
+    common_kwargs: dict[str, Any] = {
+        "review_harness": args.harness,
+        "review_model": args.model,
+        "effort": args.effort,
+        "stage_harnesses": overrides or None,
+        "judge_harness": args.judge_harness,
+        "judge_model": args.judge_model,
+        "independent_judge": not args.no_independent_judge,
+        "out_dir": args.out_dir,
+        "sandbox_backend": args.sandbox_backend,
+        "timeout_s": args.timeout,
+        "max_workers": args.max_workers,
+    }
+
+    if is_ablation:
+        profiles = (
+            tuple(p.strip() for p in args.profiles.split(",") if p.strip())
+            if args.profiles is not None
+            else DEFAULT_ABLATION_PROFILES
+        )
+        receipt = run_ablation(
+            args.manifest,
+            profiles=profiles,
+            select_profile=args.select_profile,
+            **common_kwargs,
+        )
+    else:
+        receipt = run_evaluation(
+            args.manifest,
+            profile=args.profile,
+            **common_kwargs,
+        )
+
+    if args.out:
+        write_eval_receipt(args.out, receipt)
+
+    if args.markdown_out:
+        md_text = format_ablation_markdown(receipt["comparison"])
+        md_path = Path(args.markdown_out).resolve()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md_text, encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        sel = receipt["selected_profile"]
+        print(
+            f"Eval ({receipt['status']}): profile={sel['profile']} "
+            f"precision={sel['precision_pct']}% recall={sel['recall_pct']}% "
+            f"f1={sel['f1_pct']}% clean_fpr={sel['clean_pr_fpr_pct']}% "
+            f"p50={sel['p50_latency_s']}s p95={sel['p95_latency_s']}s"
+        )
+        if args.out:
+            print(f"Receipt: {Path(args.out).resolve()}")
+        if args.markdown_out:
+            print(f"Markdown: {Path(args.markdown_out).resolve()}")
+
+    return 0 if receipt.get("status") != "failed" else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -78,64 +877,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "harnesses":
-        data = probe_harnesses()
-        if args.json:
-            print(json.dumps(data, indent=2))
-        else:
-            for name, info in data.items():
-                status = info["path"] if info["available"] else "missing"
-                print(f"{name:8s} available={str(info['available']):5s} path={status}")
-        return 0
+    handlers: dict[str, Callable[[argparse.Namespace], int]] = {
+        "harnesses": _handle_harnesses,
+        "run": _handle_run,
+        "render": _handle_render,
+        "webhook-check": _handle_webhook_check,
+        "serve": _handle_serve,
+        "eval": _handle_eval,
+    }
+    handler = handlers.get(args.command)
+    if handler is None:
+        return 2
 
-    if args.command == "run":
-        specialists = tuple(s.strip() for s in args.stages.split(",") if s.strip())
-        overrides = _parse_stage_overrides(args.stage_harness)
-        result = run_review_pipeline(
-            repo=args.repo,
-            base_ref=args.base,
-            head_ref=args.head,
-            out_dir=args.out,
-            harness_name=args.harness,
-            stage_harnesses=overrides,
-            model=args.model,
-            effort=args.effort,
-            title=args.title,
-            timeout_s=args.timeout,
-            max_workers=args.max_workers,
-            specialists=specialists,
-        )
-        if args.json:
-            print(json.dumps(result, indent=2))
-        else:
-            s = result["summary"]
-            outs = result["outputs"]
-            print(
-                f"Round {result['round_number']} complete ({result['head_sha'][:12]}): "
-                f"{s['recommendation']} "
-                f"[blockers={s['blockers']} should_fix={s['should_fix']} "
-                f"subtract={s['subtract']} nits={s['nits']} dropped={s['dropped']}]"
-            )
-            print(f"Case HTML: {outs['case_html']}")
-            print(f"PR Comment: {outs['pr_comment_md']}")
-        return 0
-
-    if args.command == "render":
-        case_dir = Path(args.case_dir).resolve()
-        case = load_or_create_case(case_dir, repo=str(case_dir), base_ref="HEAD")
-        outs = render_case_bundle(case_dir, case)
-        print(json.dumps(outs, indent=2))
-        return 0
-
-    if args.command == "webhook-check":
-        raw = Path(args.payload).read_bytes()
-        sig_ok: bool | None = None
-        if args.secret_env:
-            secret = os.environ.get(args.secret_env, "")
-            sig_ok = verify_webhook_signature(secret, raw, args.signature)
-        decision = route_github_event(args.event, json.loads(raw.decode("utf-8")))
-        out = {"signature_valid": sig_ok, **decision.to_dict()}
-        print(json.dumps(out, indent=2))
-        return 0
-
-    return 1
+    try:
+        return handler(args)
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
+        return 2
+    except (
+        FileNotFoundError,
+        OSError,
+        subprocess.SubprocessError,
+        sqlite3.Error,
+        HarnessError,
+        GitHubAuthError,
+        GitHubAPIError,
+        SandboxError,
+        CoordinatorError,
+    ) as exc:
+        print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
+        return 1
