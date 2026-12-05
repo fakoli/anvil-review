@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatchcase
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import subprocess
 from typing import Any
@@ -60,9 +60,16 @@ _FINDING_REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_MAX_JUDGE_OUTPUT_CHARS = 2_000_000
+_MAX_JSON_DECODE_ATTEMPTS = 64
+_MAX_JSON_CANDIDATES = 32
+_MAX_TITLE_PATTERN_LEN = 256
+_MAX_RAW_KEYS = 32
+_MAX_RAW_KEY_LEN = 100
+
 _FENCE_OPEN_RE = re.compile(r"```([a-zA-Z0-9_-]*)\s*\r?\n")
 _LINE_REF_RE = re.compile(
-    r"\b(?:lines?|ln)\s*#?\s*\d+(?:\s*[-–:]\s*\d+)?\b",
+    r"\b(?:lines?|ln)\s*(?:#\s*)?\d+(?:\s*[-–:]\s*\d+)?\b",
     re.IGNORECASE,
 )
 _COLON_LINE_RE = re.compile(r"(?<=[A-Za-z0-9_./-]):\d+(?:\s*[-–]\s*\d+)?\b")
@@ -347,8 +354,10 @@ def _sanitize_raw_item(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         return {"value": repr(raw)[:200]}
     sanitized: dict[str, Any] = {}
-    for key, val in raw.items():
-        skey = str(key)
+    for idx, (key, val) in enumerate(raw.items()):
+        if idx >= _MAX_RAW_KEYS:
+            break
+        skey = str(key)[:_MAX_RAW_KEY_LEN]
         if isinstance(val, str):
             sanitized[skey] = val[:500]
         elif isinstance(val, (int, float, bool)) or val is None:
@@ -413,9 +422,36 @@ def _make_dropped_from_finding(
     )
 
 
+def _candidate_verdict_rank(
+    candidate: dict[str, Any],
+    source_priority: int,
+) -> tuple[int, int]:
+    keys = set(candidate.keys())
+    if _TOP_LEVEL_REQUIRED_KEYS <= keys and candidate.get("schema_version") == SCHEMA_VERSION:
+        tier = 0
+    elif _TOP_LEVEL_REQUIRED_KEYS <= keys:
+        tier = 1
+    elif any(key in keys for key in ("findings", "recommendation", "schema_version")):
+        tier = 2
+    else:
+        tier = 3
+    return tier, source_priority
+
+
+def _has_closing_fence(text: str, pos: int) -> bool:
+    length = len(text)
+    while pos < length and text[pos].isspace():
+        pos += 1
+    return text.startswith("```", pos)
+
+
 def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
     if not isinstance(raw_output, str) or not raw_output.strip():
         raise JudgeParseError("Judge output is empty")
+    if len(raw_output) > _MAX_JUDGE_OUTPUT_CHARS:
+        raise JudgeParseError(
+            f"Judge output exceeds maximum size ({len(raw_output)} > {_MAX_JUDGE_OUTPUT_CHARS})"
+        )
 
     stripped = raw_output.strip()
     try:
@@ -430,8 +466,14 @@ def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
         )
 
     decoder = json.JSONDecoder()
-    fenced_candidates: list[tuple[int, dict[str, Any]]] = []
+    length = len(raw_output)
+    candidates: list[tuple[tuple[int, int], int, dict[str, Any], str]] = []
+    decode_failures = 0
+    order = 0
+
     for match in _FENCE_OPEN_RE.finditer(raw_output):
+        if len(candidates) >= _MAX_JSON_CANDIDATES or decode_failures >= _MAX_JSON_DECODE_ATTEMPTS:
+            break
         lang = match.group(1).strip().lower()
         priority = 0 if lang == "json" else (1 if lang == "" else 2)
         body_start = match.end()
@@ -443,40 +485,47 @@ def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
         try:
             parsed, end_idx = decoder.raw_decode(raw_output, brace_idx)
         except json.JSONDecodeError:
+            decode_failures += 1
             continue
-        if isinstance(parsed, dict):
-            after = raw_output[end_idx:].lstrip()
-            if after.startswith("```"):
-                fenced_candidates.append((priority, parsed))
+        if isinstance(parsed, dict) and _has_closing_fence(raw_output, end_idx):
+            rank = _candidate_verdict_rank(parsed, priority)
+            candidates.append((rank, order, parsed, "fenced_json"))
+            order += 1
 
-    fenced_candidates.sort(key=lambda item: item[0])
-    if fenced_candidates:
-        return fenced_candidates[0][1], "fenced_json"
+    # Return immediately only when a fenced block is already a complete verdict candidate.
+    if candidates:
+        best_fenced = min(candidates, key=lambda item: (item[0], item[1]))
+        if best_fenced[0][0] <= 1:
+            return best_fenced[2], "fenced_json"
 
-    extracted_dicts: list[dict[str, Any]] = []
     idx = 0
-    length = len(raw_output)
-    while idx < length:
+    while (
+        idx < length
+        and len(candidates) < _MAX_JSON_CANDIDATES
+        and decode_failures < _MAX_JSON_DECODE_ATTEMPTS
+    ):
         brace_idx = raw_output.find("{", idx)
         if brace_idx == -1:
             break
         try:
             parsed, end_idx = decoder.raw_decode(raw_output, brace_idx)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            decode_failures += 1
+            # If raw_decode failed at EOF, inner nested '{' prefixes would only re-scan to EOF.
+            if exc.pos >= length - 1:
+                break
             idx = brace_idx + 1
             continue
         if isinstance(parsed, dict):
-            extracted_dicts.append(parsed)
+            rank = _candidate_verdict_rank(parsed, 3)
+            candidates.append((rank, order, parsed, "extracted_json"))
+            order += 1
         idx = max(end_idx, brace_idx + 1)
 
-    for candidate in extracted_dicts:
-        if any(
-            key in candidate
-            for key in ("findings", "recommendation", "schema_version")
-        ):
-            return candidate, "extracted_json"
-    if len(extracted_dicts) == 1:
-        return extracted_dicts[0], "extracted_json"
+    if candidates:
+        best = min(candidates, key=lambda item: (item[0], item[1]))
+        if best[0][0] <= 2 or len(candidates) == 1:
+            return best[2], best[3]
 
     raise JudgeParseError(f"Could not parse Judge JSON verdict: {direct_err}")
 
@@ -673,7 +722,7 @@ def _normalize_finding_path(raw_path: str) -> str | None:
     if not stripped:
         return None
     parts = stripped.split("/")
-    if any(part in ("", ".", "..") for part in parts):
+    if any(part in ("", ".", "..") or part.lower() == ".git" for part in parts):
         return None
     return "/".join(parts)
 
@@ -692,7 +741,15 @@ def _validate_git_ref(ref: str, *, allow_worktree: bool = False) -> str:
 
 def _run_git_bytes(repo_path: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        ["git", "-C", str(repo_path), "-c", "core.fsmonitor=false", *args],
+        [
+            "git",
+            "--literal-pathspecs",
+            "-C",
+            str(repo_path),
+            "-c",
+            "core.fsmonitor=false",
+            *args,
+        ],
         capture_output=True,
         check=False,
     )
@@ -701,9 +758,35 @@ def _run_git_bytes(repo_path: Path, args: list[str]) -> subprocess.CompletedProc
 def _inspect_worktree_file(repo_path: Path, relpath: str) -> _BlobInfo:
     parts = relpath.split("/")
     current = repo_path
-    for part in parts:
-        current = current / part
-        if current.is_symlink():
+    try:
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                return _BlobInfo(
+                    exists=True,
+                    is_regular=False,
+                    is_binary=False,
+                    line_count=0,
+                    reason="non_regular_file",
+                )
+        resolved = current.resolve()
+        if not resolved.is_relative_to(repo_path):
+            return _BlobInfo(
+                exists=False,
+                is_regular=False,
+                is_binary=False,
+                line_count=0,
+                reason="invalid_path",
+            )
+        if not resolved.exists():
+            return _BlobInfo(
+                exists=False,
+                is_regular=False,
+                is_binary=False,
+                line_count=0,
+                reason="missing_path_at_head",
+            )
+        if not resolved.is_file():
             return _BlobInfo(
                 exists=True,
                 is_regular=False,
@@ -711,32 +794,15 @@ def _inspect_worktree_file(repo_path: Path, relpath: str) -> _BlobInfo:
                 line_count=0,
                 reason="non_regular_file",
             )
-    resolved = current.resolve()
-    if not resolved.is_relative_to(repo_path):
-        return _BlobInfo(
-            exists=False,
-            is_regular=False,
-            is_binary=False,
-            line_count=0,
-            reason="invalid_path",
-        )
-    if not resolved.exists():
-        return _BlobInfo(
-            exists=False,
-            is_regular=False,
-            is_binary=False,
-            line_count=0,
-            reason="missing_path_at_head",
-        )
-    if not resolved.is_file():
+        raw_bytes = resolved.read_bytes()
+    except OSError:
         return _BlobInfo(
             exists=True,
             is_regular=False,
             is_binary=False,
             line_count=0,
-            reason="non_regular_file",
+            reason="binary_or_unreadable",
         )
-    raw_bytes = resolved.read_bytes()
     if b"\x00" in raw_bytes:
         return _BlobInfo(
             exists=True,
@@ -868,29 +934,15 @@ def _build_file_diff_indexes(
     return by_path, by_old_path
 
 
-def _commentable_lines_for_side(fd: FileDiff, side: str) -> set[int]:
-    if fd.is_binary:
-        return set()
-    if side == "RIGHT":
-        if fd.right_commentable_lines:
-            return fd.right_commentable_lines
-        lines: set[int] = set()
-        for hunk in fd.hunks:
-            if hunk.right_lines:
-                lines |= hunk.right_lines
-            elif hunk.new_count > 0:
-                lines.update(range(hunk.new_start, hunk.new_start + hunk.new_count))
-        return lines
-
-    if fd.left_commentable_lines:
-        return fd.left_commentable_lines
-    lines = set()
-    for hunk in fd.hunks:
-        if hunk.left_lines:
-            lines |= hunk.left_lines
-        elif hunk.old_count > 0:
-            lines.update(range(hunk.old_start, hunk.old_start + hunk.old_count))
-    return lines
+def _lookup_file_diff(
+    path: str,
+    side: str,
+    by_path: dict[str, FileDiff],
+    by_old_path: dict[str, FileDiff],
+) -> FileDiff | None:
+    if side == "LEFT":
+        return by_old_path.get(path) or by_path.get(path)
+    return by_path.get(path)
 
 
 def _is_inline_eligible(
@@ -898,15 +950,51 @@ def _is_inline_eligible(
     by_path: dict[str, FileDiff],
     by_old_path: dict[str, FileDiff],
 ) -> bool:
-    fd = by_path.get(finding.path)
-    if fd is None and finding.side == "LEFT":
-        fd = by_old_path.get(finding.path)
+    fd = _lookup_file_diff(finding.path, finding.side, by_path, by_old_path)
     if fd is None or fd.is_binary:
         return False
-    commentable = _commentable_lines_for_side(fd, finding.side)
-    if not commentable:
+
+    line_start = finding.line_start
+    line_end = finding.line_end
+    span_len = line_end - line_start + 1
+
+    if fd.hunks:
+        if finding.side == "RIGHT":
+            for hunk in fd.hunks:
+                if hunk.right_lines:
+                    if span_len <= len(hunk.right_lines) and all(
+                        ln in hunk.right_lines for ln in range(line_start, line_end + 1)
+                    ):
+                        return True
+                elif not hunk.lines and hunk.new_count > 0:
+                    if (
+                        hunk.new_start <= line_start
+                        and line_end <= hunk.new_start + hunk.new_count - 1
+                    ):
+                        return True
+            return False
+
+        for hunk in fd.hunks:
+            if hunk.old_count <= 0:
+                continue
+            old_end = hunk.old_start + hunk.old_count - 1
+            if not (hunk.old_start <= line_start and line_end <= old_end):
+                continue
+            if hunk.left_lines:
+                if any(line_start <= ln <= line_end for ln in hunk.left_lines):
+                    return True
+            elif not hunk.lines:
+                return True
         return False
-    return any(finding.line_start <= ln <= finding.line_end for ln in commentable)
+
+    commentable = (
+        fd.right_commentable_lines
+        if finding.side == "RIGHT"
+        else fd.left_commentable_lines
+    )
+    if not commentable or span_len > len(commentable):
+        return False
+    return all(ln in commentable for ln in range(line_start, line_end + 1))
 
 
 def _normalize_anchor_text(text: str) -> str:
@@ -958,28 +1046,36 @@ def _deduplicate_findings(
     if len(findings) <= 1:
         return list(findings), []
 
-    indexed = list(enumerate(findings))
-    indexed.sort(
-        key=lambda item: (-SEVERITY_RANK[item[1].severity], item[0])
-    )
+    buckets: dict[tuple[str, str], list[tuple[int, Finding]]] = {}
+    for orig_idx, finding in enumerate(findings):
+        buckets.setdefault((finding.path, finding.side), []).append((orig_idx, finding))
 
     kept: list[tuple[int, Finding]] = []
     dropped: list[DroppedFinding] = []
 
-    for orig_idx, candidate in indexed:
-        matched_winner: Finding | None = None
-        for _, existing in kept:
-            if _are_duplicates(existing, candidate):
-                matched_winner = existing
-                break
-        if matched_winner is None:
-            kept.append((orig_idx, candidate))
-        else:
-            merged_stages = list(
-                dict.fromkeys([*matched_winner.source_stages, *candidate.source_stages])
-            )
-            matched_winner.source_stages = merged_stages
-            dropped.append(_make_dropped_from_finding(candidate, reason="duplicate"))
+    for bucket in buckets.values():
+        if len(bucket) == 1:
+            kept.append(bucket[0])
+            continue
+        bucket.sort(key=lambda item: (-SEVERITY_RANK[item[1].severity], item[0]))
+        bucket_kept: list[tuple[int, Finding]] = []
+        for orig_idx, candidate in bucket:
+            matched_winner: Finding | None = None
+            for _, existing in bucket_kept:
+                if _are_duplicates(existing, candidate):
+                    matched_winner = existing
+                    break
+            if matched_winner is None:
+                bucket_kept.append((orig_idx, candidate))
+            else:
+                merged_stages = list(
+                    dict.fromkeys(
+                        [*matched_winner.source_stages, *candidate.source_stages]
+                    )
+                )
+                matched_winner.source_stages = merged_stages
+                dropped.append(_make_dropped_from_finding(candidate, reason="duplicate"))
+        kept.extend(bucket_kept)
 
     kept.sort(key=lambda item: item[0])
     return [item[1] for item in kept], dropped
@@ -999,30 +1095,20 @@ def _glob_match(pattern: str, relpath: str) -> bool:
     if len(pat_parts) == 1 and "**" not in pat_parts[0]:
         return fnmatchcase(path_parts[-1], pat_parts[0])
 
-    memo: dict[tuple[int, int], bool] = {}
-
-    def match_at(pi: int, si: int) -> bool:
-        key = (pi, si)
-        if key in memo:
-            return memo[key]
-        if pi == len(pat_parts) and si == len(path_parts):
-            res = True
-        elif pi == len(pat_parts):
-            res = False
-        elif pat_parts[pi] == "**":
-            res = match_at(pi + 1, si) or (
-                si < len(path_parts) and match_at(pi, si + 1)
-            )
-        elif si == len(path_parts):
-            res = False
+    n = len(path_parts)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for pat in pat_parts:
+        if pat == "**":
+            for j in range(1, n + 1):
+                dp[j] = dp[j] or dp[j - 1]
         else:
-            res = fnmatchcase(path_parts[si], pat_parts[pi]) and match_at(
-                pi + 1, si + 1
-            )
-        memo[key] = res
-        return res
-
-    return match_at(0, 0)
+            next_dp = [False] * (n + 1)
+            for j in range(1, n + 1):
+                if dp[j - 1] and fnmatchcase(path_parts[j - 1], pat):
+                    next_dp[j] = True
+            dp = next_dp
+    return dp[n]
 
 
 def _format_suppression_rule(rule: SuppressionRule) -> str:
@@ -1041,7 +1127,94 @@ def _format_suppression_rule(rule: SuppressionRule) -> str:
     return summary
 
 
+def _is_safe_title_regex(pattern: str) -> bool:
+    if not pattern or len(pattern) > _MAX_TITLE_PATTERN_LEN:
+        return False
+    group_has_quantifier: list[bool] = []
+    in_char_class = False
+    escaped = False
+    prev_was_quantifier = False
+    last_group_had_quantifier = False
+    i = 0
+    length = len(pattern)
+
+    while i < length:
+        ch = pattern[i]
+        if escaped:
+            escaped = False
+            prev_was_quantifier = False
+            last_group_had_quantifier = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            prev_was_quantifier = False
+            last_group_had_quantifier = False
+            i += 1
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            prev_was_quantifier = False
+            last_group_had_quantifier = False
+            i += 1
+            continue
+        if ch == "(":
+            group_has_quantifier.append(False)
+            prev_was_quantifier = False
+            last_group_had_quantifier = False
+            i += 1
+            continue
+        if ch == ")":
+            last_group_had_quantifier = (
+                group_has_quantifier.pop() if group_has_quantifier else False
+            )
+            prev_was_quantifier = False
+            i += 1
+            continue
+        if ch in ("*", "+", "{"):
+            is_brace_quantifier = True
+            next_i = i + 1
+            if ch == "{":
+                close_brace = pattern.find("}", i + 1)
+                if close_brace == -1 or not re.fullmatch(
+                    r"\d+(?:,\d*)?", pattern[i + 1 : close_brace]
+                ):
+                    is_brace_quantifier = False
+                else:
+                    next_i = close_brace + 1
+            if is_brace_quantifier:
+                if prev_was_quantifier or last_group_had_quantifier:
+                    return False
+                for idx in range(len(group_has_quantifier)):
+                    group_has_quantifier[idx] = True
+                prev_was_quantifier = True
+                last_group_had_quantifier = False
+                i = next_i
+                continue
+        if ch == "?":
+            # '(?...' starts a group extension, not a quantifier; otherwise '?' is a quantifier or lazy modifier.
+            if i > 0 and pattern[i - 1] == "(":
+                prev_was_quantifier = False
+            else:
+                prev_was_quantifier = True
+            last_group_had_quantifier = False
+            i += 1
+            continue
+        prev_was_quantifier = False
+        last_group_had_quantifier = False
+        i += 1
+
+    return True
+
+
 def _matches_suppression_rule(finding: Finding, rule: SuppressionRule) -> bool:
+    if not any((rule.path_glob, rule.category, rule.severity, rule.title_pattern)):
+        return False
     if rule.path_glob is not None and not _glob_match(rule.path_glob, finding.path):
         return False
     if rule.category is not None:
@@ -1051,6 +1224,8 @@ def _matches_suppression_rule(finding: Finding, rule: SuppressionRule) -> bool:
         if finding.severity.lower() != rule.severity.strip().lower():
             return False
     if rule.title_pattern is not None:
+        if not _is_safe_title_regex(rule.title_pattern):
+            return False
         try:
             if re.search(rule.title_pattern, finding.title) is None:
                 return False
@@ -1241,9 +1416,7 @@ def verify_judge_verdict(
             )
             continue
 
-        fd_diff = by_path.get(norm_path)
-        if fd_diff is None and finding.side == "LEFT":
-            fd_diff = by_old_path.get(norm_path)
+        fd_diff = _lookup_file_diff(norm_path, finding.side, by_path, by_old_path)
         if blob.is_binary or (fd_diff is not None and fd_diff.is_binary):
             dropped_deterministic.append(
                 _make_dropped_from_finding(finding, reason="binary_file")

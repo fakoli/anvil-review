@@ -910,3 +910,239 @@ def test_recommendation_guard_when_all_blockers_dropped_and_worktree_mode(
     assert report.counts["blockers"] == 0
     assert report.counts["nits"] == 1
     assert report.counts["dropped_deterministic"] == 2
+
+
+def test_git_pathspec_magic_option_paths_dotgit_and_worktree_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(repo, {"app.py": "a = 1\n", "ok.py": "x = 1\n"}, "base")
+    _git(repo, "checkout", "-b", "pr")
+    _commit_files(repo, {"app.py": "a = 2\n"}, "pr")
+
+    commit_ctx = collect_diff_context(repo, "main", "HEAD")
+    verdict = _verdict_json(
+        recommendation="Comment",
+        findings=[
+            _raw_finding(finding_id="PS_INV", path=":(invalid)foo", line_start=1, line_end=1),
+            _raw_finding(finding_id="PS_EXCL", path=":!app.py", line_start=1, line_end=1),
+            _raw_finding(finding_id="OPT_VER", path="--version", line_start=1, line_end=1),
+            _raw_finding(finding_id="OPT_N", path="-n", line_start=1, line_end=1),
+            _raw_finding(finding_id="DOTGIT_CFG", path=".git/config", line_start=1, line_end=1),
+            _raw_finding(finding_id="DOTGIT_UP", path="sub/.GIT/HEAD", line_start=1, line_end=1),
+            _raw_finding(finding_id="OK", path="app.py", line_start=1, line_end=1),
+        ],
+    )
+    commit_report = verify_judge_verdict(verdict, repo=repo, diff_ctx=commit_ctx)
+    assert [f.finding_id for f in commit_report.verified_findings] == ["OK"]
+    dropped_commit = {d.finding_id: d.reason for d in commit_report.dropped_deterministic}
+    assert dropped_commit == {
+        "PS_INV": "missing_path_at_head",
+        "PS_EXCL": "missing_path_at_head",
+        "OPT_VER": "missing_path_at_head",
+        "OPT_N": "missing_path_at_head",
+        "DOTGIT_CFG": "invalid_path",
+        "DOTGIT_UP": "invalid_path",
+    }
+
+    # WORKTREE mode must also reject .git/config and handle OSError on read_bytes cleanly.
+    (repo / "app.py").write_text("a = 3\n", encoding="utf-8")
+    wt_ctx = collect_diff_context(repo, "main", "WORKTREE")
+
+    orig_read_bytes = Path.read_bytes
+
+    def fail_ok_py(self: Path) -> bytes:
+        if self.name == "ok.py":
+            raise PermissionError("simulated unreadable file")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_ok_py)
+
+    wt_verdict = _verdict_json(
+        recommendation="Comment",
+        findings=[
+            _raw_finding(finding_id="WT_DOTGIT", path=".git/config", line_start=1, line_end=1),
+            _raw_finding(finding_id="WT_UNREAD", path="ok.py", line_start=1, line_end=1),
+            _raw_finding(finding_id="WT_OK", path="app.py", line_start=1, line_end=1),
+        ],
+    )
+    wt_report = verify_judge_verdict(wt_verdict, repo=repo, diff_ctx=wt_ctx)
+    assert [f.finding_id for f in wt_report.verified_findings] == ["WT_OK"]
+    dropped_wt = {d.finding_id: d.reason for d in wt_report.dropped_deterministic}
+    assert dropped_wt == {
+        "WT_DOTGIT": "invalid_path",
+        "WT_UNREAD": "binary_or_unreadable",
+    }
+
+
+def test_multiline_inline_containment_and_left_rename_collision(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    base_lines = [f"line_{i}\n" for i in range(1, 25)]
+    _commit_files(
+        repo,
+        {
+            "mod.py": "".join(base_lines),
+            "old.py": "old1\nold2\nold3\n",
+        },
+        "base",
+    )
+
+    _git(repo, "checkout", "-b", "pr")
+    new_lines = list(base_lines)
+    new_lines[2] = "line_3_mod\n"
+    new_lines[20] = "line_21_mod\n"
+    _git(repo, "mv", "old.py", "new.py")
+    _commit_files(
+        repo,
+        {
+            "mod.py": "".join(new_lines),
+            # Modify line 1 in renamed new.py so LEFT has a deleted line on old.py->new.py.
+            "new.py": "old1_changed\nold2\nold3\n",
+            # Re-introduce a brand new added file at old.py to test LEFT lookup priority.
+            "old.py": "brand_new_1\nbrand_new_2\nbrand_new_3\n",
+        },
+        "two hunks and rename collision",
+    )
+
+    diff_ctx = collect_diff_context(repo, "main", "HEAD")
+    verdict = _verdict_json(
+        recommendation="Comment",
+        findings=[
+            # Spans completely inside hunk 1 (lines 2..4 are in hunk 1)
+            _raw_finding(
+                finding_id="IN_SINGLE_HUNK",
+                category="correctness",
+                path="mod.py",
+                line_start=2,
+                line_end=4,
+                title="Inside hunk 1",
+            ),
+            # Starts inside hunk 1 (line 3) and extends outside hunk 1 (line 12)
+            _raw_finding(
+                finding_id="EXTENDS_OUTSIDE",
+                category="security",
+                path="mod.py",
+                line_start=3,
+                line_end=12,
+                title="Extends past hunk 1",
+            ),
+            # Spans across hunk 1 (line 3) and hunk 2 (line 21)
+            _raw_finding(
+                finding_id="SPANS_TWO_HUNKS",
+                category="contracts",
+                path="mod.py",
+                line_start=3,
+                line_end=21,
+                title="Spans across gap",
+            ),
+            # Cites old.py on LEFT: must resolve to renamed FileDiff (old.py -> new.py)
+            # rather than the newly added FileDiff at old.py, making line 1 inline_eligible.
+            _raw_finding(
+                finding_id="LEFT_OLD_NAME",
+                category="correctness",
+                path="old.py",
+                line_start=1,
+                line_end=1,
+                side="LEFT",
+                title="Old path LEFT citation",
+            ),
+        ],
+    )
+
+    report = verify_judge_verdict(verdict, repo=repo, diff_ctx=diff_ctx)
+    by_id = {f.finding_id: f for f in report.verified_findings}
+    assert by_id["IN_SINGLE_HUNK"].inline_eligible is True
+    assert by_id["EXTENDS_OUTSIDE"].inline_eligible is False
+    assert by_id["SPANS_TWO_HUNKS"].inline_eligible is False
+    assert by_id["LEFT_OLD_NAME"].inline_eligible is True
+
+
+def test_preamble_snippet_ranking_and_malformed_json_bounds() -> None:
+    valid_payload = _verdict_json(
+        recommendation="Approve",
+        findings=[_raw_finding(finding_id="F_REAL")],
+    )
+
+    # Fenced preamble snippet followed by fenced valid verdict.
+    fenced_after_preamble = (
+        "Example schema:\n"
+        "```json\n{\"example\": 1}\n```\n\n"
+        "Actual verdict:\n"
+        f"```json\n{valid_payload}\n```\n"
+    )
+    parsed1 = parse_judge_verdict(fenced_after_preamble)
+    assert parsed1.parse_mode == "fenced_json"
+    assert [f.finding_id for f in parsed1.findings] == ["F_REAL"]
+
+    # Fenced partial snippet followed by unfenced complete verdict.
+    unfenced_after_preamble = (
+        "Partial note:\n"
+        "```json\n{\"recommendation\": \"Approve\"}\n```\n\n"
+        f"{valid_payload}\n"
+    )
+    parsed2 = parse_judge_verdict(unfenced_after_preamble)
+    assert parsed2.parse_mode == "extracted_json"
+    assert [f.finding_id for f in parsed2.findings] == ["F_REAL"]
+
+    # Pathological nested unclosed braces must fail quickly with JudgeParseError.
+    with pytest.raises(JudgeParseError):
+        parse_judge_verdict('{"a":' * 2000)
+
+
+def test_empty_suppression_rule_unsafe_regex_and_deep_glob(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(repo, {"a/b/c/d/mod.py": "x = 1\n"}, "base")
+    _git(repo, "checkout", "-b", "pr")
+    _commit_files(repo, {"a/b/c/d/mod.py": "x = 2\n"}, "pr")
+    diff_ctx = collect_diff_context(repo, "main", "HEAD")
+
+    # Deep '**/' pattern (>1000 segments) must not hit RecursionError.
+    deep_glob = "**/" * 1100 + "*.py"
+    # Empty SuppressionRule() and nested-quantifier title_pattern must not match/hang.
+    policy = RepoPolicy(
+        base_sha=diff_ctx.base_sha,
+        suppressions=[
+            SuppressionRule(),
+            SuppressionRule(
+                path_glob="a/**",
+                title_pattern="(a+)+$",
+                reason="Unsafe nested quantifier should be ignored",
+            ),
+            SuppressionRule(
+                path_glob=deep_glob,
+                category="style",
+                reason="Deep glob match",
+            ),
+        ],
+    )
+
+    verdict = _verdict_json(
+        recommendation="Comment",
+        findings=[
+            _raw_finding(
+                finding_id="KEEP_REDOS_TEST",
+                category="security",
+                path="a/b/c/d/mod.py",
+                line_start=1,
+                line_end=1,
+                title="a" * 30 + "!",
+            ),
+            _raw_finding(
+                finding_id="SUPP_DEEP",
+                category="style",
+                path="a/b/c/d/mod.py",
+                line_start=1,
+                line_end=1,
+                title="Deep style nit",
+            ),
+        ],
+    )
+    report = verify_judge_verdict(
+        verdict, repo=repo, diff_ctx=diff_ctx, repo_policy=policy
+    )
+    assert [f.finding_id for f in report.verified_findings] == ["KEEP_REDOS_TEST"]
+    assert [f.finding_id for f in report.suppressed_findings] == ["SUPP_DEEP"]
+
