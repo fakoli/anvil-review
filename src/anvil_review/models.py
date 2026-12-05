@@ -111,21 +111,22 @@ class ReviewSummary:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ReviewSummary:
+    def from_dict(cls, data: Mapping[str, Any] | None) -> ReviewSummary:
         """Reconstruct a ReviewSummary from serialized JSON data."""
+        raw = data or {}
         return cls(
-            recommendation=str(data.get("recommendation", "Comment")),
-            blockers=int(data.get("blockers", 0)),
-            should_fix=int(data.get("should_fix", 0)),
-            subtract=int(data.get("subtract", 0)),
-            nits=int(data.get("nits", 0)),
-            dropped=int(data.get("dropped", 0)),
-            verified=int(data.get("verified", 0)),
-            suppressed=int(data.get("suppressed", 0)),
-            resolved=int(data.get("resolved", 0)),
-            inline_selected=int(data.get("inline_selected", 0)),
-            dropped_deterministic=int(data.get("dropped_deterministic", 0)),
-            dropped_judge=int(data.get("dropped_judge", 0)),
+            recommendation=str(raw.get("recommendation") or "Comment"),
+            blockers=int(raw.get("blockers") or 0),
+            should_fix=int(raw.get("should_fix") or 0),
+            subtract=int(raw.get("subtract") or 0),
+            nits=int(raw.get("nits") or 0),
+            dropped=int(raw.get("dropped") or 0),
+            verified=int(raw.get("verified") or 0),
+            suppressed=int(raw.get("suppressed") or 0),
+            resolved=int(raw.get("resolved") or 0),
+            inline_selected=int(raw.get("inline_selected") or 0),
+            dropped_deterministic=int(raw.get("dropped_deterministic") or 0),
+            dropped_judge=int(raw.get("dropped_judge") or 0),
         )
 
 
@@ -179,11 +180,16 @@ class RoundRecord:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RoundRecord:
         """Reconstruct a RoundRecord from parsed JSON data."""
+        raw_stages = data.get("stages") or {}
         stages = {
             str(k): StageArtifact.from_dict(v)
-            for k, v in data.get("stages", {}).items()
+            for k, v in raw_stages.items()
         }
-        summary = ReviewSummary.from_dict(data.get("summary", {}))
+        raw_summary = data.get("summary")
+        summary = ReviewSummary.from_dict(
+            raw_summary if isinstance(raw_summary, Mapping) else {}
+        )
+        raw_stage_harnesses = data.get("stage_harnesses") or {}
         raw_receipt = data.get("sandbox_receipt")
         raw_vreport = data.get("verification_report")
         raw_diff_summary = data.get("diff_summary")
@@ -199,30 +205,30 @@ class RoundRecord:
             ),
             harness=str(data["harness"]),
             stage_harnesses={
-                str(k): str(v) for k, v in data.get("stage_harnesses", {}).items()
+                str(k): str(v) for k, v in raw_stage_harnesses.items()
             },
             stages=stages,
             summary=summary,
-            schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
+            schema_version=str(data.get("schema_version") or SCHEMA_VERSION),
             status=str(data.get("status") or data.get("round_status") or "completed"),
             tier=str(data.get("tier") or data.get("resolved_tier") or "standard"),
-            review_tier=str(data.get("review_tier", "auto")),
-            sandbox_backend=str(data.get("sandbox_backend", "local")),
+            review_tier=str(data.get("review_tier") or "auto"),
+            sandbox_backend=str(data.get("sandbox_backend") or "local"),
             status_reason=str(
                 data.get("status_reason") or data.get("failure_reason") or ""
             ),
             sandbox_receipt=dict(raw_receipt) if isinstance(raw_receipt, Mapping) else None,
-            policy_warnings=[str(w) for w in data.get("policy_warnings", [])],
+            policy_warnings=[str(w) for w in (data.get("policy_warnings") or [])],
             verification_report=(
                 dict(raw_vreport) if isinstance(raw_vreport, Mapping) else None
             ),
             diff_summary=(
                 dict(raw_diff_summary) if isinstance(raw_diff_summary, Mapping) else {}
             ),
-            delta_mode=str(data.get("delta_mode", "none")),
-            merge_base_sha=str(data.get("merge_base_sha", "")),
-            language_hints=[str(h) for h in data.get("language_hints", [])],
-            notes=[str(n) for n in data.get("notes", [])],
+            delta_mode=str(data.get("delta_mode") or "none"),
+            merge_base_sha=str(data.get("merge_base_sha") or ""),
+            language_hints=[str(h) for h in (data.get("language_hints") or [])],
+            notes=[str(n) for n in (data.get("notes") or [])],
         )
 
 
@@ -251,8 +257,8 @@ class CaseRecord:
             repo=str(data["repo"]),
             base_ref=str(data["base_ref"]),
             created_at=str(data["created_at"]),
-            rounds=[RoundRecord.from_dict(r) for r in data.get("rounds", [])],
-            schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
+            rounds=[RoundRecord.from_dict(r) for r in (data.get("rounds") or [])],
+            schema_version=str(data.get("schema_version") or SCHEMA_VERSION),
         )
 
 
