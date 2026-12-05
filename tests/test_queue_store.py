@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import gc
 from pathlib import Path
 import sqlite3
+import warnings
 
 import pytest
 
-from anvil_review.queue_store import QueueStore
+from anvil_review.queue_store import MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QueueStore
 
 
 def test_wal_mode_and_schema_initialized(tmp_path: Path) -> None:
@@ -292,3 +294,143 @@ def test_thread_safe_concurrent_claims_and_deliveries(tmp_path: Path) -> None:
     store.close()
     with pytest.raises(RuntimeError):
         store.stats()
+
+
+def test_multi_connection_concurrency(tmp_path: Path) -> None:
+    db_path = tmp_path / "shared-wal.db"
+    with QueueStore(db_path) as seed:
+        expected_ids = []
+        for idx in range(24):
+            job, _ = seed.enqueue_job("org/repo", idx + 1, f"sha-{idx}", now_ts=100.0)
+            expected_ids.append(job.job_id)
+
+    def _worker_claim(_: int) -> list[str]:
+        claimed: list[str] = []
+        with QueueStore(db_path) as worker_store:
+            while True:
+                job = worker_store.claim_next_ready_job(now_ts=100.0)
+                if job is None:
+                    break
+                claimed.append(job.job_id)
+                assert worker_store.complete_job(job.job_id, status="completed") is True
+        return claimed
+
+    def _worker_delivery(_: int) -> bool:
+        with QueueStore(db_path) as worker_store:
+            return worker_store.record_delivery_if_new("shared-deliv", "pull_request")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        claim_batches = list(pool.map(_worker_claim, range(6)))
+        delivery_results = list(pool.map(_worker_delivery, range(8)))
+
+    all_claimed = [jid for batch in claim_batches for jid in batch]
+    assert len(all_claimed) == 24
+    assert set(all_claimed) == set(expected_ids)
+    assert delivery_results.count(True) == 1
+    assert delivery_results.count(False) == 7
+
+    with QueueStore(db_path) as check:
+        assert check.stats()["completed"] == 24
+        assert check.stats()["deliveries"] == 1
+
+
+def test_supersede_debouncing_and_dedup_running(tmp_path: Path) -> None:
+    db_path = tmp_path / "queue.db"
+    with QueueStore(db_path) as store:
+        j_debouncing, _ = store.enqueue_job(
+            "org/repo",
+            5,
+            "sha-1",
+            debounce_seconds=30.0,
+            now_ts=1000.0,
+        )
+        assert j_debouncing.status == "debouncing"
+
+        # Newer SHA supersedes a debouncing job
+        j_new, superseded = store.enqueue_job(
+            "org/repo",
+            5,
+            "sha-2",
+            now_ts=1005.0,
+        )
+        assert superseded == [j_debouncing.job_id]
+        assert store.is_superseded(j_debouncing.job_id) is True
+
+        # Claim j_new -> status becomes running
+        running = store.claim_next_ready_job(now_ts=1005.0)
+        assert running is not None and running.job_id == j_new.job_id
+        assert running.status == "running"
+
+        # Duplicate enqueue for the same SHA while running deduplicates
+        dup, dup_sup = store.enqueue_job("org/repo", 5, "sha-2", now_ts=1006.0)
+        assert dup.job_id == j_new.job_id
+        assert dup.status == "running"
+        assert dup_sup == []
+
+
+def test_input_validation_and_bounds(tmp_path: Path) -> None:
+    db_path = tmp_path / "queue.db"
+    with QueueStore(db_path) as store:
+        with pytest.raises(ValueError, match="limit"):
+            store.list_jobs(limit=-1)
+        with pytest.raises(ValueError, match="pr_number"):
+            store.enqueue_job("org/repo", -1, "sha-1")
+        with pytest.raises(ValueError, match="finite"):
+            store.enqueue_job("org/repo", 1, "sha-1", now_ts=float("nan"))
+        with pytest.raises(ValueError, match="finite"):
+            store.enqueue_job("org/repo", 1, "sha-1", debounce_until=float("inf"))
+        with pytest.raises(ValueError, match="finite"):
+            store.claim_next_ready_job(now_ts=float("inf"))
+
+        # Non-dict / invalid / oversized payloads rejected without echoing secret text
+        with pytest.raises(ValueError, match="JSON object"):
+            store.enqueue_job("org/repo", 1, "sha-1", payload="[1, 2, 3]")
+        with pytest.raises(ValueError, match="dict"):
+            store.enqueue_job("org/repo", 1, "sha-1", payload=[1, 2, 3])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="valid JSON") as exc_info:
+            store.enqueue_job("org/repo", 1, "sha-1", payload="SECRET_TOKEN_XYZ_BAD_JSON")
+        assert "SECRET_TOKEN_XYZ_BAD_JSON" not in str(exc_info.value)
+
+        oversized = {"blob": "x" * (MAX_PAYLOAD_BYTES + 100)}
+        with pytest.raises(ValueError, match="maximum size"):
+            store.enqueue_job("org/repo", 1, "sha-1", payload=oversized)
+
+        # complete_job on non-running and invalid status + error truncation cap
+        queued_job, _ = store.enqueue_job("org/repo", 2, "sha-q", now_ts=100.0)
+        assert store.complete_job(queued_job.job_id, status="completed") is False
+        assert store.complete_job("missing-job-id", status="completed") is False
+        with pytest.raises(ValueError, match="status"):
+            store.complete_job(queued_job.job_id, status="superseded")
+
+        running = store.claim_next_ready_job(now_ts=100.0)
+        assert running is not None
+        huge_err = "E" * (MAX_ERROR_CHARS + 500)
+        assert store.complete_job(running.job_id, status="failed", error=huge_err) is True
+        finished = store.get_job(running.job_id)
+        assert finished is not None
+        assert finished.error is not None
+        assert len(finished.error) == MAX_ERROR_CHARS
+        assert finished.error.endswith("...")
+
+
+def test_init_validation_and_corrupt_db_cleanup(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="db_path"):
+        QueueStore("")
+    with pytest.raises(ValueError, match="directory"):
+        QueueStore(tmp_path)
+    with pytest.raises(ValueError, match="timeout"):
+        QueueStore(tmp_path / "x.db", timeout=0.0)
+    with pytest.raises(ValueError, match="timeout"):
+        QueueStore(tmp_path / "x.db", timeout=float("nan"))
+
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"not a valid sqlite database file at all")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with pytest.raises(sqlite3.DatabaseError):
+            QueueStore(corrupt_db)
+        gc.collect()
+
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == []

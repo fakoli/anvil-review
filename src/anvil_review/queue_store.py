@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -26,6 +27,55 @@ JOB_STATUSES: tuple[str, ...] = (
 ACTIVE_JOB_STATUSES: tuple[str, ...] = ("queued", "debouncing", "running")
 CLAIMABLE_JOB_STATUSES: tuple[str, ...] = ("queued", "debouncing")
 COMPLETABLE_STATUSES: tuple[str, ...] = ("completed", "failed")
+MAX_PAYLOAD_BYTES: int = 2 * 1024 * 1024
+MAX_ERROR_CHARS: int = 8192
+
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        event_name TEXT NOT NULL,
+        received_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS review_jobs (
+        job_id TEXT PRIMARY KEY,
+        repo_full_name TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        base_ref TEXT NOT NULL,
+        action_reason TEXT NOT NULL,
+        requester TEXT,
+        is_fork INTEGER NOT NULL DEFAULT 0,
+        tier_override TEXT,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        debounce_until REAL NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        error TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_review_jobs_pr_status
+        ON review_jobs (repo_full_name, pr_number, status)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_review_jobs_status_debounce
+        ON review_jobs (status, debounce_until, created_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pr_state (
+        repo_full_name TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        case_id TEXT NOT NULL,
+        living_comment_id INTEGER,
+        last_head_sha TEXT,
+        PRIMARY KEY (repo_full_name, pr_number)
+    )
+    """,
+)
 
 
 def _utc_now_iso() -> str:
@@ -83,24 +133,68 @@ def _row_to_job(row: sqlite3.Row) -> ReviewJob:
     )
 
 
-def _serialize_payload(payload: dict[str, Any] | str | None) -> str:
+def _validate_pr_number(pr_number: int) -> int:
+    if isinstance(pr_number, bool):
+        raise ValueError("pr_number must be an integer, not bool")
+    pr_num = int(pr_number)
+    if pr_num < 0:
+        raise ValueError("pr_number must be non-negative")
+    return pr_num
+
+
+def _validate_finite(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not bool")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite")
+    return num
+
+
+def _serialize_payload(
+    payload: dict[str, Any] | str | None,
+    *,
+    max_payload_bytes: int = MAX_PAYLOAD_BYTES,
+) -> str:
     if payload is None:
         return "{}"
     if isinstance(payload, str):
-        json.loads(payload)
+        if len(payload.encode("utf-8")) > max_payload_bytes:
+            raise ValueError(f"payload exceeds maximum size of {max_payload_bytes} bytes")
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            raise ValueError("payload string must be valid JSON") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("payload JSON must decode to a JSON object")
         return payload
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict, JSON object string, or None")
+    serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    if len(serialized.encode("utf-8")) > max_payload_bytes:
+        raise ValueError(f"payload exceeds maximum size of {max_payload_bytes} bytes")
+    return serialized
 
 
 class QueueStore:
     """Thread-safe SQLite WAL queue for webhook idempotency, review jobs, and PR state."""
 
     def __init__(self, db_path: str | Path, *, timeout: float = 30.0) -> None:
+        timeout_val = _validate_finite(timeout, "timeout")
+        if timeout_val <= 0:
+            raise ValueError("timeout must be positive")
+
         raw_path = str(db_path)
+        if not raw_path or not raw_path.strip():
+            raise ValueError("db_path must be non-empty")
         if raw_path == ":memory:":
             self.db_path: Path | str = ":memory:"
         else:
             path = Path(db_path)
+            if path.exists() and path.is_dir():
+                raise ValueError(f"db_path must not be a directory: {path}")
+            if not path.name:
+                raise ValueError(f"db_path must reference a file: {path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             self.db_path = path
 
@@ -108,12 +202,17 @@ class QueueStore:
         self._closed = False
         self._conn = sqlite3.connect(
             str(self.db_path),
-            timeout=timeout,
+            timeout=timeout_val,
             isolation_level=None,
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._init_db(timeout_ms=max(1, int(timeout * 1000)))
+        try:
+            self._init_db(timeout_ms=max(1, int(timeout_val * 1000)))
+        except BaseException:
+            self._conn.close()
+            self._closed = True
+            raise
 
     def _init_db(self, *, timeout_ms: int) -> None:
         with self._lock:
@@ -121,48 +220,8 @@ class QueueStore:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute(f"PRAGMA busy_timeout={timeout_ms};")
             with self._write_tx() as conn:
-                conn.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS webhook_deliveries (
-                        delivery_id TEXT PRIMARY KEY,
-                        event_name TEXT NOT NULL,
-                        received_at TEXT NOT NULL
-                    );
-
-                    CREATE TABLE IF NOT EXISTS review_jobs (
-                        job_id TEXT PRIMARY KEY,
-                        repo_full_name TEXT NOT NULL,
-                        pr_number INTEGER NOT NULL,
-                        head_sha TEXT NOT NULL,
-                        base_ref TEXT NOT NULL,
-                        action_reason TEXT NOT NULL,
-                        requester TEXT,
-                        is_fork INTEGER NOT NULL DEFAULT 0,
-                        tier_override TEXT,
-                        payload_json TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        debounce_until REAL NOT NULL,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        error TEXT
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_review_jobs_pr_status
-                        ON review_jobs (repo_full_name, pr_number, status);
-
-                    CREATE INDEX IF NOT EXISTS idx_review_jobs_status_debounce
-                        ON review_jobs (status, debounce_until, created_at);
-
-                    CREATE TABLE IF NOT EXISTS pr_state (
-                        repo_full_name TEXT NOT NULL,
-                        pr_number INTEGER NOT NULL,
-                        case_id TEXT NOT NULL,
-                        living_comment_id INTEGER,
-                        last_head_sha TEXT,
-                        PRIMARY KEY (repo_full_name, pr_number)
-                    );
-                    """
-                )
+                for stmt in _SCHEMA_STATEMENTS:
+                    conn.execute(stmt)
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -179,6 +238,18 @@ class QueueStore:
             else:
                 if self._conn.in_transaction:
                     self._conn.execute("COMMIT")
+
+    @contextmanager
+    def _read_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            self._conn.execute("BEGIN")
+            try:
+                yield self._conn
+            finally:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
 
     def close(self) -> None:
         """Close the underlying SQLite connection idempotently."""
@@ -204,8 +275,8 @@ class QueueStore:
         if not event_name:
             raise ValueError("event_name must be non-empty")
 
-        now_iso = _utc_now_iso()
         with self._write_tx() as conn:
+            now_iso = _utc_now_iso()
             cursor = conn.execute(
                 """
                 INSERT OR IGNORE INTO webhook_deliveries (delivery_id, event_name, received_at)
@@ -245,6 +316,7 @@ class QueueStore:
         """
         if not repo_full_name:
             raise ValueError("repo_full_name must be non-empty")
+        pr_num = _validate_pr_number(pr_number)
         if not head_sha:
             raise ValueError("head_sha must be non-empty")
         if not base_ref:
@@ -252,17 +324,31 @@ class QueueStore:
         if not action_reason:
             raise ValueError("action_reason must be non-empty")
 
-        effective_now = time.time() if now_ts is None else float(now_ts)
-        deadline = (
-            float(debounce_until)
-            if debounce_until is not None
-            else effective_now + max(0.0, float(debounce_seconds))
+        validated_now_ts = (
+            _validate_finite(now_ts, "now_ts") if now_ts is not None else None
         )
-        initial_status = "debouncing" if deadline > effective_now else "queued"
-        now_iso = _utc_now_iso()
+        validated_deadline = (
+            _validate_finite(debounce_until, "debounce_until")
+            if debounce_until is not None
+            else None
+        )
+        validated_debounce = _validate_finite(debounce_seconds, "debounce_seconds")
         payload_json = _serialize_payload(payload)
 
         with self._write_tx() as conn:
+            effective_now = (
+                time.time() if validated_now_ts is None else validated_now_ts
+            )
+            deadline = (
+                validated_deadline
+                if validated_deadline is not None
+                else effective_now + max(0.0, validated_debounce)
+            )
+            if not math.isfinite(deadline):
+                raise ValueError("debounce_until must be finite")
+            initial_status = "debouncing" if deadline > effective_now else "queued"
+            now_iso = _utc_now_iso()
+
             if not allow_rerun:
                 existing = conn.execute(
                     """
@@ -274,7 +360,7 @@ class QueueStore:
                     ORDER BY created_at DESC, rowid DESC
                     LIMIT 1
                     """,
-                    (repo_full_name, pr_number, head_sha),
+                    (repo_full_name, pr_num, head_sha),
                 ).fetchone()
                 if existing is not None:
                     return _row_to_job(existing), []
@@ -288,7 +374,7 @@ class QueueStore:
                       AND status IN ('queued', 'debouncing', 'running')
                     ORDER BY created_at ASC, rowid ASC
                     """,
-                    (repo_full_name, pr_number, head_sha),
+                    (repo_full_name, pr_num, head_sha),
                 ).fetchall()
             else:
                 stale_rows = conn.execute(
@@ -299,7 +385,7 @@ class QueueStore:
                       AND status IN ('queued', 'debouncing', 'running')
                     ORDER BY created_at ASC, rowid ASC
                     """,
-                    (repo_full_name, pr_number),
+                    (repo_full_name, pr_num),
                 ).fetchall()
 
             superseded_ids = [str(row["job_id"]) for row in stale_rows]
@@ -317,7 +403,7 @@ class QueueStore:
             job = ReviewJob(
                 job_id=str(uuid.uuid4()),
                 repo_full_name=repo_full_name,
-                pr_number=int(pr_number),
+                pr_number=pr_num,
                 head_sha=head_sha,
                 base_ref=base_ref,
                 action_reason=action_reason,
@@ -373,9 +459,14 @@ class QueueStore:
 
     def claim_next_ready_job(self, now_ts: float | None = None) -> ReviewJob | None:
         """Atomically claim the oldest ready job whose debounce window has elapsed."""
-        effective_now = time.time() if now_ts is None else float(now_ts)
-        now_iso = _utc_now_iso()
+        validated_now_ts = (
+            _validate_finite(now_ts, "now_ts") if now_ts is not None else None
+        )
         with self._write_tx() as conn:
+            effective_now = (
+                time.time() if validated_now_ts is None else validated_now_ts
+            )
+            now_iso = _utc_now_iso()
             row = conn.execute(
                 """
                 SELECT * FROM review_jobs
@@ -421,15 +512,19 @@ class QueueStore:
         if status not in COMPLETABLE_STATUSES:
             raise ValueError(f"status must be one of {COMPLETABLE_STATUSES}, got {status!r}")
 
-        now_iso = _utc_now_iso()
+        bounded_error: str | None = error
+        if bounded_error is not None and len(bounded_error) > MAX_ERROR_CHARS:
+            bounded_error = bounded_error[: MAX_ERROR_CHARS - 3] + "..."
+
         with self._write_tx() as conn:
+            now_iso = _utc_now_iso()
             cursor = conn.execute(
                 """
                 UPDATE review_jobs
                 SET status = ?, error = ?, updated_at = ?
                 WHERE job_id = ? AND status = 'running'
                 """,
-                (status, error, now_iso, job_id),
+                (status, bounded_error, now_iso, job_id),
             )
             return cursor.rowcount == 1
 
@@ -450,6 +545,7 @@ class QueueStore:
         """Return ``(case_id, living_comment_id)`` for a PR, creating state if absent."""
         if not repo_full_name:
             raise ValueError("repo_full_name must be non-empty")
+        pr_num = _validate_pr_number(pr_number)
 
         with self._write_tx() as conn:
             row = conn.execute(
@@ -458,7 +554,7 @@ class QueueStore:
                 FROM pr_state
                 WHERE repo_full_name = ? AND pr_number = ?
                 """,
-                (repo_full_name, int(pr_number)),
+                (repo_full_name, pr_num),
             ).fetchone()
             if row is not None:
                 comment_id = (
@@ -475,7 +571,7 @@ class QueueStore:
                     repo_full_name, pr_number, case_id, living_comment_id, last_head_sha
                 ) VALUES (?, ?, ?, NULL, NULL)
                 """,
-                (repo_full_name, int(pr_number), case_id),
+                (repo_full_name, pr_num, case_id),
             )
             return case_id, None
 
@@ -489,6 +585,7 @@ class QueueStore:
         """Persist or update the living PR summary comment ID and optional head SHA."""
         if not repo_full_name:
             raise ValueError("repo_full_name must be non-empty")
+        pr_num = _validate_pr_number(pr_number)
 
         with self._write_tx() as conn:
             case_id = str(uuid.uuid4())
@@ -503,7 +600,7 @@ class QueueStore:
                 """,
                 (
                     repo_full_name,
-                    int(pr_number),
+                    pr_num,
                     case_id,
                     int(comment_id),
                     head_sha,
@@ -537,7 +634,7 @@ class QueueStore:
             params.append(repo_full_name)
         if pr_number is not None:
             clauses.append("pr_number = ?")
-            params.append(int(pr_number))
+            params.append(_validate_pr_number(pr_number))
         if status is not None:
             clauses.append("status = ?")
             params.append(status)
@@ -547,8 +644,13 @@ class QueueStore:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY created_at ASC, rowid ASC"
         if limit is not None:
+            if isinstance(limit, bool):
+                raise ValueError("limit must be an integer, not bool")
+            limit_val = int(limit)
+            if limit_val < 0:
+                raise ValueError("limit must be non-negative")
             sql += " LIMIT ?"
-            params.append(int(limit))
+            params.append(limit_val)
 
         with self._lock:
             if self._closed:
@@ -559,10 +661,8 @@ class QueueStore:
     def stats(self) -> dict[str, int]:
         """Return per-status job counts, total job count, and recorded delivery count."""
         counts: dict[str, int] = {status: 0 for status in JOB_STATUSES}
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("QueueStore is closed")
-            rows = self._conn.execute(
+        with self._read_tx() as conn:
+            rows = conn.execute(
                 "SELECT status, COUNT(*) AS cnt FROM review_jobs GROUP BY status"
             ).fetchall()
             total = 0
@@ -571,7 +671,7 @@ class QueueStore:
                 cnt = int(row["cnt"])
                 counts[st] = cnt
                 total += cnt
-            deliveries_row = self._conn.execute(
+            deliveries_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM webhook_deliveries"
             ).fetchone()
             counts["total"] = total
