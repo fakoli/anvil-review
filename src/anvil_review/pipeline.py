@@ -1,10 +1,14 @@
-"""Multi-stage parallel adversarial review pipeline orchestrator."""
+"""Tiered multi-stage adversarial review pipeline orchestrator."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 import re
+import threading
+from typing import Any
 
 from .case_store import (
     load_or_create_case,
@@ -14,17 +18,51 @@ from .case_store import (
     save_round_record,
     utc_now_iso,
 )
-from .git_context import collect_diff_context
-from .harnesses import ReviewHarness, get_harness
+from .git_context import (
+    DiffContext,
+    FileDiff,
+    collect_delta,
+    collect_diff_context,
+    is_generated_or_lockfile,
+    parse_unified_diff,
+)
+from .harnesses import (
+    CommandExecutor,
+    HarnessError,
+    MockHarness,
+    ReviewHarness,
+    get_harness,
+)
 from .models import (
     CaseRecord,
+    REVIEW_TIERS,
     ReviewSummary,
     RoundRecord,
-    SPECIALIST_STAGES,
+    SCHEMA_VERSION,
     StageArtifact,
 )
-from .prompts import build_stage_prompt
+from .policy import RepoPolicy, load_repo_policy
+from .prompts import (
+    JUDGE_VERDICT_SCHEMA,
+    TIER_SPECIALISTS,
+    build_stage_prompt,
+    infer_language_hints,
+)
 from .render import render_case_bundle
+from .sandbox import (
+    OpenShellExecutor,
+    SandboxConfig,
+    SandboxError,
+    SandboxExecutor,
+    create_executor,
+)
+from .verify import (
+    Finding,
+    JudgeParseError,
+    VerificationReport,
+    parse_judge_verdict,
+    verify_judge_verdict,
+)
 
 
 _SUMMARY_RE = re.compile(
@@ -33,9 +71,30 @@ _SUMMARY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HIGH_RISK_PATH_TOKENS: frozenset[str] = frozenset(
+    {
+        "auth",
+        "authn",
+        "authz",
+        "oauth",
+        "jwt",
+        "security",
+        "crypto",
+        "rbac",
+        "permission",
+        "permissions",
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "iam",
+    }
+)
+_DOC_SUFFIXES: frozenset[str] = frozenset({".md", ".rst", ".txt", ".adoc"})
+
 
 def parse_judge_summary(markdown_text: str) -> ReviewSummary:
-    """Extract structured verdict counts from ``verifier_judge`` output."""
+    """Extract structured verdict counts from legacy Markdown judge output."""
     match = _SUMMARY_RE.search(markdown_text)
     if match:
         raw_rec = match.group(1)
@@ -85,6 +144,150 @@ def parse_judge_summary(markdown_text: str) -> ReviewSummary:
     )
 
 
+def _is_cancelled(cancel_event: Any) -> bool:
+    if cancel_event is None:
+        return False
+    is_set = getattr(cancel_event, "is_set", None)
+    if callable(is_set):
+        return bool(is_set())
+    if callable(cancel_event):
+        return bool(cancel_event())
+    return bool(getattr(cancel_event, "cancelled", False))
+
+
+def _glob_match(pattern: str, relpath: str) -> bool:
+    norm_pat = pattern.replace("\\", "/").lstrip("/")
+    norm_path = relpath.replace("\\", "/").lstrip("/")
+    if not norm_pat or not norm_path:
+        return False
+    pat_parts = [p for p in norm_pat.split("/") if p]
+    path_parts = [p for p in norm_path.split("/") if p]
+    if not pat_parts or not path_parts:
+        return False
+    if len(pat_parts) == 1 and "**" not in pat_parts[0]:
+        return fnmatchcase(path_parts[-1], pat_parts[0])
+    n = len(path_parts)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for pat in pat_parts:
+        if pat == "**":
+            for j in range(1, n + 1):
+                dp[j] = dp[j] or dp[j - 1]
+        else:
+            next_dp = [False] * (n + 1)
+            for j in range(1, n + 1):
+                if dp[j - 1] and fnmatchcase(path_parts[j - 1], pat):
+                    next_dp[j] = True
+            dp = next_dp
+    return dp[n]
+
+
+def _path_matches_any_glob(relpath: str, patterns: Sequence[str]) -> bool:
+    return any(_glob_match(pat, relpath) for pat in patterns)
+
+
+def _normalize_relpath(relpath: str) -> str:
+    norm = relpath.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _is_high_risk_path(relpath: str) -> bool:
+    norm = _normalize_relpath(relpath).lower()
+    if norm.startswith(".github/workflows/") or norm.startswith(".github/actions/"):
+        return True
+    posix = PurePosixPath(norm)
+    if posix.suffix in _DOC_SUFFIXES:
+        return False
+    tokens = {tok for part in posix.parts for tok in re.split(r"[-_.]+", part) if tok}
+    return bool(tokens & _HIGH_RISK_PATH_TOKENS)
+
+
+def _resolve_tier_and_diff_summary(
+    requested_tier: str,
+    diff_ctx: DiffContext,
+    repo_policy: RepoPolicy,
+) -> tuple[str, str, dict[str, Any], list[str]]:
+    file_diffs: list[FileDiff] = list(diff_ctx.file_diffs)
+    if not file_diffs and diff_ctx.diff_text:
+        file_diffs = parse_unified_diff(diff_ctx.diff_text)
+
+    changed_files = list(diff_ctx.changed_files)
+    if not changed_files and file_diffs:
+        changed_files = [fd.path for fd in file_diffs]
+
+    by_path: dict[str, FileDiff] = {
+        _normalize_relpath(fd.path): fd for fd in file_diffs
+    }
+
+    ignored_files: list[str] = []
+    lockfiles_skipped: list[str] = []
+    active_files: list[str] = []
+    high_risk_files: list[str] = []
+    added_lines = 0
+    deleted_lines = 0
+
+    for raw_path in changed_files:
+        norm = _normalize_relpath(raw_path)
+        if _path_matches_any_glob(norm, repo_policy.ignore_paths):
+            ignored_files.append(raw_path)
+            continue
+        fd = by_path.get(norm)
+        is_gen = fd.is_generated_or_lockfile if fd is not None else is_generated_or_lockfile(norm)
+        if is_gen:
+            lockfiles_skipped.append(raw_path)
+            continue
+        active_files.append(raw_path)
+        if fd is not None:
+            added_lines += fd.added_lines
+            deleted_lines += fd.deleted_lines
+        if _is_high_risk_path(norm):
+            high_risk_files.append(raw_path)
+
+    total_changed_lines = added_lines + deleted_lines
+    diff_summary = {
+        "changed_files_count": len(changed_files),
+        "active_files_count": len(active_files),
+        "ignored_files": ignored_files,
+        "generated_or_lockfiles": lockfiles_skipped,
+        "added_lines": added_lines,
+        "deleted_lines": deleted_lines,
+        "total_changed_lines": total_changed_lines,
+        "omitted_files": list(diff_ctx.omitted_files),
+        "truncated_files": list(diff_ctx.truncated_files),
+        "high_risk_files": high_risk_files,
+    }
+
+    if requested_tier == "skip":
+        return "skip", "explicit_skip", diff_summary, active_files
+    if requested_tier != "auto":
+        return requested_tier, "", diff_summary, active_files
+
+    if not changed_files:
+        return "skip", "empty_diff", diff_summary, active_files
+    if len(ignored_files) == len(changed_files):
+        return "skip", "all_changed_files_ignored", diff_summary, active_files
+    if not active_files:
+        return "skip", "lockfile_or_generated_only", diff_summary, active_files
+
+    thresholds = repo_policy.tier_thresholds
+    if (
+        high_risk_files
+        or total_changed_lines >= thresholds.deep_min_lines
+        or len(active_files) >= thresholds.deep_min_files
+    ):
+        return "deep", "", diff_summary, active_files
+
+    if (
+        total_changed_lines <= thresholds.light_max_lines
+        and len(active_files) <= thresholds.light_max_files
+    ):
+        return "light", "", diff_summary, active_files
+
+    return "standard", "", diff_summary, active_files
+
+
 def _resolve_stage_harness(
     stage: str,
     default_harness: str,
@@ -97,6 +300,135 @@ def _resolve_stage_harness(
     return instances[name]
 
 
+def _make_stage_command_executor(
+    stage: str,
+    sandbox_executor: SandboxExecutor,
+    *,
+    head_sha: str,
+    cancel_event: Any,
+    receipts_out: dict[str, dict[str, Any]],
+    receipts_lock: threading.Lock,
+) -> CommandExecutor:
+    is_openshell = isinstance(sandbox_executor, OpenShellExecutor)
+
+    def _exec(
+        cmd: list[str],
+        stdin_text: str | None,
+        cwd_path: Path,
+        timeout_s: int,
+        env: dict[str, str],
+    ) -> tuple[int, str, str]:
+        exec_env: dict[str, str] | None = env
+        if is_openshell:
+            exec_env = {
+                k: v
+                for k, v in env.items()
+                if k in {"LANG", "LC_ALL", "LC_CTYPE", "PI_OFFLINE"}
+            } or None
+        receipt = sandbox_executor.execute(
+            cmd,
+            cwd=cwd_path,
+            stdin_text=stdin_text,
+            env=exec_env,
+            timeout_s=timeout_s,
+            head_sha=head_sha,
+            cancel_token=cancel_event,
+        )
+        with receipts_lock:
+            receipts_out[stage] = receipt.to_dict()
+        return receipt.exit_code, receipt.stdout, receipt.stderr
+
+    return _exec
+
+
+def _should_pass_sandbox_executor(
+    harness: ReviewHarness,
+    *,
+    explicit_executor_given: bool,
+    sandbox_backend: str,
+) -> bool:
+    if not isinstance(harness, MockHarness):
+        return True
+    return (
+        harness._responder is None
+        and harness._executor is None
+        and (explicit_executor_given or sandbox_backend == "openshell")
+    )
+
+
+def _maybe_stage_executor(
+    stage: str,
+    harness: ReviewHarness,
+    sandbox_executor: SandboxExecutor,
+    *,
+    explicit_executor_given: bool,
+    sandbox_backend: str,
+    head_sha: str,
+    cancel_event: Any,
+    receipts_out: dict[str, dict[str, Any]],
+    receipts_lock: threading.Lock,
+) -> CommandExecutor | None:
+    if not _should_pass_sandbox_executor(
+        harness,
+        explicit_executor_given=explicit_executor_given,
+        sandbox_backend=sandbox_backend,
+    ):
+        return None
+    return _make_stage_command_executor(
+        stage,
+        sandbox_executor,
+        head_sha=head_sha,
+        cancel_event=cancel_event,
+        receipts_out=receipts_out,
+        receipts_lock=receipts_lock,
+    )
+
+
+def _stage_failure_reason(
+    label: str,
+    artifact: StageArtifact,
+    err: str | None,
+) -> str:
+    if err is not None:
+        return err
+    if artifact.exit_code == 0:
+        return f"{label} returned empty output."
+    return f"{label} failed with exit code {artifact.exit_code}."
+
+
+def _save_stage(
+    case_path: Path,
+    round_number: int,
+    stage: str,
+    artifact: StageArtifact,
+    body: str,
+    stage_artifacts: dict[str, StageArtifact],
+) -> None:
+    rel, _ = save_round_artifact(case_path, round_number, stage, body)
+    artifact.report_relpath = rel
+    stage_artifacts[stage] = artifact
+
+
+def _summary_from_verification_report(report: VerificationReport) -> ReviewSummary:
+    counts = report.counts
+    return ReviewSummary(
+        recommendation=report.recommendation,
+        blockers=int(counts.get("blockers", 0)),
+        should_fix=int(counts.get("should_fix", 0)),
+        subtract=int(counts.get("subtract", 0)),
+        nits=int(counts.get("nits", 0)),
+        dropped=int(counts.get("dropped", 0)),
+        verified=int(counts.get("verified", len(report.verified_findings))),
+        suppressed=int(counts.get("suppressed", len(report.suppressed_findings))),
+        resolved=int(counts.get("resolved", len(report.resolved_findings))),
+        inline_selected=int(counts.get("inline_selected", len(report.inline_findings))),
+        dropped_deterministic=int(
+            counts.get("dropped_deterministic", len(report.dropped_deterministic))
+        ),
+        dropped_judge=int(counts.get("dropped_judge", report.dropped_judge_count)),
+    )
+
+
 def _run_stage(
     stage: str,
     harness: ReviewHarness,
@@ -106,18 +438,49 @@ def _run_stage(
     timeout_s: int,
     model: str | None,
     effort: str | None,
-) -> tuple[str, StageArtifact, str]:
-    res = harness.run(
-        prompt=user_prompt,
-        system_prompt=sys_prompt,
-        cwd=repo,
-        timeout_s=timeout_s,
-        model=model,
-        effort=effort,
-    )
-    body = res.stdout or res.stderr or "(empty output)"
-    if res.exit_code != 0 and res.stderr:
-        body = f"> Stage exited with code {res.exit_code}.\n\n```\n{res.stderr}\n```\n\n{res.stdout}"
+    *,
+    json_schema: dict[str, Any] | str | None = None,
+    cmd_executor: CommandExecutor | None = None,
+) -> tuple[str, StageArtifact, str, str, str | None]:
+    try:
+        res = harness.run(
+            prompt=user_prompt,
+            system_prompt=sys_prompt,
+            cwd=repo,
+            timeout_s=timeout_s,
+            model=model,
+            effort=effort,
+            json_schema=json_schema,
+            executor=cmd_executor,
+        )
+    except (HarnessError, SandboxError, OSError, RuntimeError, ValueError) as exc:
+        err_text = str(exc) or type(exc).__name__
+        body = f"> Stage {stage} raised {type(exc).__name__}: {err_text}\n"
+        artifact = StageArtifact(
+            stage=stage,
+            harness=harness.name,
+            model=model,
+            exit_code=1,
+            duration_s=0.0,
+            report_relpath="",
+            stderr=err_text,
+        )
+        return stage, artifact, "", body, err_text
+
+    raw_stdout = res.stdout or ""
+    body = raw_stdout or res.stderr or "(empty output)"
+    error_msg: str | None = None
+    if res.exit_code != 0:
+        detail = res.stderr.strip() or f"exit code {res.exit_code}"
+        error_msg = f"Stage {stage} exited with code {res.exit_code}: {detail}"
+        if res.stderr:
+            body = (
+                f"> Stage exited with code {res.exit_code}.\n\n"
+                f"```\n{res.stderr}\n```\n\n{res.stdout}"
+            )
+        else:
+            body = f"> Stage exited with code {res.exit_code}.\n\n{res.stdout}"
+
     artifact = StageArtifact(
         stage=stage,
         harness=res.harness,
@@ -127,7 +490,122 @@ def _run_stage(
         report_relpath="",
         stderr=res.stderr,
     )
-    return stage, artifact, body
+    return stage, artifact, raw_stdout, body, error_msg
+
+
+def _format_verification_markdown(report: VerificationReport) -> str:
+    """Format a deterministic Stage 4 VerificationReport as Markdown."""
+    counts = report.counts
+    lines: list[str] = [
+        f"### Recommendation: {report.recommendation}",
+        "",
+    ]
+    if report.summary_markdown.strip():
+        lines.append(report.summary_markdown.strip())
+        lines.append("")
+
+    severity_sections = (
+        ("blocker", "Blockers"),
+        ("should_fix", "Should Fix"),
+        ("subtract", "Subtract / Simplify"),
+        ("nit", "Nits"),
+    )
+    for sev_key, heading in severity_sections:
+        lines.append(f"## {heading}")
+        items = [f for f in report.verified_findings if f.severity == sev_key]
+        if not items:
+            lines.append("None.")
+        else:
+            for item in items:
+                span = (
+                    f"{item.line_start}"
+                    if item.line_start == item.line_end
+                    else f"{item.line_start}-{item.line_end}"
+                )
+                inline_tag = " inline" if item.inline_selected else ""
+                lines.append(
+                    f"- **[{item.status}{inline_tag}] `{item.path}:{span}` ({item.side})** "
+                    f"{item.title} — {item.why_it_matters}"
+                )
+        lines.append("")
+
+    if report.suppressed_findings:
+        lines.append("## Suppressed")
+        for item in report.suppressed_findings:
+            rule = item.suppression_rule or "policy_suppression"
+            lines.append(f"- `{item.path}:{item.line_start}` {item.title} ({rule})")
+        lines.append("")
+
+    if report.resolved_findings:
+        lines.append("## Resolved Since Prior Round")
+        for item in report.resolved_findings:
+            lines.append(f"- `{item.path}:{item.line_start}` {item.title}")
+        lines.append("")
+
+    lines.append("## Dropped on verification")
+    all_dropped = [*report.dropped_judge, *report.dropped_deterministic]
+    if not all_dropped:
+        lines.append("None.")
+    else:
+        for item in all_dropped:
+            loc = f"{item.path}:{item.line_start}" if item.path and item.line_start else (item.path or "(unlocated)")
+            lines.append(f"- `{loc}` {item.title or '(untitled)'} — {item.reason}")
+    lines.append("")
+
+    if report.notes:
+        lines.append("## Verification Notes")
+        for note in report.notes:
+            lines.append(f"- {note}")
+        lines.append("")
+
+    lines.append(
+        "ANVIL_REVIEW_SUMMARY: "
+        f"recommendation={report.recommendation} "
+        f"blockers={int(counts.get('blockers', 0))} "
+        f"should_fix={int(counts.get('should_fix', 0))} "
+        f"subtract={int(counts.get('subtract', 0))} "
+        f"nits={int(counts.get('nits', 0))} "
+        f"dropped={int(counts.get('dropped', 0))}"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _build_sandbox_receipt_summary(
+    backend: str,
+    stage_receipts: dict[str, dict[str, Any]],
+    *,
+    error: str | None = None,
+    cleanup_failed: bool = False,
+) -> dict[str, Any]:
+    receipt_list = list(stage_receipts.values())
+    all_custody = (
+        all(bool(r.get("custody_verified", False)) for r in receipt_list)
+        if receipt_list
+        else True
+    )
+    if cleanup_failed:
+        all_custody = False
+    if error or cleanup_failed:
+        teardown_status = "failed"
+    elif any(r.get("teardown_status") == "teardown_failed" for r in receipt_list):
+        teardown_status = "teardown_failed"
+    elif receipt_list:
+        teardown_status = str(receipt_list[-1].get("teardown_status", "completed"))
+    else:
+        teardown_status = "not_applicable"
+
+    summary: dict[str, Any] = {
+        "backend": backend,
+        "custody_verified": all_custody and error is None,
+        "teardown_status": teardown_status,
+        "sandboxes": [
+            r["sandbox_name"] for r in receipt_list if r.get("sandbox_name")
+        ],
+        "stages": dict(stage_receipts),
+    }
+    if error:
+        summary["error"] = error
+    return summary
 
 
 def run_review_pipeline(
@@ -143,136 +621,514 @@ def run_review_pipeline(
     title: str = "",
     timeout_s: int = 300,
     max_workers: int = 4,
-    specialists: tuple[str, ...] = SPECIALIST_STAGES,
+    specialists: tuple[str, ...] | None = None,
     harness_instances: dict[str, ReviewHarness] | None = None,
+    tier: str = "auto",
+    sandbox_backend: str = "local",
+    sandbox_config: SandboxConfig | None = None,
+    executor: SandboxExecutor | None = None,
+    diff_ctx: DiffContext | None = None,
+    repo_policy: RepoPolicy | None = None,
+    prior_head_sha: str | None = None,
+    prior_findings: Sequence[Finding | Mapping[str, Any]] | None = None,
+    cancel_event: Any = None,
+    include_language_hints: bool = True,
+    pr_body: str | None = None,
+    strict_specialists: bool = False,
 ) -> dict[str, object]:
-    """Run one complete 3-stage adversarial review round and render its Case File."""
+    """Run one tiered adversarial review round and render its Case File."""
+    normalized_tier = tier.strip().lower()
+    if normalized_tier not in REVIEW_TIERS:
+        valid = ", ".join(REVIEW_TIERS)
+        raise ValueError(f"Unsupported review tier {tier!r}; expected one of: {valid}")
+
     repo_path = Path(repo).resolve()
     case_path = Path(out_dir).resolve()
     overrides = dict(stage_harnesses or {})
     instances = dict(harness_instances or {})
 
+    if executor is not None:
+        active_executor = executor
+        effective_sandbox_backend = getattr(
+            getattr(executor, "config", None), "backend", sandbox_backend
+        )
+    else:
+        cfg = sandbox_config or SandboxConfig(backend=sandbox_backend)
+        effective_sandbox_backend = cfg.backend
+        active_executor = create_executor(cfg)
+
     case: CaseRecord = load_or_create_case(
         case_path, repo=str(repo_path), base_ref=base_ref, title=title
     )
     round_number = len(case.rounds) + 1
-    prior_head, prior_explorer = read_prior_explorer(case_path, case)
-    diff_ctx = collect_diff_context(
-        repo_path, base_ref, head_ref, prev_head=prior_head
+    case_prior_head, prior_explorer = read_prior_explorer(case_path, case)
+    if case.rounds:
+        last_exp = case.rounds[-1].stages.get("explorer")
+        if last_exp is not None and last_exp.exit_code != 0:
+            prior_explorer = None
+    effective_prior_head = prior_head_sha if prior_head_sha is not None else case_prior_head
+
+    # Stage 0: Git merge-base diff context, trusted-base policy, and tier routing.
+    if diff_ctx is None:
+        diff_ctx = collect_diff_context(
+            repo_path, base_ref, head_ref, prev_head=effective_prior_head
+        )
+    elif (
+        effective_prior_head is not None
+        and effective_prior_head != diff_ctx.head_sha
+        and diff_ctx.delta_diff is None
+    ):
+        delta_stat, delta_diff = collect_delta(
+            repo_path, effective_prior_head, diff_ctx.head_sha
+        )
+        diff_ctx.delta_stat = delta_stat
+        diff_ctx.delta_diff = delta_diff
+
+    if repo_policy is None:
+        repo_policy = load_repo_policy(repo_path, diff_ctx.base_sha)
+    policy_warnings = list(repo_policy.warnings)
+
+    effective_prior_findings = prior_findings
+    if effective_prior_findings is None and case.rounds:
+        for prev_round in reversed(case.rounds):
+            if prev_round.verification_report is not None:
+                effective_prior_findings = prev_round.verification_report.get(
+                    "verified_findings", []
+                )
+                break
+
+    resolved_tier, skip_reason, diff_summary, active_files = _resolve_tier_and_diff_summary(
+        normalized_tier, diff_ctx, repo_policy
     )
+    hint_paths = active_files if active_files else diff_ctx.changed_files
+    language_hints = infer_language_hints(hint_paths) if include_language_hints else []
 
     stage_artifacts: dict[str, StageArtifact] = {}
-    stage_texts: dict[str, str] = {}
     used_harnesses: dict[str, str] = {}
+    stage_receipts: dict[str, dict[str, Any]] = {}
+    receipts_lock = threading.Lock()
+    notes: list[str] = []
+    verification_report_dict: dict[str, Any] | None = None
+    summary = ReviewSummary(recommendation="Comment")
+    status = "completed"
+    status_reason = ""
+    sandbox_error: str | None = None
+    cleanup_failed = False
 
-    # Stage 1: Explorer / Incremental Amendment
-    exp_harness = _resolve_stage_harness("explorer", harness_name, overrides, instances)
-    used_harnesses["explorer"] = exp_harness.name
-    exp_sys, exp_user = build_stage_prompt(
-        "explorer",
-        diff_ctx,
-        round_number=round_number,
-        prior_explorer=prior_explorer,
-        title=case.title,
-    )
-    _, exp_art, exp_text = _run_stage(
-        "explorer", exp_harness, exp_sys, exp_user, repo_path, timeout_s, model, effort
-    )
-    rel, _ = save_round_artifact(case_path, round_number, "explorer", exp_text)
-    exp_art.report_relpath = rel
-    stage_artifacts["explorer"] = exp_art
-    stage_texts["explorer"] = exp_text
+    if resolved_tier == "skip":
+        status = "skipped"
+        status_reason = skip_reason
+        summary = ReviewSummary(recommendation="Comment")
+        sandbox_receipt_summary = _build_sandbox_receipt_summary(
+            effective_sandbox_backend, stage_receipts
+        )
+    else:
+        run_explorer = resolved_tier in {"standard", "deep"}
+        active_specialists = (
+            tuple(specialists)
+            if specialists is not None
+            else TIER_SPECIALISTS[resolved_tier]
+        )
+        explicit_exec = executor is not None
+        aborted = False
+        failed_specialists: list[str] = []
+        unexpected_exc = False
 
-    # Stage 2: Parallel Blind Specialists
-    spec_outputs: dict[str, str] = {}
-    if specialists:
-        workers = max(1, min(max_workers, len(specialists)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = []
-            for spec in specialists:
-                h = _resolve_stage_harness(spec, harness_name, overrides, instances)
-                used_harnesses[spec] = h.name
-                s_sys, s_user = build_stage_prompt(
-                    spec,
+        try:
+            if _is_cancelled(cancel_event):
+                status = "failed"
+                status_reason = "Review run cancelled before start."
+                notes.append(status_reason)
+                summary = ReviewSummary(recommendation="Error")
+                aborted = True
+            else:
+                prepare_fn = getattr(active_executor, "prepare", None)
+                if callable(prepare_fn):
+                    prepare_fn()
+                elif isinstance(active_executor, OpenShellExecutor):
+                    active_executor._preflight()
+
+            # Stage 1: Explorer / Incremental Amendment
+            exp_text: str | None = None
+            if not aborted and run_explorer:
+                exp_harness = _resolve_stage_harness(
+                    "explorer", harness_name, overrides, instances
+                )
+                used_harnesses["explorer"] = exp_harness.name
+                exp_sys, exp_user = build_stage_prompt(
+                    "explorer",
                     diff_ctx,
                     round_number=round_number,
-                    explorer_dossier=exp_text,
+                    prior_explorer=prior_explorer,
                     title=case.title,
+                    repo_policy=repo_policy,
+                    include_language_hints=include_language_hints,
+                    pr_body=pr_body,
                 )
-                futures.append(
-                    pool.submit(
-                        _run_stage,
-                        spec,
-                        h,
-                        s_sys,
-                        s_user,
+                exp_cmd_exec = _maybe_stage_executor(
+                    "explorer",
+                    exp_harness,
+                    active_executor,
+                    explicit_executor_given=explicit_exec,
+                    sandbox_backend=effective_sandbox_backend,
+                    head_sha=diff_ctx.head_sha,
+                    cancel_event=cancel_event,
+                    receipts_out=stage_receipts,
+                    receipts_lock=receipts_lock,
+                )
+                _, exp_art, exp_raw, exp_body, exp_err = _run_stage(
+                    "explorer",
+                    exp_harness,
+                    exp_sys,
+                    exp_user,
+                    repo_path,
+                    timeout_s,
+                    model,
+                    effort,
+                    cmd_executor=exp_cmd_exec,
+                )
+                _save_stage(
+                    case_path, round_number, "explorer", exp_art, exp_body, stage_artifacts
+                )
+
+                if _is_cancelled(cancel_event):
+                    status = "failed"
+                    status_reason = "Review run cancelled during Stage 1 explorer."
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+                elif exp_err is not None or exp_art.exit_code != 0 or not exp_raw.strip():
+                    status = "failed"
+                    status_reason = _stage_failure_reason(
+                        "Stage 1 explorer", exp_art, exp_err
+                    )
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    exp_text = None
+                    aborted = True
+                else:
+                    exp_text = exp_body
+
+            # Stage 2: Parallel Blind Specialists
+            spec_outputs: dict[str, str] = {}
+            if not aborted and active_specialists:
+                if _is_cancelled(cancel_event):
+                    status = "failed"
+                    status_reason = "Review run cancelled before Stage 2 specialists."
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+                else:
+                    workers = max(1, min(max_workers, len(active_specialists)))
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = []
+                        for spec in active_specialists:
+                            h = _resolve_stage_harness(
+                                spec, harness_name, overrides, instances
+                            )
+                            used_harnesses[spec] = h.name
+                            s_sys, s_user = build_stage_prompt(
+                                spec,
+                                diff_ctx,
+                                round_number=round_number,
+                                explorer_dossier=exp_text,
+                                title=case.title,
+                                repo_policy=repo_policy,
+                                include_language_hints=include_language_hints,
+                                pr_body=pr_body,
+                            )
+                            s_cmd_exec = _maybe_stage_executor(
+                                spec,
+                                h,
+                                active_executor,
+                                explicit_executor_given=explicit_exec,
+                                sandbox_backend=effective_sandbox_backend,
+                                head_sha=diff_ctx.head_sha,
+                                cancel_event=cancel_event,
+                                receipts_out=stage_receipts,
+                                receipts_lock=receipts_lock,
+                            )
+                            futures.append(
+                                pool.submit(
+                                    _run_stage,
+                                    spec,
+                                    h,
+                                    s_sys,
+                                    s_user,
+                                    repo_path,
+                                    timeout_s,
+                                    model,
+                                    effort,
+                                    cmd_executor=s_cmd_exec,
+                                )
+                            )
+                        for fut in futures:
+                            spec_name, spec_art, spec_raw, spec_body, spec_err = fut.result()
+                            _save_stage(
+                                case_path,
+                                round_number,
+                                spec_name,
+                                spec_art,
+                                spec_body,
+                                stage_artifacts,
+                            )
+                            if (
+                                spec_err is not None
+                                or spec_art.exit_code != 0
+                                or not spec_raw.strip()
+                            ):
+                                failed_specialists.append(spec_name)
+                                notes.append(
+                                    _stage_failure_reason(
+                                        f"Stage 2 specialist {spec_name!r}",
+                                        spec_art,
+                                        spec_err,
+                                    )
+                                )
+                            else:
+                                spec_outputs[spec_name] = spec_body
+
+                    if _is_cancelled(cancel_event):
+                        status = "failed"
+                        status_reason = "Review run cancelled during Stage 2 specialists."
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+                    elif len(failed_specialists) == len(active_specialists):
+                        status = "failed"
+                        status_reason = (
+                            f"All Stage 2 specialists failed: {', '.join(failed_specialists)}"
+                        )
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+                    elif failed_specialists and strict_specialists:
+                        status = "failed"
+                        status_reason = (
+                            "Stage 2 specialist failure in strict mode: "
+                            f"{', '.join(failed_specialists)}"
+                        )
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+
+            # Stage 3: Skeptical Verification Judge + Stage 4 Deterministic Verification
+            if not aborted:
+                if _is_cancelled(cancel_event):
+                    status = "failed"
+                    status_reason = "Review run cancelled before Stage 3 verifier_judge."
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                else:
+                    judge_harness = _resolve_stage_harness(
+                        "verifier_judge", harness_name, overrides, instances
+                    )
+                    used_harnesses["verifier_judge"] = judge_harness.name
+                    j_sys, j_user = build_stage_prompt(
+                        "verifier_judge",
+                        diff_ctx,
+                        round_number=round_number,
+                        explorer_dossier=exp_text,
+                        specialist_reports=spec_outputs,
+                        title=case.title,
+                        repo_policy=repo_policy,
+                        include_language_hints=include_language_hints,
+                        pr_body=pr_body,
+                    )
+                    j_cmd_exec = _maybe_stage_executor(
+                        "verifier_judge",
+                        judge_harness,
+                        active_executor,
+                        explicit_executor_given=explicit_exec,
+                        sandbox_backend=effective_sandbox_backend,
+                        head_sha=diff_ctx.head_sha,
+                        cancel_event=cancel_event,
+                        receipts_out=stage_receipts,
+                        receipts_lock=receipts_lock,
+                    )
+                    _, j_art, j_raw, j_body, j_err = _run_stage(
+                        "verifier_judge",
+                        judge_harness,
+                        j_sys,
+                        j_user,
                         repo_path,
                         timeout_s,
                         model,
                         effort,
+                        json_schema=JUDGE_VERDICT_SCHEMA,
+                        cmd_executor=j_cmd_exec,
                     )
-                )
-            for fut in futures:
-                spec_name, spec_art, spec_body = fut.result()
-                s_rel, _ = save_round_artifact(
-                    case_path, round_number, spec_name, spec_body
-                )
-                spec_art.report_relpath = s_rel
-                stage_artifacts[spec_name] = spec_art
-                stage_texts[spec_name] = spec_body
-                spec_outputs[spec_name] = spec_body
 
-    # Stage 3: Skeptical Verification Judge
-    judge_harness = _resolve_stage_harness(
-        "verifier_judge", harness_name, overrides, instances
-    )
-    used_harnesses["verifier_judge"] = judge_harness.name
-    j_sys, j_user = build_stage_prompt(
-        "verifier_judge",
-        diff_ctx,
-        round_number=round_number,
-        explorer_dossier=exp_text,
-        specialist_reports=spec_outputs,
-        title=case.title,
-    )
-    _, j_art, j_text = _run_stage(
-        "verifier_judge",
-        judge_harness,
-        j_sys,
-        j_user,
-        repo_path,
-        timeout_s,
-        model,
-        effort,
-    )
-    j_rel, _ = save_round_artifact(case_path, round_number, "verifier_judge", j_text)
-    j_art.report_relpath = j_rel
-    stage_artifacts["verifier_judge"] = j_art
-    stage_texts["verifier_judge"] = j_text
+                    if _is_cancelled(cancel_event):
+                        _save_stage(
+                            case_path,
+                            round_number,
+                            "verifier_judge",
+                            j_art,
+                            j_body,
+                            stage_artifacts,
+                        )
+                        status = "failed"
+                        status_reason = "Review run cancelled during Stage 3 verifier_judge."
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                    elif j_err is not None or j_art.exit_code != 0 or not j_raw.strip():
+                        _save_stage(
+                            case_path,
+                            round_number,
+                            "verifier_judge",
+                            j_art,
+                            j_body,
+                            stage_artifacts,
+                        )
+                        status = "failed"
+                        status_reason = _stage_failure_reason(
+                            "Stage 3 verifier_judge", j_art, j_err
+                        )
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                    else:
+                        try:
+                            judge_verdict = parse_judge_verdict(j_raw)
+                            verification_report = verify_judge_verdict(
+                                judge_verdict,
+                                repo=repo_path,
+                                diff_ctx=diff_ctx,
+                                repo_policy=repo_policy,
+                                prior_findings=effective_prior_findings,
+                            )
+                        except JudgeParseError as exc:
+                            fail_body = (
+                                f"> Stage 3 verifier_judge output failed JSON schema parsing: {exc}\n\n"
+                                f"```\n{j_raw}\n```\n"
+                            )
+                            _save_stage(
+                                case_path,
+                                round_number,
+                                "verifier_judge",
+                                j_art,
+                                fail_body,
+                                stage_artifacts,
+                            )
+                            status = "failed"
+                            status_reason = (
+                                f"Stage 3 verifier_judge output failed JSON parsing: {exc}"
+                            )
+                            notes.append(status_reason)
+                            summary = ReviewSummary(recommendation="Error")
+                        else:
+                            formatted_md = _format_verification_markdown(verification_report)
+                            _save_stage(
+                                case_path,
+                                round_number,
+                                "verifier_judge",
+                                j_art,
+                                formatted_md,
+                                stage_artifacts,
+                            )
+                            verification_report_dict = verification_report.to_dict()
+                            summary = _summary_from_verification_report(verification_report)
+                            notes.extend(verification_report.notes)
+                            if failed_specialists:
+                                status = "degraded"
+                                status_reason = (
+                                    f"Completed with partial Stage 2 specialist failure(s): "
+                                    f"{', '.join(failed_specialists)}"
+                                )
+                            else:
+                                status = "completed"
+                                status_reason = ""
+        except (SandboxError, HarnessError) as exc:
+            sandbox_error = str(exc)
+            status = "failed"
+            status_reason = sandbox_error
+            notes.append(sandbox_error)
+            summary = ReviewSummary(recommendation="Error")
+        except BaseException:
+            unexpected_exc = True
+            raise
+        finally:
+            if _is_cancelled(cancel_event) or unexpected_exc or status == "failed":
+                try:
+                    active_executor.cancel()
+                except Exception as cancel_exc:  # pragma: no cover - defensive cleanup
+                    cleanup_failed = True
+                    notes.append(f"Sandbox cancel failed during cleanup: {cancel_exc}")
+            cleanup_fn = getattr(active_executor, "cleanup", None)
+            if not callable(cleanup_fn):
+                cleanup_fn = getattr(active_executor, "teardown", None)
+            if callable(cleanup_fn):
+                try:
+                    cleanup_fn()
+                except Exception as clean_exc:
+                    cleanup_failed = True
+                    notes.append(f"Sandbox cleanup failed: {clean_exc}")
 
-    summary = parse_judge_summary(j_text)
+        sandbox_receipt_summary = _build_sandbox_receipt_summary(
+            effective_sandbox_backend,
+            stage_receipts,
+            error=sandbox_error,
+            cleanup_failed=cleanup_failed,
+        )
+        if not sandbox_receipt_summary["custody_verified"]:
+            notes.append("Sandbox custody verification failed or incomplete.")
+            if status == "completed":
+                status = "degraded"
+                status_reason = status_reason or "Sandbox custody verification failed."
+
     round_record = RoundRecord(
         round_number=round_number,
         created_at=utc_now_iso(),
         base_sha=diff_ctx.base_sha,
         head_sha=diff_ctx.head_sha,
-        prior_head_sha=prior_head,
+        prior_head_sha=effective_prior_head,
         harness=harness_name,
         stage_harnesses=used_harnesses,
         stages=stage_artifacts,
         summary=summary,
+        schema_version=SCHEMA_VERSION,
+        status=status,
+        tier=resolved_tier,
+        review_tier=normalized_tier,
+        sandbox_backend=effective_sandbox_backend,
+        status_reason=status_reason,
+        sandbox_receipt=sandbox_receipt_summary,
+        policy_warnings=policy_warnings,
+        verification_report=verification_report_dict,
+        diff_summary=diff_summary,
+        delta_mode=diff_ctx.delta_mode,
+        merge_base_sha=diff_ctx.merge_base_sha,
+        language_hints=language_hints,
+        notes=notes,
     )
     case.rounds.append(round_record)
     save_round_record(case_path, round_record)
     save_case(case_path, case)
     rendered = render_case_bundle(case_path, case)
+    round_dict = round_record.to_dict()
 
     return {
-        "ok": True,
+        "ok": status != "failed",
         "case_id": case.case_id,
         "round_number": round_number,
         "head_sha": diff_ctx.head_sha,
-        "summary": round_record.to_dict()["summary"],
+        "base_sha": diff_ctx.base_sha,
+        "merge_base_sha": diff_ctx.merge_base_sha,
+        "delta_mode": diff_ctx.delta_mode,
+        "status": status,
+        "round_status": status,
+        "status_reason": status_reason,
+        "tier": resolved_tier,
+        "resolved_tier": resolved_tier,
+        "review_tier": normalized_tier,
+        "sandbox_backend": effective_sandbox_backend,
+        "sandbox_receipt": sandbox_receipt_summary,
+        "policy_warnings": policy_warnings,
+        "language_hints": language_hints,
+        "diff_summary": diff_summary,
+        "notes": notes,
+        "summary": round_dict["summary"],
+        "verification_report": verification_report_dict,
         "stages": {k: v.exit_code for k, v in stage_artifacts.items()},
         "outputs": rendered,
     }
