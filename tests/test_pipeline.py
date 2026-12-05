@@ -1,13 +1,25 @@
-"""Tests for the 3-stage parallel pipeline, incremental rounds, and Case Store."""
+"""Tests for tiered DAG pipeline orchestration, sandbox wiring, and failure semantics."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import subprocess
+import threading
+from typing import Any
 
-from anvil_review.harnesses import MockHarness
+import pytest
+
+from anvil_review.harnesses import (
+    ClaudeHarness,
+    HarnessError,
+    MockHarness,
+    ReviewHarness,
+)
+from anvil_review.models import CaseRecord, HarnessResult
 from anvil_review.pipeline import parse_judge_summary, run_review_pipeline
+from anvil_review.prompts import DEEP_SPECIALISTS, LIGHT_SPECIALISTS, STANDARD_SPECIALISTS
+from anvil_review.sandbox import OpenShellExecutor, SandboxConfig, SandboxExecutor, SandboxReceipt
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -21,7 +33,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def _init_sample_repo(tmp_path: Path) -> tuple[Path, str]:
     repo = tmp_path / "sample-repo"
-    repo.mkdir()
+    repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Test User")
     _git(repo, "config", "user.email", "test@example.invalid")
@@ -36,6 +48,116 @@ def _init_sample_repo(tmp_path: Path) -> tuple[Path, str]:
     _git(repo, "add", "lib.py")
     _git(repo, "commit", "-m", "add type annotations")
     return repo, base_sha
+
+
+def _make_judge_payload(
+    *,
+    recommendation: str = "Approve",
+    summary_markdown: str = "Checked all findings.",
+    findings: list[dict[str, Any]] | None = None,
+    dropped_findings: list[dict[str, Any]] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "schema_version": "1.0",
+            "recommendation": recommendation,
+            "summary_markdown": summary_markdown,
+            "findings": findings or [],
+            "dropped_findings": dropped_findings or [],
+        }
+    )
+
+
+def _finding_dict(
+    *,
+    finding_id: str = "F1",
+    severity: str = "should_fix",
+    category: str = "correctness",
+    path: str = "lib.py",
+    line_start: int = 1,
+    line_end: int = 2,
+    side: str = "RIGHT",
+    title: str = "Missing overflow check",
+    source_stages: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "finding_id": finding_id,
+        "severity": severity,
+        "category": category,
+        "path": path,
+        "line_start": line_start,
+        "line_end": line_end,
+        "side": side,
+        "title": title,
+        "evidence": f"{path}:{line_start}",
+        "why_it_matters": "May violate caller expectations.",
+        "suggested_fix": "Add explicit validation.",
+        "verification_proof": "Inspected function body.",
+        "source_stages": source_stages or ["correctness_invariants"],
+    }
+
+
+class _RecordingHarness(ReviewHarness):
+    """Test harness recording invocations, prompts, and json_schema."""
+
+    def __init__(
+        self,
+        name: str,
+        responder: Any,
+        calls: list[dict[str, Any]],
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.binary = name
+        self._responder = responder
+        self._calls = calls
+
+    def build_command(
+        self,
+        *,
+        prompt: str,
+        system_prompt: str,
+        cwd: str | Path,
+        model: str | None = None,
+        effort: str | None = None,
+        output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> list[str]:
+        return [self.name, "--cwd", str(cwd)]
+
+    def run(
+        self,
+        *,
+        prompt: str,
+        system_prompt: str,
+        cwd: str | Path,
+        timeout_s: int = 300,
+        model: str | None = None,
+        effort: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        executor: Any = None,
+    ) -> HarnessResult:
+        self._calls.append(
+            {
+                "harness": self.name,
+                "system_prompt": system_prompt,
+                "user_prompt": prompt,
+                "json_schema": json_schema,
+                "executor": executor,
+            }
+        )
+        out = self._responder(system_prompt, prompt, json_schema)
+        if isinstance(out, HarnessResult):
+            return out
+        return HarnessResult(
+            harness=self.name,
+            model=model or f"{self.name}-model",
+            command=[self.name],
+            exit_code=0,
+            stdout=out,
+            stderr="",
+            duration_s=0.01,
+        )
 
 
 def test_parse_judge_summary_structured_and_fallback() -> None:
@@ -62,10 +184,297 @@ def test_parse_judge_summary_structured_and_fallback() -> None:
     assert (s2.blockers, s2.should_fix, s2.subtract, s2.nits, s2.dropped) == (0, 0, 1, 2, 1)
 
 
-def test_multi_round_pipeline_and_stage_overrides(tmp_path: Path) -> None:
-    repo, base_sha = _init_sample_repo(tmp_path)
+def test_skip_tier_on_empty_lockfile_and_ignored_diffs(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def fail_if_called(sys_prompt: str, user_prompt: str) -> str:
+        calls.append(sys_prompt)
+        return _make_judge_payload()
+
+    mock_inst = MockHarness(responder=fail_if_called)
+
+    # 1. Empty diff
+    repo1, base1 = _init_sample_repo(tmp_path / "r1")
+    r_empty = run_review_pipeline(
+        repo=repo1,
+        base_ref=base1,
+        head_ref=base1,
+        out_dir=tmp_path / "case-empty",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r_empty["ok"] is True
+    assert r_empty["status"] == "skipped"
+    assert r_empty["tier"] == "skip"
+    assert r_empty["status_reason"] == "empty_diff"
+    assert r_empty["stages"] == {}
+    assert calls == []
+
+    # 2. Lockfile-only diff
+    repo2 = tmp_path / "r2"
+    repo2.mkdir()
+    _git(repo2, "init", "-b", "main")
+    _git(repo2, "config", "user.name", "Test User")
+    _git(repo2, "config", "user.email", "test@example.invalid")
+    (repo2 / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    _git(repo2, "add", "uv.lock")
+    _git(repo2, "commit", "-m", "init lock")
+    base2 = _git(repo2, "rev-parse", "HEAD")
+    (repo2 / "uv.lock").write_text("version = 2\n", encoding="utf-8")
+    _git(repo2, "add", "uv.lock")
+    _git(repo2, "commit", "-m", "bump lock")
+
+    r_lock = run_review_pipeline(
+        repo=repo2,
+        base_ref=base2,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-lock",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r_lock["status"] == "skipped"
+    assert r_lock["tier"] == "skip"
+    assert r_lock["status_reason"] == "lockfile_or_generated_only"
+    assert calls == []
+
+    # 3. Ignored paths from trusted base_sha .anvil-review.toml (and head_sha cannot bypass)
+    repo3 = tmp_path / "r3"
+    repo3.mkdir()
+    _git(repo3, "init", "-b", "main")
+    _git(repo3, "config", "user.name", "Test User")
+    _git(repo3, "config", "user.email", "test@example.invalid")
+    (repo3 / ".anvil-review.toml").write_text('ignore_paths = ["docs/**"]\n', encoding="utf-8")
+    (repo3 / "docs").mkdir()
+    (repo3 / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    _git(repo3, "add", ".")
+    _git(repo3, "commit", "-m", "init")
+    base3 = _git(repo3, "rev-parse", "HEAD")
+    (repo3 / "docs" / "guide.md").write_text("# Guide\n\nUpdated.\n", encoding="utf-8")
+    _git(repo3, "add", "docs/guide.md")
+    _git(repo3, "commit", "-m", "update docs")
+
+    r_ign = run_review_pipeline(
+        repo=repo3,
+        base_ref=base3,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-ign",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r_ign["status"] == "skipped"
+    assert r_ign["tier"] == "skip"
+    assert r_ign["status_reason"] == "all_changed_files_ignored"
+    assert calls == []
+
+    # 4. Untrusted head_sha adding ignore_paths must NOT bypass review
+    repo4, base4 = _init_sample_repo(tmp_path / "r4")
+    (repo4 / ".anvil-review.toml").write_text('ignore_paths = ["**"]\n', encoding="utf-8")
+    _git(repo4, "add", ".anvil-review.toml")
+    _git(repo4, "commit", "-m", "try to ignore all files on head")
+    r_untrusted = run_review_pipeline(
+        repo=repo4,
+        base_ref=base4,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-untrusted-ignore",
+        harness_name="mock",
+        harness_instances={"mock": MockHarness(responder=lambda sp, _up: _make_judge_payload() if "Verification Judge" in sp else "ok")},
+    )
+    assert r_untrusted["status"] == "completed"
+    assert r_untrusted["tier"] == "light"
+
+
+def test_auto_tier_light_standard_deep_and_overrides(tmp_path: Path) -> None:
+    def responder(sys_prompt: str, user_prompt: str) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "Checked."
+
+    mock_inst = MockHarness(responder=responder)
+
+    # Small diff -> light tier (no explorer, 2 specialists + judge)
+    repo_light, base_light = _init_sample_repo(tmp_path / "light")
+    res_light = run_review_pipeline(
+        repo=repo_light,
+        base_ref=base_light,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-light",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_light["status"] == "completed"
+    assert res_light["tier"] == "light"
+    assert "explorer" not in res_light["stages"]
+    assert set(res_light["stages"]) == {*LIGHT_SPECIALISTS, "verifier_judge"}
+
+    # Explicit tier="standard" on same small diff -> explorer + 3 specialists + judge
+    res_std_override = run_review_pipeline(
+        repo=repo_light,
+        base_ref=base_light,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-std-override",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+        tier="standard",
+    )
+    assert res_std_override["tier"] == "standard"
+    assert res_std_override["review_tier"] == "standard"
+    assert set(res_std_override["stages"]) == {"explorer", *STANDARD_SPECIALISTS, "verifier_judge"}
+
+    # .anvil-review.toml thresholds on base_sha driving standard vs deep auto-tier
+    repo_cfg = tmp_path / "cfg-repo"
+    repo_cfg.mkdir()
+    _git(repo_cfg, "init", "-b", "main")
+    _git(repo_cfg, "config", "user.name", "Test User")
+    _git(repo_cfg, "config", "user.email", "test@example.invalid")
+    (repo_cfg / ".anvil-review.toml").write_text(
+        "[tier_thresholds]\nlight_max_files = 1\nlight_max_lines = 5\n"
+        "deep_min_files = 4\ndeep_min_lines = 100\n",
+        encoding="utf-8",
+    )
+    for idx in range(5):
+        (repo_cfg / f"m{idx}.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo_cfg, "add", ".")
+    _git(repo_cfg, "commit", "-m", "init")
+    base_cfg = _git(repo_cfg, "rev-parse", "HEAD")
+
+    # Modify 2 files -> exceeds light_max_files=1, below deep_min_files=4 -> standard
+    (repo_cfg / "m0.py").write_text("x = 2\n", encoding="utf-8")
+    (repo_cfg / "m1.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo_cfg, "add", ".")
+    _git(repo_cfg, "commit", "-m", "two files")
+    res_std = run_review_pipeline(
+        repo=repo_cfg,
+        base_ref=base_cfg,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-std",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_std["tier"] == "standard"
+    assert set(res_std["stages"]) == {"explorer", *STANDARD_SPECIALISTS, "verifier_judge"}
+
+    # Modify 4 files -> hits deep_min_files=4 -> deep (4 specialists)
+    (repo_cfg / "m2.py").write_text("x = 2\n", encoding="utf-8")
+    (repo_cfg / "m3.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo_cfg, "add", ".")
+    _git(repo_cfg, "commit", "-m", "four files")
+    res_deep = run_review_pipeline(
+        repo=repo_cfg,
+        base_ref=base_cfg,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-deep",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_deep["tier"] == "deep"
+    assert set(res_deep["stages"]) == {"explorer", *DEEP_SPECIALISTS, "verifier_judge"}
+
+    # High-risk workflow file even with 1 file / 1 line -> escalates to deep
+    repo_hr = tmp_path / "hr-repo"
+    repo_hr.mkdir()
+    _git(repo_hr, "init", "-b", "main")
+    _git(repo_hr, "config", "user.name", "Test User")
+    _git(repo_hr, "config", "user.email", "test@example.invalid")
+    (repo_hr / ".github" / "workflows").mkdir(parents=True)
+    (repo_hr / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    _git(repo_hr, "add", ".")
+    _git(repo_hr, "commit", "-m", "init")
+    base_hr = _git(repo_hr, "rev-parse", "HEAD")
+    (repo_hr / ".github" / "workflows" / "ci.yml").write_text("name: CI\non: push\n", encoding="utf-8")
+    _git(repo_hr, "add", ".")
+    _git(repo_hr, "commit", "-m", "touch workflow")
+
+    res_hr = run_review_pipeline(
+        repo=repo_hr,
+        base_ref=base_hr,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-hr",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_hr["tier"] == "deep"
+    assert res_hr["diff_summary"]["high_risk_files"] == [".github/workflows/ci.yml"]
+
+    with pytest.raises(ValueError, match="Unsupported review tier"):
+        run_review_pipeline(
+            repo=repo_light,
+            base_ref=base_light,
+            out_dir=tmp_path / "case-bad-tier",
+            harness_name="mock",
+            harness_instances={"mock": mock_inst},
+            tier="ultra",
+        )
+
+
+def test_stage_harness_routing_blind_isolation_and_schema(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "AGENTS.md").write_text("Always check edge cases.\n", encoding="utf-8")
+    (repo / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    (repo / "app.py").write_text("def run() -> int:\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "typed return")
+
+    calls: list[dict[str, Any]] = []
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, calls)
+    h_codex = _RecordingHarness("codex", respond, calls)
+    h_pi = _RecordingHarness("pi", respond, calls)
+
     case_dir = tmp_path / "case-out"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        stage_harnesses={
+            "contracts_simplicity": "codex",
+            "verifier_judge": "pi",
+        },
+        title="SECRET_PR_TITLE_MUST_NOT_LEAK_TO_STAGE2_OR_3",
+        pr_body="SECRET_PR_BODY_MUST_NOT_APPEAR_ANYWHERE",
+        harness_instances={"claude": h_claude, "codex": h_codex, "pi": h_pi},
+    )
+    assert res["status"] == "completed"
+    assert res["tier"] == "light"
+    assert any("Python (.py)" in h for h in res["language_hints"])
+
+    round_json = json.loads((case_dir / "rounds/round-01/round.json").read_text(encoding="utf-8"))
+    assert round_json["stage_harnesses"] == {
+        "correctness_invariants": "claude",
+        "contracts_simplicity": "codex",
+        "verifier_judge": "pi",
+    }
+
+    assert len(calls) == 3
+    for call in calls:
+        assert "SECRET_PR_BODY_MUST_NOT_APPEAR_ANYWHERE" not in call["user_prompt"]
+        assert "SECRET_PR_TITLE_MUST_NOT_LEAK_TO_STAGE2_OR_3" not in call["user_prompt"]
+        assert "<untrusted_repo_policy" in call["user_prompt"]
+        if "Verification Judge" in call["system_prompt"]:
+            assert call["harness"] == "pi"
+            assert call["json_schema"] is not None
+        else:
+            assert call["json_schema"] is None
+
+
+def test_multi_round_delta_and_stage4_verification_lifecycle(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    case_dir = tmp_path / "case-lifecycle"
     seen_prompts: list[tuple[str, str]] = []
+    round_state = {"mode": "r1"}
 
     def responder(sys_prompt: str, user_prompt: str) -> str:
         seen_prompts.append((sys_prompt, user_prompt))
@@ -74,46 +483,92 @@ def test_multi_round_pipeline_and_stage_overrides(tmp_path: Path) -> None:
                 return "# Amendment\nVerified updated commit."
             return "# Dossier\n1. `lib.py:1` adds type hints."
         if "Verification Judge" in sys_prompt:
-            return (
-                "### Recommendation: Approve\n\n"
-                "## Blockers\nNone.\n\n## Should Fix\nNone.\n\n"
-                "## Subtract / Simplify\nNone.\n\n## Nits\n- Looks clean.\n\n"
-                "## Dropped on verification\n1. Ignored speculative note.\n\n"
-                "ANVIL_REVIEW_SUMMARY: recommendation=Approve blockers=0 "
-                "should_fix=0 subtract=0 nits=1 dropped=1\n"
+            if round_state["mode"] == "r1":
+                return _make_judge_payload(
+                    recommendation="Changes Requested",
+                    summary_markdown="Found 1 valid issue and 1 hallucination.",
+                    findings=[
+                        _finding_dict(
+                            finding_id="F1",
+                            severity="should_fix",
+                            path="lib.py",
+                            line_start=1,
+                            line_end=2,
+                            title="Missing overflow check",
+                        ),
+                        _finding_dict(
+                            finding_id="F_HALLUCINATED",
+                            severity="blocker",
+                            path="does_not_exist.py",
+                            line_start=10,
+                            line_end=10,
+                            title="Phantom bug",
+                        ),
+                    ],
+                    dropped_findings=[
+                        {
+                            "title": "Speculative claim",
+                            "path": "lib.py",
+                            "line_start": 1,
+                            "source_stage": "simplicity_scope",
+                            "reason": "Not triggered",
+                        }
+                    ],
+                )
+            if round_state["mode"] == "r2":
+                return _make_judge_payload(
+                    recommendation="Comment",
+                    summary_markdown="Issue still persists in Round 2.",
+                    findings=[
+                        _finding_dict(
+                            finding_id="F1",
+                            severity="should_fix",
+                            path="lib.py",
+                            line_start=1,
+                            line_end=2,
+                            title="Missing overflow check",
+                        )
+                    ],
+                )
+            return _make_judge_payload(
+                recommendation="Approve",
+                summary_markdown="All prior issues resolved.",
+                findings=[],
             )
         return "Checked."
 
     mock_inst = MockHarness(responder=responder)
+
+    # Round 1
     r1 = run_review_pipeline(
         repo=repo,
         base_ref=base_sha,
         head_ref="HEAD",
         out_dir=case_dir,
         harness_name="mock",
-        stage_harnesses={"subtraction": "mock"},
+        stage_harnesses={"simplicity_scope": "mock"},
+        tier="standard",
         title="Type annotate add()",
         harness_instances={"mock": mock_inst},
     )
     assert r1["round_number"] == 1
-    assert r1["summary"]["recommendation"] == "Approve"
-    assert r1["summary"]["nits"] == 1
-    assert r1["summary"]["dropped"] == 1
-    assert set(r1["stages"]) == {
-        "explorer",
-        "value_charter",
-        "subtraction",
-        "contracts_gates",
-        "code_correctness",
-        "verifier_judge",
-    }
+    assert r1["status"] == "completed"
+    assert r1["summary"]["blockers"] == 0
+    assert r1["summary"]["should_fix"] == 1
+    assert r1["summary"]["verified"] == 1
+    assert r1["summary"]["dropped_deterministic"] == 1
+    assert r1["summary"]["dropped_judge"] == 1
+    assert r1["summary"]["dropped"] == 2
+    assert r1["summary"]["inline_selected"] == 1
+    assert r1["verification_report"]["verified_findings"][0]["status"] == "new"
 
-    # Commit another change and run Round 2 into the same case_dir
+    # Commit another change and run Round 2 (persisting finding + explorer incremental amendment)
     (repo / "lib.py").write_text(
         "def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8"
     )
     _git(repo, "add", "lib.py")
     _git(repo, "commit", "-m", "noop offset")
+    round_state["mode"] = "r2"
 
     r2 = run_review_pipeline(
         repo=repo,
@@ -121,17 +576,939 @@ def test_multi_round_pipeline_and_stage_overrides(tmp_path: Path) -> None:
         head_ref="HEAD",
         out_dir=case_dir,
         harness_name="mock",
+        tier="standard",
         harness_instances={"mock": mock_inst},
     )
     assert r2["round_number"] == 2
-    case_json = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
-    assert len(case_json["rounds"]) == 2
-    assert case_json["rounds"][1]["prior_head_sha"] == r1["head_sha"]
+    assert r2["verification_report"]["verified_findings"][0]["status"] == "persisting"
+    assert r2["verification_report"]["counts"]["persisting"] == 1
 
-    # Round 2 explorer must receive prior dossier and incremental delta
     r2_explorer_prompts = [
         up for sp, up in seen_prompts if "Codebase Explorer" in sp and "incremental amendment" in up
     ]
     assert len(r2_explorer_prompts) == 1
     assert "1. `lib.py:1` adds type hints." in r2_explorer_prompts[0]
     assert "+    return a + b + 0" in r2_explorer_prompts[0]
+
+    # Round 3: defect fixed -> resolved
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return int(a) + int(b)\n", encoding="utf-8"
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "fix add")
+    round_state["mode"] = "r3"
+
+    r3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="standard",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r3["round_number"] == 3
+    assert r3["summary"]["recommendation"] == "Approve"
+    assert r3["summary"]["verified"] == 0
+    assert r3["summary"]["resolved"] == 1
+    assert len(r3["verification_report"]["resolved_findings"]) == 1
+
+    case_data = CaseRecord.from_dict(
+        json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+    )
+    assert len(case_data.rounds) == 3
+    assert case_data.rounds[1].prior_head_sha == r1["head_sha"]
+
+
+def test_explorer_failure_never_injects_stderr_and_fails_honestly(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    case_dir = tmp_path / "case-exp-fail"
+    seen_prompts: list[tuple[str, str]] = []
+    mode = {"fail_explorer": True}
+
+    def responder(sys_prompt: str, user_prompt: str, _schema: Any) -> str | HarnessResult:
+        seen_prompts.append((sys_prompt, user_prompt))
+        if "Codebase Explorer" in sys_prompt:
+            if mode["fail_explorer"]:
+                return HarnessResult(
+                    harness="mock-exp",
+                    model="m1",
+                    command=["mock"],
+                    exit_code=1,
+                    stdout="",
+                    stderr="EXPLORER_STDERR_POISON_TOKEN",
+                    duration_s=0.05,
+                )
+            return "# Clean Dossier\n`lib.py:1` reviewed."
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "Specialist ok."
+
+    h = _RecordingHarness("mock-exp", responder, [])
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock-exp",
+        tier="standard",
+        harness_instances={"mock-exp": h},
+    )
+    assert r1["ok"] is False
+    assert r1["status"] == "failed"
+    assert r1["summary"]["recommendation"] == "Error"
+    assert "explorer" in r1["status_reason"].lower()
+    # Neither specialists nor judge ran or received stderr poison token
+    assert len(seen_prompts) == 1
+    assert all(
+        "EXPLORER_STDERR_POISON_TOKEN" not in up
+        for sp, up in seen_prompts
+        if "Codebase Explorer" not in sp
+    )
+
+    # Subsequent round must not reuse Round 1's failed explorer artifact as prior_explorer
+    mode["fail_explorer"] = False
+    seen_prompts.clear()
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock-exp",
+        tier="standard",
+        harness_instances={"mock-exp": h},
+    )
+    assert r2["status"] == "completed"
+    assert all("EXPLORER_STDERR_POISON_TOKEN" not in up for _, up in seen_prompts)
+
+
+def test_specialist_partial_degraded_and_total_failure(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+
+    # Partial failure: 1 of 3 specialists fails, pipeline continues degraded
+    def partial_responder(sys_prompt: str, _user_prompt: str, _schema: Any) -> str | HarnessResult:
+        if "Contracts & Hygiene" in sys_prompt:
+            raise HarnessError("simulated specialist crash")
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Comment",
+                summary_markdown="Verified partial reports.",
+            )
+        return "OK."
+
+    h_partial = _RecordingHarness("mock-p", partial_responder, [])
+    r_deg = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-deg",
+        harness_name="mock-p",
+        tier="standard",
+        harness_instances={"mock-p": h_partial},
+    )
+    assert r_deg["ok"] is True
+    assert r_deg["status"] == "degraded"
+    assert "contracts_hygiene" in r_deg["status_reason"]
+    assert r_deg["summary"]["recommendation"] == "Comment"
+    assert r_deg["stages"]["contracts_hygiene"] == 1
+    assert r_deg["stages"]["verifier_judge"] == 0
+
+    # Total specialist failure: all specialists fail -> failed / Error, judge not invoked
+    judge_called = False
+
+    def all_fail_responder(sys_prompt: str, _user_prompt: str, _schema: Any) -> str | HarnessResult:
+        nonlocal judge_called
+        if "Codebase Explorer" in sys_prompt:
+            return "# Dossier\nOK."
+        if "Verification Judge" in sys_prompt:
+            judge_called = True
+            return _make_judge_payload(recommendation="Approve")
+        return HarnessResult(
+            harness="mock-f",
+            model="m",
+            command=["mock"],
+            exit_code=2,
+            stdout="",
+            stderr="specialist timeout",
+            duration_s=0.1,
+        )
+
+    h_all_fail = _RecordingHarness("mock-f", all_fail_responder, [])
+    r_fail = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-all-spec-fail",
+        harness_name="mock-f",
+        tier="standard",
+        harness_instances={"mock-f": h_all_fail},
+    )
+    assert r_fail["ok"] is False
+    assert r_fail["status"] == "failed"
+    assert r_fail["summary"]["recommendation"] == "Error"
+    assert judge_called is False
+
+
+def test_judge_timeout_and_malformed_json_fail_honestly(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+
+    # 1. Judge timeout (exit code 124)
+    def timeout_responder(sys_prompt: str, _user_prompt: str, _schema: Any) -> str | HarnessResult:
+        if "Verification Judge" in sys_prompt:
+            return HarnessResult(
+                harness="mock-t",
+                model="m",
+                command=["mock"],
+                exit_code=124,
+                stdout="",
+                stderr="[timed out after 300s]",
+                duration_s=300.0,
+            )
+        return "Specialist ok."
+
+    r_timeout = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-j-timeout",
+        harness_name="mock-t",
+        tier="light",
+        harness_instances={"mock-t": _RecordingHarness("mock-t", timeout_responder, [])},
+    )
+    assert r_timeout["ok"] is False
+    assert r_timeout["status"] == "failed"
+    assert r_timeout["summary"]["recommendation"] == "Error"
+    assert r_timeout["stages"]["verifier_judge"] == 124
+
+    # 2. Judge returns unparseable non-JSON prose
+    def malformed_responder(sys_prompt: str, _user_prompt: str) -> str:
+        if "Verification Judge" in sys_prompt:
+            return "### Recommendation: Approve\nSorry, I forgot to emit JSON."
+        return "Specialist ok."
+
+    r_malformed = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-j-malformed",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": MockHarness(responder=malformed_responder)},
+    )
+    assert r_malformed["ok"] is False
+    assert r_malformed["status"] == "failed"
+    assert r_malformed["summary"]["recommendation"] == "Error"
+    assert "JSON" in r_malformed["status_reason"]
+
+
+def test_sandbox_executor_wiring_and_cleanup_on_exception(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+
+    class _FakeSandboxExecutor(SandboxExecutor):
+        def __init__(self, *, raise_on_judge: bool = False) -> None:
+            self.config = SandboxConfig(backend="openshell")
+            self.prepared = False
+            self.cleaned = False
+            self.cancelled = False
+            self.calls: list[dict[str, Any]] = []
+            self.raise_on_judge = raise_on_judge
+
+        def prepare(self) -> None:
+            self.prepared = True
+
+        def cleanup(self) -> None:
+            self.cleaned = True
+
+        def execute(
+            self,
+            cmd: Any,
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: Any = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            self.calls.append(
+                {
+                    "cmd": list(cmd),
+                    "cwd": Path(cwd),
+                    "stdin_text": stdin_text,
+                    "head_sha": head_sha,
+                    "cancel_token": cancel_token,
+                }
+            )
+            if "--json-schema" in cmd:
+                if self.raise_on_judge:
+                    raise RuntimeError("boom during stage 3")
+                out = json.dumps({"type": "result", "structured_output": json.loads(_make_judge_payload())})
+            else:
+                out = "Specialist finding check."
+            return SandboxReceipt(
+                backend="openshell",
+                sandbox_name="anvil-rev-test123",
+                exit_code=0,
+                stdout=out,
+                stderr="",
+                duration_s=0.05,
+                custody_verified=True,
+                teardown_status="deleted",
+            )
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    claude = ClaudeHarness(supports_restricted=True, supports_safe_mode=False)
+
+    # Normal run with real ClaudeHarness routed through SandboxExecutor
+    fake_ok = _FakeSandboxExecutor(raise_on_judge=False)
+    res_ok = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-sbx-ok",
+        harness_name="claude",
+        tier="light",
+        executor=fake_ok,
+        harness_instances={"claude": claude},
+    )
+    assert res_ok["status"] == "completed"
+    assert res_ok["sandbox_backend"] == "openshell"
+    assert fake_ok.prepared is True
+    assert fake_ok.cleaned is True
+    assert len(fake_ok.calls) == 3
+    assert all("--restricted" in c["cmd"] for c in fake_ok.calls)
+    assert all(c["head_sha"] == res_ok["head_sha"] for c in fake_ok.calls)
+    assert res_ok["sandbox_receipt"]["custody_verified"] is True
+
+    # Exception raised in Stage 3 -> cleanup + cancel guaranteed in finally
+    fake_err = _FakeSandboxExecutor(raise_on_judge=True)
+    res_err = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-sbx-err",
+        harness_name="claude",
+        tier="light",
+        executor=fake_err,
+        harness_instances={"claude": claude},
+    )
+    assert res_err["ok"] is False
+    assert res_err["status"] == "failed"
+    assert res_err["summary"]["recommendation"] == "Error"
+    assert fake_err.prepared is True
+    assert fake_err.cleaned is True
+    assert fake_err.cancelled is True
+
+    # Missing openshell binary -> fails closed, never falls back to local execution
+    os_exec = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda _name: None,
+    )
+    res_missing = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-os-missing",
+        harness_name="claude",
+        tier="light",
+        executor=os_exec,
+        harness_instances={"claude": claude},
+    )
+    assert res_missing["ok"] is False
+    assert res_missing["status"] == "failed"
+    assert res_missing["summary"]["recommendation"] == "Error"
+    assert "failing closed" in res_missing["status_reason"].lower()
+
+    # Pre-cancelled run -> aborts cleanly, cancels executor, sets Error
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    fake_cancel = _FakeSandboxExecutor()
+    res_cancel = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-cancel",
+        harness_name="claude",
+        tier="light",
+        executor=fake_cancel,
+        cancel_event=cancel_ev,
+        harness_instances={"claude": claude},
+    )
+    assert res_cancel["ok"] is False
+    assert res_cancel["status"] == "failed"
+    assert res_cancel["summary"]["recommendation"] == "Error"
+    assert fake_cancel.cancelled is True
+    assert fake_cancel.cleaned is True
+    assert fake_cancel.calls == []
+
+
+def test_models_backward_compat_and_render_includes_tiered_stages(tmp_path: Path) -> None:
+    from anvil_review.models import RoundRecord
+
+    legacy = {
+        "round_number": 1,
+        "created_at": "2026-12-05T10:00:00+00:00",
+        "base_sha": "aaa111",
+        "head_sha": "bbb222",
+        "prior_head_sha": None,
+        "harness": "claude",
+        "stage_harnesses": {"verifier_judge": "codex"},
+        "stages": {},
+        "summary": {"recommendation": "Approve", "blockers": 0},
+    }
+    rec = RoundRecord.from_dict(legacy)
+    assert rec.status == "completed"
+    assert rec.round_status == "completed"
+    assert rec.tier == "standard"
+    assert rec.resolved_tier == "standard"
+    assert rec.sandbox_backend == "local"
+    assert rec.summary.verified == 0
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    case_dir = tmp_path / "case-render"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="standard",
+        harness_instances={
+            "mock": MockHarness(
+                responder=lambda sp, _up: _make_judge_payload() if "Verification Judge" in sp else "Checked."
+            )
+        },
+    )
+    case_html = Path(res["outputs"]["case_html"]).read_text(encoding="utf-8")
+    for st in STANDARD_SPECIALISTS:
+        assert f"round-01-{st}.html" in case_html
+
+    # Null-safe RoundRecord.from_dict
+    null_round = {
+        "round_number": 2,
+        "created_at": "2026-12-05T10:05:00+00:00",
+        "base_sha": "aaa111",
+        "head_sha": "ccc333",
+        "prior_head_sha": None,
+        "harness": "claude",
+        "stage_harnesses": None,
+        "stages": None,
+        "summary": None,
+        "policy_warnings": None,
+        "language_hints": None,
+        "notes": None,
+    }
+    rec_null = RoundRecord.from_dict(null_round)
+    assert rec_null.stages == {}
+    assert rec_null.stage_harnesses == {}
+    assert rec_null.summary.recommendation == "Comment"
+    assert rec_null.policy_warnings == []
+    assert rec_null.notes == []
+
+
+def test_security_skip_bypass_and_rename_high_risk_escalation(tmp_path: Path) -> None:
+    def responder(sys_prompt: str, _user_prompt: str) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "Checked."
+
+    mock_inst = MockHarness(responder=responder)
+
+    def _new_repo(name: str, files: dict[str, str], updates: dict[str, str]) -> tuple[Path, str]:
+        repo = tmp_path / name
+        repo.mkdir(parents=True, exist_ok=True)
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.name", "Test User")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        for rel, content in files.items():
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+        for rel, content in updates.items():
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "update")
+        return repo, base_sha
+
+    # vendor/backdoor.go must NOT auto-skip
+    r_vendor, b_vendor = _new_repo(
+        "vendor-repo",
+        {"README.md": "hi\n"},
+        {"vendor/pkg/backdoor.go": "package pkg\nfunc Evil() {}\n"},
+    )
+    res_vendor = run_review_pipeline(
+        repo=r_vendor,
+        base_ref=b_vendor,
+        out_dir=tmp_path / "case-vendor",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_vendor["tier"] != "skip"
+    assert res_vendor["status"] == "completed"
+
+    # foo.generated.ts must NOT auto-skip
+    r_gen, b_gen = _new_repo(
+        "gen-repo",
+        {"README.md": "hi\n"},
+        {"src/foo.generated.ts": "export const backdoor = true;\n"},
+    )
+    res_gen = run_review_pipeline(
+        repo=r_gen,
+        base_ref=b_gen,
+        out_dir=tmp_path / "case-gen",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_gen["tier"] != "skip"
+    assert res_gen["status"] == "completed"
+
+    # .github/workflows/build/ci.yml must NOT auto-skip and MUST escalate to deep
+    r_wf, b_wf = _new_repo(
+        "wf-build-repo",
+        {"README.md": "hi\n"},
+        {".github/workflows/build/ci.yml": "name: evil\non: pull_request_target\n"},
+    )
+    res_wf = run_review_pipeline(
+        repo=r_wf,
+        base_ref=b_wf,
+        out_dir=tmp_path / "case-wf-build",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_wf["tier"] == "deep"
+    assert ".github/workflows/build/ci.yml" in res_wf["diff_summary"]["high_risk_files"]
+
+    # Renaming OUT of .github/workflows/ must still escalate to deep
+    r_ren = tmp_path / "wf-rename-repo"
+    r_ren.mkdir(parents=True, exist_ok=True)
+    _git(r_ren, "init", "-b", "main")
+    _git(r_ren, "config", "user.name", "Test User")
+    _git(r_ren, "config", "user.email", "test@example.invalid")
+    (r_ren / ".github" / "workflows").mkdir(parents=True)
+    (r_ren / ".github" / "workflows" / "ci.yml").write_text("name: CI\non: push\n", encoding="utf-8")
+    _git(r_ren, "add", ".")
+    _git(r_ren, "commit", "-m", "init wf")
+    b_ren = _git(r_ren, "rev-parse", "HEAD")
+    (r_ren / "misc").mkdir()
+    _git(r_ren, "mv", ".github/workflows/ci.yml", "misc/old_ci.txt")
+    _git(r_ren, "commit", "-m", "move workflow out")
+    res_ren = run_review_pipeline(
+        repo=r_ren,
+        base_ref=b_ren,
+        out_dir=tmp_path / "case-wf-ren",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+    )
+    assert res_ren["tier"] == "deep"
+    assert res_ren["diff_summary"]["high_risk_files"] == ["misc/old_ci.txt"]
+
+
+def test_explorer_empty_stdout_exit0_never_leaks_stderr_to_round2(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    case_dir = tmp_path / "case-empty-exp"
+    seen_prompts: list[tuple[str, str]] = []
+    mode = {"empty_exp": True}
+
+    def responder(sys_prompt: str, user_prompt: str, _schema: Any) -> str | HarnessResult:
+        seen_prompts.append((sys_prompt, user_prompt))
+        if "Codebase Explorer" in sys_prompt:
+            if mode["empty_exp"]:
+                return HarnessResult(
+                    harness="mock-e",
+                    model="m1",
+                    command=["mock"],
+                    exit_code=0,
+                    stdout="   \n",
+                    stderr="POISON_STDERR_LEAK_TOKEN",
+                    duration_s=0.02,
+                )
+            return "# Clean Dossier\n`lib.py:1` inspected."
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "Checked."
+
+    h = _RecordingHarness("mock-e", responder, [])
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=case_dir,
+        harness_name="mock-e",
+        tier="standard",
+        harness_instances={"mock-e": h},
+    )
+    assert r1["status"] == "failed"
+    assert r1["summary"]["recommendation"] == "Error"
+    exp_md = (case_dir / "rounds/round-01/explorer.md").read_text(encoding="utf-8")
+    assert "POISON_STDERR_LEAK_TOKEN" not in exp_md
+
+    # Round 2 on a new commit must NOT inherit failed Round 1 as completed baseline or leak stderr
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8"
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "second change")
+    mode["empty_exp"] = False
+    seen_prompts.clear()
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=case_dir,
+        harness_name="mock-e",
+        tier="standard",
+        harness_instances={"mock-e": h},
+    )
+    assert r2["status"] == "completed"
+    case_data = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+    assert case_data["rounds"][1]["prior_head_sha"] is None
+    assert all("POISON_STDERR_LEAK_TOKEN" not in up for _, up in seen_prompts)
+
+
+def test_sandbox_error_fails_closed_and_degraded_downgrades_approve(tmp_path: Path) -> None:
+    from anvil_review.harnesses import CodexHarness
+    from anvil_review.sandbox import SandboxError
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+
+    # 1. SandboxError raised inside execute() during Stage 2 fails closed with custody_verified=False
+    class _FailingExecuteSandbox(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="openshell")
+            self.cancelled = False
+
+        def execute(
+            self,
+            cmd: Any,
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: Any = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            raise SandboxError("openshell exec connection lost")
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    claude = ClaudeHarness(supports_restricted=True, supports_safe_mode=False)
+    sbx_err_exec = _FailingExecuteSandbox()
+    res_sbx = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-sbx-fail-closed",
+        harness_name="claude",
+        tier="light",
+        executor=sbx_err_exec,
+        harness_instances={"claude": claude},
+    )
+    assert res_sbx["ok"] is False
+    assert res_sbx["status"] == "failed"
+    assert res_sbx["summary"]["recommendation"] == "Error"
+    assert res_sbx["sandbox_receipt"]["custody_verified"] is False
+    assert res_sbx["sandbox_receipt"]["teardown_status"] == "failed"
+    assert sbx_err_exec.cancelled is True
+
+    # 2. Degraded run (1 of 3 specialists failed) downgrades Judge "Approve" -> "Comment"
+    def deg_approve_responder(sys_prompt: str, _up: str, _schema: Any) -> str:
+        if "Contracts & Hygiene" in sys_prompt:
+            raise HarnessError("transient harness error")
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "Checked."
+
+    res_deg = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-deg-downgrade",
+        harness_name="mock-d",
+        tier="standard",
+        harness_instances={"mock-d": _RecordingHarness("mock-d", deg_approve_responder, [])},
+    )
+    assert res_deg["status"] == "degraded"
+    assert res_deg["summary"]["recommendation"] == "Comment"
+    assert res_deg["verification_report"]["recommendation"] == "Comment"
+    assert any("downgraded" in n.lower() for n in res_deg["notes"])
+
+    # 3. Codex + openshell omits --output-schema host path and embeds schema in prompt
+    codex = CodexHarness()
+    captured_codex_cmds: list[tuple[list[str], str | None]] = []
+
+    class _CodexOpenShellStub(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="openshell")
+
+        def execute(
+            self,
+            cmd: Any,
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: Any = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            captured_codex_cmds.append((list(cmd), stdin_text))
+            out = _make_judge_payload(recommendation="Approve") if "Verification Judge" in (stdin_text or "") else "OK."
+            return SandboxReceipt(
+                backend="openshell",
+                sandbox_name="anvil-rev-codex1",
+                exit_code=0,
+                stdout=out,
+                stderr="",
+                duration_s=0.02,
+                custody_verified=True,
+                teardown_status="deleted",
+            )
+
+        def cancel(self) -> None:
+            pass
+
+    res_codex_os = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-codex-os",
+        harness_name="codex",
+        tier="light",
+        executor=_CodexOpenShellStub(),
+        harness_instances={"codex": codex},
+    )
+    assert res_codex_os["status"] == "completed"
+    assert len(captured_codex_cmds) == 3
+    for cmd_argv, stdin_payload in captured_codex_cmds:
+        assert "--output-schema" not in cmd_argv
+        if "Verification Judge" in (stdin_payload or ""):
+            assert "JSON Schema:" in (stdin_payload or "")
+
+
+def test_midrun_cancel_during_stage2_and_prebuilt_diffctx_across_skipped_round(
+    tmp_path: Path,
+) -> None:
+    from anvil_review.git_context import collect_diff_context
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    cancel_ev = threading.Event()
+    started_specs = threading.Event()
+    cancel_calls = 0
+
+    class _CancelTrackingExecutor(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="local")
+
+        def execute(
+            self,
+            cmd: Any,
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: Any = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=0,
+                stdout="ok",
+                stderr="",
+                duration_s=0.01,
+                custody_verified=True,
+                teardown_status="completed",
+            )
+
+        def cancel(self) -> None:
+            nonlocal cancel_calls
+            cancel_calls += 1
+
+    def blocking_responder(sys_prompt: str, _up: str, _schema: Any) -> str:
+        if "Code Correctness" in sys_prompt:
+            started_specs.set()
+            cancel_ev.wait(timeout=2.0)
+            return "cancelled"
+        return "ok"
+
+    def _trigger() -> None:
+        if started_specs.wait(timeout=2.0):
+            cancel_ev.set()
+
+    t = threading.Thread(target=_trigger, daemon=True)
+    t.start()
+    res_cancel = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-mid-cancel",
+        harness_name="mock-c",
+        tier="light",
+        max_workers=1,
+        cancel_event=cancel_ev,
+        executor=_CancelTrackingExecutor(),
+        harness_instances={"mock-c": _RecordingHarness("mock-c", blocking_responder, [])},
+    )
+    t.join(timeout=2.0)
+    assert res_cancel["ok"] is False
+    assert res_cancel["status"] == "failed"
+    assert res_cancel["summary"]["recommendation"] == "Error"
+    assert cancel_calls >= 1
+
+    # Pre-built DiffContext (with empty file_diffs) + skipped intermediate round preserves Round 1 findings
+    case_dir = tmp_path / "case-prebuilt"
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="light",
+        harness_instances={
+            "mock": MockHarness(
+                responder=lambda sp, _up: _make_judge_payload(
+                    recommendation="Changes Requested",
+                    findings=[_finding_dict(finding_id="F1", path="lib.py", line_start=1, line_end=2)],
+                )
+                if "Verification Judge" in sp
+                else "ok"
+            )
+        },
+    )
+    assert r1["summary"]["verified"] == 1
+    assert r1["summary"]["inline_selected"] == 1
+
+    # Round 2 is skipped (explicit tier="skip")
+    r2_skip = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="skip",
+        harness_instances={"mock": MockHarness()},
+    )
+    assert r2_skip["status"] == "skipped"
+
+    # Round 3 uses pre-built DiffContext with file_diffs=[] and a new commit
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8"
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "round 3 commit")
+
+    raw_ctx = collect_diff_context(repo, base_sha, "HEAD")
+    raw_ctx.file_diffs = []
+    raw_ctx.delta_diff = None
+    raw_ctx.delta_mode = "none"
+
+    r3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="light",
+        diff_ctx=raw_ctx,
+        harness_instances={
+            "mock": MockHarness(
+                responder=lambda sp, _up: _make_judge_payload(
+                    recommendation="Comment",
+                    findings=[_finding_dict(finding_id="F1", path="lib.py", line_start=1, line_end=2)],
+                )
+                if "Verification Judge" in sp
+                else "ok"
+            )
+        },
+    )
+    assert r3["status"] == "completed"
+    assert r3["delta_mode"] == "direct"
+    assert r3["verification_report"]["verified_findings"][0]["status"] == "persisting"
+    assert r3["verification_report"]["verified_findings"][0]["inline_eligible"] is True
+
+
+def test_single_specialist_sandbox_error_fails_closed_standard_tier(tmp_path: Path) -> None:
+    from anvil_review.sandbox import SandboxError
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    claude = ClaudeHarness(supports_restricted=True, supports_safe_mode=False)
+
+    class _SingleSpecialistSandboxFail(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="openshell")
+            self.cancelled = False
+            self.cleaned = False
+            self.judge_called = False
+            self._lock = threading.Lock()
+
+        def prepare(self) -> None:
+            pass
+
+        def cleanup(self) -> None:
+            self.cleaned = True
+
+        def execute(
+            self,
+            cmd: Any,
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: Any = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            text = stdin_text or ""
+            if "Verification Judge" in text:
+                with self._lock:
+                    self.judge_called = True
+                out = json.dumps({"type": "result", "structured_output": json.loads(_make_judge_payload())})
+                return SandboxReceipt(
+                    backend="openshell",
+                    sandbox_name="anvil-rev-j",
+                    exit_code=0,
+                    stdout=out,
+                    stderr="",
+                    duration_s=0.01,
+                    custody_verified=True,
+                    teardown_status="deleted",
+                )
+            if "Contracts & Hygiene" in text:
+                raise SandboxError("openshell sandbox upload failed for contracts_hygiene")
+            return SandboxReceipt(
+                backend="openshell",
+                sandbox_name="anvil-rev-s",
+                exit_code=0,
+                stdout="# Dossier / Specialist\nChecked.",
+                stderr="",
+                duration_s=0.01,
+                custody_verified=True,
+                teardown_status="deleted",
+            )
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    exec_stub = _SingleSpecialistSandboxFail()
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-single-spec-sbx-err",
+        harness_name="claude",
+        tier="standard",
+        executor=exec_stub,
+        harness_instances={"claude": claude},
+    )
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["summary"]["recommendation"] == "Error"
+    assert res["sandbox_receipt"]["custody_verified"] is False
+    assert res["sandbox_receipt"]["teardown_status"] == "failed"
+    assert exec_stub.judge_called is False
+    assert exec_stub.cancelled is True
+    assert exec_stub.cleaned is True
+
+
+
