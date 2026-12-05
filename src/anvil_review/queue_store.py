@@ -1,0 +1,579 @@
+"""Durable SQLite review queue and webhook delivery idempotency store."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any, Iterator
+import uuid
+
+
+JOB_STATUSES: tuple[str, ...] = (
+    "queued",
+    "debouncing",
+    "running",
+    "superseded",
+    "completed",
+    "failed",
+)
+
+ACTIVE_JOB_STATUSES: tuple[str, ...] = ("queued", "debouncing", "running")
+CLAIMABLE_JOB_STATUSES: tuple[str, ...] = ("queued", "debouncing")
+COMPLETABLE_STATUSES: tuple[str, ...] = ("completed", "failed")
+
+
+def _utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(slots=True)
+class ReviewJob:
+    """Persistent review job managed by :class:`QueueStore`."""
+
+    job_id: str
+    repo_full_name: str
+    pr_number: int
+    head_sha: str
+    base_ref: str
+    action_reason: str
+    requester: str | None
+    is_fork: bool
+    tier_override: str | None
+    payload_json: str
+    status: str
+    debounce_until: float
+    created_at: str
+    updated_at: str
+    error: str | None = None
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        """Return the decoded JSON webhook payload dictionary."""
+        return json.loads(self.payload_json) if self.payload_json else {}
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the job record to a JSON-friendly dictionary."""
+        return asdict(self)
+
+
+def _row_to_job(row: sqlite3.Row) -> ReviewJob:
+    return ReviewJob(
+        job_id=str(row["job_id"]),
+        repo_full_name=str(row["repo_full_name"]),
+        pr_number=int(row["pr_number"]),
+        head_sha=str(row["head_sha"]),
+        base_ref=str(row["base_ref"]),
+        action_reason=str(row["action_reason"]),
+        requester=row["requester"],
+        is_fork=bool(row["is_fork"]),
+        tier_override=row["tier_override"],
+        payload_json=str(row["payload_json"]),
+        status=str(row["status"]),
+        debounce_until=float(row["debounce_until"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+        error=row["error"],
+    )
+
+
+def _serialize_payload(payload: dict[str, Any] | str | None) -> str:
+    if payload is None:
+        return "{}"
+    if isinstance(payload, str):
+        json.loads(payload)
+        return payload
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+class QueueStore:
+    """Thread-safe SQLite WAL queue for webhook idempotency, review jobs, and PR state."""
+
+    def __init__(self, db_path: str | Path, *, timeout: float = 30.0) -> None:
+        raw_path = str(db_path)
+        if raw_path == ":memory:":
+            self.db_path: Path | str = ":memory:"
+        else:
+            path = Path(db_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.db_path = path
+
+        self._lock = threading.RLock()
+        self._closed = False
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=timeout,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._init_db(timeout_ms=max(1, int(timeout * 1000)))
+
+    def _init_db(self, *, timeout_ms: int) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute(f"PRAGMA busy_timeout={timeout_ms};")
+            with self._write_tx() as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                        delivery_id TEXT PRIMARY KEY,
+                        event_name TEXT NOT NULL,
+                        received_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS review_jobs (
+                        job_id TEXT PRIMARY KEY,
+                        repo_full_name TEXT NOT NULL,
+                        pr_number INTEGER NOT NULL,
+                        head_sha TEXT NOT NULL,
+                        base_ref TEXT NOT NULL,
+                        action_reason TEXT NOT NULL,
+                        requester TEXT,
+                        is_fork INTEGER NOT NULL DEFAULT 0,
+                        tier_override TEXT,
+                        payload_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        debounce_until REAL NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        error TEXT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_review_jobs_pr_status
+                        ON review_jobs (repo_full_name, pr_number, status);
+
+                    CREATE INDEX IF NOT EXISTS idx_review_jobs_status_debounce
+                        ON review_jobs (status, debounce_until, created_at);
+
+                    CREATE TABLE IF NOT EXISTS pr_state (
+                        repo_full_name TEXT NOT NULL,
+                        pr_number INTEGER NOT NULL,
+                        case_id TEXT NOT NULL,
+                        living_comment_id INTEGER,
+                        last_head_sha TEXT,
+                        PRIMARY KEY (repo_full_name, pr_number)
+                    );
+                    """
+                )
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection idempotently."""
+        with self._lock:
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
+
+    def __enter__(self) -> QueueStore:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def record_delivery_if_new(self, delivery_id: str, event_name: str) -> bool:
+        """Record a GitHub ``X-GitHub-Delivery`` key atomically.
+
+        Returns ``True`` when the delivery was unseen and recorded, or ``False``
+        when ``delivery_id`` was already present.
+        """
+        if not delivery_id:
+            raise ValueError("delivery_id must be non-empty")
+        if not event_name:
+            raise ValueError("event_name must be non-empty")
+
+        now_iso = _utc_now_iso()
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO webhook_deliveries (delivery_id, event_name, received_at)
+                VALUES (?, ?, ?)
+                """,
+                (delivery_id, event_name, now_iso),
+            )
+            return cursor.rowcount == 1
+
+    def enqueue_job(
+        self,
+        repo_full_name: str,
+        pr_number: int,
+        head_sha: str,
+        base_ref: str = "main",
+        action_reason: str = "pull_request.opened",
+        *,
+        requester: str | None = None,
+        is_fork: bool = False,
+        tier_override: str | None = None,
+        payload: dict[str, Any] | str | None = None,
+        debounce_seconds: float = 0.0,
+        debounce_until: float | None = None,
+        allow_rerun: bool = False,
+        now_ts: float | None = None,
+    ) -> tuple[ReviewJob, list[str]]:
+        """Enqueue a review job and supersede older active jobs for the same PR.
+
+        Inside an immediate transaction:
+        1. Unless ``allow_rerun`` is ``True``, if an active (``queued``,
+           ``debouncing``, or ``running``) job already exists for the exact same
+           ``(repo_full_name, pr_number, head_sha)``, returns ``(existing_job, [])``.
+        2. Marks any older active jobs for ``(repo_full_name, pr_number)`` with a
+           different ``head_sha`` (or all active jobs when ``allow_rerun`` is
+           ``True``) as ``superseded``.
+        3. Inserts the new job and returns ``(new_job, superseded_job_ids)``.
+        """
+        if not repo_full_name:
+            raise ValueError("repo_full_name must be non-empty")
+        if not head_sha:
+            raise ValueError("head_sha must be non-empty")
+        if not base_ref:
+            raise ValueError("base_ref must be non-empty")
+        if not action_reason:
+            raise ValueError("action_reason must be non-empty")
+
+        effective_now = time.time() if now_ts is None else float(now_ts)
+        deadline = (
+            float(debounce_until)
+            if debounce_until is not None
+            else effective_now + max(0.0, float(debounce_seconds))
+        )
+        initial_status = "debouncing" if deadline > effective_now else "queued"
+        now_iso = _utc_now_iso()
+        payload_json = _serialize_payload(payload)
+
+        with self._write_tx() as conn:
+            if not allow_rerun:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM review_jobs
+                    WHERE repo_full_name = ?
+                      AND pr_number = ?
+                      AND head_sha = ?
+                      AND status IN ('queued', 'debouncing', 'running')
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (repo_full_name, pr_number, head_sha),
+                ).fetchone()
+                if existing is not None:
+                    return _row_to_job(existing), []
+
+                stale_rows = conn.execute(
+                    """
+                    SELECT job_id FROM review_jobs
+                    WHERE repo_full_name = ?
+                      AND pr_number = ?
+                      AND head_sha != ?
+                      AND status IN ('queued', 'debouncing', 'running')
+                    ORDER BY created_at ASC, rowid ASC
+                    """,
+                    (repo_full_name, pr_number, head_sha),
+                ).fetchall()
+            else:
+                stale_rows = conn.execute(
+                    """
+                    SELECT job_id FROM review_jobs
+                    WHERE repo_full_name = ?
+                      AND pr_number = ?
+                      AND status IN ('queued', 'debouncing', 'running')
+                    ORDER BY created_at ASC, rowid ASC
+                    """,
+                    (repo_full_name, pr_number),
+                ).fetchall()
+
+            superseded_ids = [str(row["job_id"]) for row in stale_rows]
+            if superseded_ids:
+                placeholders = ",".join("?" for _ in superseded_ids)
+                conn.execute(
+                    f"""
+                    UPDATE review_jobs
+                    SET status = 'superseded', updated_at = ?
+                    WHERE job_id IN ({placeholders})
+                    """,
+                    [now_iso, *superseded_ids],
+                )
+
+            job = ReviewJob(
+                job_id=str(uuid.uuid4()),
+                repo_full_name=repo_full_name,
+                pr_number=int(pr_number),
+                head_sha=head_sha,
+                base_ref=base_ref,
+                action_reason=action_reason,
+                requester=requester,
+                is_fork=bool(is_fork),
+                tier_override=tier_override,
+                payload_json=payload_json,
+                status=initial_status,
+                debounce_until=deadline,
+                created_at=now_iso,
+                updated_at=now_iso,
+                error=None,
+            )
+            conn.execute(
+                """
+                INSERT INTO review_jobs (
+                    job_id,
+                    repo_full_name,
+                    pr_number,
+                    head_sha,
+                    base_ref,
+                    action_reason,
+                    requester,
+                    is_fork,
+                    tier_override,
+                    payload_json,
+                    status,
+                    debounce_until,
+                    created_at,
+                    updated_at,
+                    error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.job_id,
+                    job.repo_full_name,
+                    job.pr_number,
+                    job.head_sha,
+                    job.base_ref,
+                    job.action_reason,
+                    job.requester,
+                    1 if job.is_fork else 0,
+                    job.tier_override,
+                    job.payload_json,
+                    job.status,
+                    job.debounce_until,
+                    job.created_at,
+                    job.updated_at,
+                    job.error,
+                ),
+            )
+            return job, superseded_ids
+
+    def claim_next_ready_job(self, now_ts: float | None = None) -> ReviewJob | None:
+        """Atomically claim the oldest ready job whose debounce window has elapsed."""
+        effective_now = time.time() if now_ts is None else float(now_ts)
+        now_iso = _utc_now_iso()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM review_jobs
+                WHERE status IN ('queued', 'debouncing')
+                  AND debounce_until <= ?
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT 1
+                """,
+                (effective_now,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            cursor = conn.execute(
+                """
+                UPDATE review_jobs
+                SET status = 'running', updated_at = ?
+                WHERE job_id = ? AND status IN ('queued', 'debouncing')
+                """,
+                (now_iso, row["job_id"]),
+            )
+            if cursor.rowcount != 1:
+                return None
+
+            updated = conn.execute(
+                "SELECT * FROM review_jobs WHERE job_id = ?",
+                (row["job_id"],),
+            ).fetchone()
+            return _row_to_job(updated) if updated is not None else None
+
+    def complete_job(
+        self,
+        job_id: str,
+        *,
+        status: str = "completed",
+        error: str | None = None,
+    ) -> bool:
+        """Transition a ``running`` job to ``completed`` or ``failed``.
+
+        Returns ``False`` if the job does not exist or is no longer ``running``
+        (for example, when superseded in flight).
+        """
+        if status not in COMPLETABLE_STATUSES:
+            raise ValueError(f"status must be one of {COMPLETABLE_STATUSES}, got {status!r}")
+
+        now_iso = _utc_now_iso()
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE review_jobs
+                SET status = ?, error = ?, updated_at = ?
+                WHERE job_id = ? AND status = 'running'
+                """,
+                (status, error, now_iso, job_id),
+            )
+            return cursor.rowcount == 1
+
+    def is_superseded(self, job_id: str) -> bool:
+        """Return ``True`` if ``job_id`` exists and has status ``superseded``."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            row = self._conn.execute(
+                "SELECT status FROM review_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            return row is not None and row["status"] == "superseded"
+
+    def get_or_create_pr_case(
+        self, repo_full_name: str, pr_number: int
+    ) -> tuple[str, int | None]:
+        """Return ``(case_id, living_comment_id)`` for a PR, creating state if absent."""
+        if not repo_full_name:
+            raise ValueError("repo_full_name must be non-empty")
+
+        with self._write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT case_id, living_comment_id
+                FROM pr_state
+                WHERE repo_full_name = ? AND pr_number = ?
+                """,
+                (repo_full_name, int(pr_number)),
+            ).fetchone()
+            if row is not None:
+                comment_id = (
+                    int(row["living_comment_id"])
+                    if row["living_comment_id"] is not None
+                    else None
+                )
+                return str(row["case_id"]), comment_id
+
+            case_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO pr_state (
+                    repo_full_name, pr_number, case_id, living_comment_id, last_head_sha
+                ) VALUES (?, ?, ?, NULL, NULL)
+                """,
+                (repo_full_name, int(pr_number), case_id),
+            )
+            return case_id, None
+
+    def set_living_comment_id(
+        self,
+        repo_full_name: str,
+        pr_number: int,
+        comment_id: int,
+        head_sha: str | None = None,
+    ) -> None:
+        """Persist or update the living PR summary comment ID and optional head SHA."""
+        if not repo_full_name:
+            raise ValueError("repo_full_name must be non-empty")
+
+        with self._write_tx() as conn:
+            case_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO pr_state (
+                    repo_full_name, pr_number, case_id, living_comment_id, last_head_sha
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (repo_full_name, pr_number) DO UPDATE SET
+                    living_comment_id = excluded.living_comment_id,
+                    last_head_sha = COALESCE(excluded.last_head_sha, pr_state.last_head_sha)
+                """,
+                (
+                    repo_full_name,
+                    int(pr_number),
+                    case_id,
+                    int(comment_id),
+                    head_sha,
+                ),
+            )
+
+    def get_job(self, job_id: str) -> ReviewJob | None:
+        """Fetch one job by ``job_id`` or return ``None``."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            row = self._conn.execute(
+                "SELECT * FROM review_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            return _row_to_job(row) if row is not None else None
+
+    def list_jobs(
+        self,
+        *,
+        repo_full_name: str | None = None,
+        pr_number: int | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> list[ReviewJob]:
+        """List jobs matching optional filters ordered oldest-first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if repo_full_name is not None:
+            clauses.append("repo_full_name = ?")
+            params.append(repo_full_name)
+        if pr_number is not None:
+            clauses.append("pr_number = ?")
+            params.append(int(pr_number))
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+
+        sql = "SELECT * FROM review_jobs"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at ASC, rowid ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            rows = self._conn.execute(sql, params).fetchall()
+            return [_row_to_job(row) for row in rows]
+
+    def stats(self) -> dict[str, int]:
+        """Return per-status job counts, total job count, and recorded delivery count."""
+        counts: dict[str, int] = {status: 0 for status in JOB_STATUSES}
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM review_jobs GROUP BY status"
+            ).fetchall()
+            total = 0
+            for row in rows:
+                st = str(row["status"])
+                cnt = int(row["cnt"])
+                counts[st] = cnt
+                total += cnt
+            deliveries_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM webhook_deliveries"
+            ).fetchone()
+            counts["total"] = total
+            counts["deliveries"] = int(deliveries_row["cnt"]) if deliveries_row else 0
+            return counts
