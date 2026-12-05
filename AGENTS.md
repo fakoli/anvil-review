@@ -36,5 +36,5 @@
 | `github_client.py` | Stdlib GitHub REST client (`urllib.request`, redirect rejection) with lazy `cryptography` `RS256` App JWT signing and cached installation tokens. |
 | `github_publisher.py` | `GitHubReviewPublisher`: Check Runs lifecycle, compact living summary comment upsert, and bounded inline PR review comments with HTTP 422 summary-only fallback. |
 | `queue_store.py` | Thread-safe SQLite WAL queue for webhook delivery idempotency (`webhook_deliveries`), debounced/superseded jobs (`review_jobs`), and PR living-comment state (`pr_state`). |
-| `coordinator.py` | `ReviewCoordinator`: background worker pool, per-PR debounce, supersede-in-flight cancellation, ephemeral clone/worktree manager, fork isolation guard, and `post_render_command` hook. |
+| `coordinator.py` | `ReviewCoordinator`: background worker pool, per-PR debounce, supersede-in-flight cancellation, ephemeral clone/checkout manager (`git clone --no-checkout` + `git checkout --detach`, not `git worktree`), fork isolation guard, and `post_render_command` hook. |
 | `eval_harness.py` | Empirical corpus evaluation and multi-profile stage-count ablation engine (`EVAL_PROFILES`, precision/recall/clean-PR FPR/latency metrics, independent-judge enforcement). |

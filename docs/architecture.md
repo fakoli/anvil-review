@@ -185,7 +185,7 @@ Prompts are passed on `stdin` (NDJSON envelope for `agy`, plain/formatted text f
 | Backend | Executor Class | Isolation & Custody Guarantees |
 | --- | --- | --- |
 | `local` | `LocalExecutor` | Allowlists environment to `DEFAULT_LOCAL_ENV_ALLOWLIST`; executes each stage in a dedicated session/process group (`start_new_session=True`); cancels deterministically via `SIGTERM` then `SIGKILL` (`_ProcessGroupTracker`); records `custody_verified` and `teardown_status` in `SandboxReceipt`. |
-| `openshell` | `OpenShellExecutor` | **Fail-closed preflight:** verifies binary on `PATH`, policy file existence, and `openshell status -o json` (`status == "connected"`) without falling back to `local`. **Clean archive staging:** rejects `WORKTREE`, creates `git archive --format=tar` of `<ref>^{tree}`, hashes archive (`staged_archive_sha256`), extracts with `filter="data"`, and verifies `.git` is absent. **Protected sandbox guard:** refuses any sandbox name matching `DEFAULT_PROTECTED_SANDBOXES` (`default`, `main`, `prod`, `production`, `durable`, `shared`) or `_PROTECTED_KEYWORDS` (`primary`, `live`). **Secret env guard:** rejects env keys containing `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, or `AUTHORIZATION` (must use `--openshell-provider`); `pipeline.py` narrows OpenShell stage env to `LANG`, `LC_ALL`, `LC_CTYPE`, `PI_OFFLINE`. **Lifecycle:** `openshell sandbox create --name anvil-rev-<hex> --detach --no-tty --no-auto-providers` -> `sandbox upload --no-git-ignore <staged_dir> /workspace` -> `sandbox exec -n <name> --no-tty --no-login-shell --workdir /workspace --timeout <t> -- <cmd>` -> `stop` + `delete` + `get -o json` custody check. |
+| `openshell` | `OpenShellExecutor` | **Fail-closed preflight:** verifies binary on `PATH`, policy file existence, and `openshell status -o json` (`status == "connected"`) without falling back to `local`. **Clean archive staging:** rejects `WORKTREE`, creates `git archive --format=tar` of `<ref>^{tree}`, hashes archive (`staged_archive_sha256`), extracts with `filter="data"`, and verifies `.git` is absent. **Protected sandbox guard:** refuses any sandbox name matching `DEFAULT_PROTECTED_SANDBOXES` (`default`, `main`, `prod`, `production`, `durable`, `shared`) or `_PROTECTED_KEYWORDS` (`primary`, `live`). **Secret env guard:** rejects env keys matching `AUTHORIZATION` (exact, case-insensitive) or containing `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIAL` (must use `--openshell-provider`); `pipeline.py` narrows OpenShell stage env to `LANG`, `LC_ALL`, `LC_CTYPE`, `PI_OFFLINE`. **Lifecycle:** `openshell sandbox create --name anvil-rev-<hex> --detach --no-tty --no-auto-providers` -> `sandbox upload --no-git-ignore <staged_dir> /workspace` -> `sandbox exec -n <name> --no-tty --no-login-shell --workdir /workspace --timeout <t> -- <cmd>` -> `stop` + `delete` + `get -o json` custody check. |
 
 ## 6. Output, Queueing, Serving & GitHub Publishing Layer
 
@@ -219,7 +219,7 @@ Every persisted JSON and Markdown file passes through `redact_text` / `redact_da
 ### Loopback HTTP Server, SQLite WAL Queue & Coordinator (`github_app.py`, `queue_store.py`, `coordinator.py`)
 
 - **HTTP server (`github_app.py`):** Binds `127.0.0.1` by default (loopback enforced unless `--allow-non-loopback`). Supports **combined** mode (single port serving `POST /webhook`, `GET /healthz`, and `GET /cases/<case_id>/...`) or **split-port** mode (`--cases-bind-port`, isolating read-only static Case Files on a separate port with no `/webhook` route).
-  - Webhook verification checks bounded body size (`DEFAULT_MAX_WEBHOOK_BODY_BYTES = 1_048_576`), constant-time `X-Hub-Signature-256` HMAC-SHA256, `X-GitHub-Delivery` idempotency, and event routing (`pull_request` actions `opened`, `synchronize`, `reopened`, `ready_for_review` on non-draft PRs; `issue_comment` `created` on PRs from non-bot accounts mentioning `@anvil-review` without `#anvil-review:ignore`).
+  - Webhook verification checks bounded body size (`DEFAULT_MAX_WEBHOOK_BODY_BYTES = 1_048_576`), constant-time `X-Hub-Signature-256` HMAC-SHA256, `X-GitHub-Delivery` idempotency, and event routing (`pull_request` actions `opened`, `synchronize`, `reopened`, `ready_for_review` on non-draft PRs; `issue_comment` `created` on PRs from non-bot accounts mentioning `@anvil-review`), with `#anvil-review:ignore` suppressing both `pull_request` events (when present in the PR body) and `issue_comment` events (when present in the comment body).
   - Static Case File serving blocks path traversal, dotfile access, encoded slashes/NULs, and symlink escapes, and sets `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: private, no-store`, and `X-Frame-Options: DENY`.
 - **SQLite WAL queue (`queue_store.py`):** Persists `webhook_deliveries`, `review_jobs` (`queued`, `debouncing`, `running`, `superseded`, `completed`, `failed`), and `pr_state` (`case_id`, `living_comment_id`, `last_head_sha`).
 - **Coordinator (`coordinator.py`):** Debounces rapid PR pushes (`debounce_seconds`, default `15.0` in `serve`), supersedes and cancels older in-flight runs for the same `(repo_full_name, pr_number)`, prepares isolated ephemeral clones/checkouts (`DefaultGitCheckoutManager`), optionally executes `post_render_command`, and rejects external fork PRs unless `sandbox_backend == "openshell"` or `--allow-unsandboxed-forks` is explicitly enabled.
@@ -278,17 +278,17 @@ Run adversarial review and render Case File.
 
 ### `anvil-review render`
 
-Re-render static HTML/Markdown from an existing Case File.
+Re-render static HTML/Markdown from an existing Case File. Always emits JSON output regardless of `--json`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--case-dir CASE_DIR` | *(required)* | Existing Case File directory. |
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
-| `--json` | `False` | Emit JSON output. |
+| `--json` | `False` | Emit JSON output (accepted for CLI consistency; `render` always outputs JSON). |
 
 ### `anvil-review webhook-check`
 
-Dry-run GitHub webhook signature & routing.
+Dry-run GitHub webhook signature & routing. Always emits JSON output regardless of `--json`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -298,7 +298,7 @@ Dry-run GitHub webhook signature & routing.
 | `--secret-env SECRET_ENV` | `None` | Env var holding webhook secret. |
 | `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
 | `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
-| `--json` | `False` | Emit JSON output. |
+| `--json` | `False` | Emit JSON output (accepted for CLI consistency; `webhook-check` always outputs JSON). |
 
 ### `anvil-review serve`
 
