@@ -3,18 +3,95 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
+import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any
 
 from .models import HarnessResult
 
 
+_SAFE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PI_CODING_AGENT_DIR",
+        "PI_OFFLINE",
+    }
+)
+
+
+CommandExecutor = Callable[
+    [list[str], str | None, Path, int, dict[str, str]],
+    tuple[int, str, str] | HarnessResult,
+]
+
+
 class HarnessError(RuntimeError):
-    """Raised when an invalid harness is requested."""
+    """Raised when an invalid harness or schema input is requested."""
+
+
+def build_sanitized_env(
+    extra_env: Mapping[str, str] | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a minimal allowlisted subprocess environment free of ambient secrets."""
+    source = os.environ if base_env is None else base_env
+    sanitized: dict[str, str] = {}
+    for key, value in source.items():
+        if key in _SAFE_ENV_KEYS or key.startswith("LC_"):
+            sanitized[key] = value
+    if extra_env:
+        for key, value in extra_env.items():
+            sanitized[str(key)] = str(value)
+    return sanitized
+
+
+def _normalize_json_schema(json_schema: dict[str, Any] | str | None) -> str | None:
+    """Serialize a dict or string JSON schema to a compact non-empty string."""
+    if json_schema is None:
+        return None
+    if isinstance(json_schema, dict):
+        return json.dumps(json_schema, separators=(",", ":"))
+    if isinstance(json_schema, str):
+        stripped = json_schema.strip()
+        return stripped or None
+    raise HarnessError(f"Unsupported json_schema type: {type(json_schema).__name__}")
+
+
+def _append_schema_instructions(prompt: str, schema_str: str | None) -> str:
+    """Append fenced-JSON output instructions when native schema flags are absent."""
+    if not schema_str:
+        return prompt
+    return (
+        f"{prompt}\n\n"
+        "Return ONLY a single ```json fenced code block whose JSON object conforms "
+        f"to this JSON Schema:\n```json\n{schema_str}\n```"
+    )
 
 
 class ReviewHarness(ABC):
@@ -22,6 +99,10 @@ class ReviewHarness(ABC):
 
     name: str = ""
     binary: str = ""
+    confinement_mode: str = ""
+
+    def __init__(self, *, executor: CommandExecutor | None = None) -> None:
+        self._executor = executor
 
     def available_path(self) -> str | None:
         """Return resolved binary path on PATH, or ``None`` if absent."""
@@ -37,30 +118,125 @@ class ReviewHarness(ABC):
         model: str | None = None,
         effort: str | None = None,
         output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
         """Build the subprocess argv for this harness."""
 
-    def _stdin_payload(self, prompt: str, system_prompt: str) -> str | None:
+    def _stdin_payload(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> str | None:
         return f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
 
-    def _run_timeout(self, cmd: list[str], stdin_text: str | None, cwd: Path, timeout_s: int) -> tuple[int, str, str]:
+    def _extract_stdout(self, stdout: str) -> str:
+        return stdout.strip()
+
+    def _run_timeout(
+        self,
+        cmd: list[str],
+        stdin_text: str | None,
+        cwd: Path,
+        timeout_s: int,
+        env: dict[str, str] | None = None,
+    ) -> tuple[int, str, str]:
+        run_env = build_sanitized_env() if env is None else env
         try:
             proc = subprocess.run(
                 cmd,
                 input=stdin_text,
                 cwd=str(cwd),
+                env=run_env,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
             )
             return proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
-            out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            out = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            err = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
             suffix = f"\n[timed out after {timeout_s}s]"
             return 124, out, f"{err}{suffix}".strip()
         except FileNotFoundError as exc:
             return 127, "", str(exc)
+
+    def _execute_command(
+        self,
+        cmd: list[str],
+        stdin_text: str | None,
+        cwd_path: Path,
+        timeout_s: int,
+        env: dict[str, str],
+        executor: CommandExecutor | None,
+    ) -> tuple[int, str, str, HarnessResult | None]:
+        active_executor = executor if executor is not None else self._executor
+        if active_executor is not None:
+            result = active_executor(cmd, stdin_text, cwd_path, timeout_s, env)
+            if isinstance(result, HarnessResult):
+                return result.exit_code, result.stdout, result.stderr, result
+            code, stdout, stderr = result
+            return code, stdout, stderr, None
+        code, stdout, stderr = self._run_timeout(
+            cmd, stdin_text, cwd_path, timeout_s, env=env
+        )
+        return code, stdout, stderr, None
+
+    def _probe_cli_text(
+        self, args: list[str], *, path: str | None = None, timeout_s: int = 5
+    ) -> str | None:
+        executable = path or self.binary
+        if not executable:
+            return None
+        try:
+            proc = subprocess.run(
+                [executable, *args],
+                env=build_sanitized_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        output = (proc.stdout or proc.stderr or "").strip()
+        if proc.returncode != 0 and not output:
+            return None
+        return output or None
+
+    def _probe_version(self, path: str | None) -> str | None:
+        if path is None:
+            return None
+        text = self._probe_cli_text(["--version"], path=path)
+        if not text:
+            return None
+        return text.splitlines()[0].strip()
+
+    def _probe_capabilities(self, path: str | None) -> tuple[str | None, bool, str]:
+        if path is None:
+            return None, False, self.confinement_mode
+        return self._probe_version(path), False, self.confinement_mode
+
+    def probe(self) -> dict[str, Any]:
+        """Inspect CLI availability, version, schema capability, and confinement."""
+        path = self.available_path()
+        version, supports_json_schema, confinement_mode = self._probe_capabilities(path)
+        return {
+            "available": path is not None,
+            "binary": self.binary or "(builtin)",
+            "path": path,
+            "version": version,
+            "supports_json_schema": supports_json_schema,
+            "confinement_mode": confinement_mode,
+        }
 
     def run(
         self,
@@ -71,6 +247,8 @@ class ReviewHarness(ABC):
         timeout_s: int = 300,
         model: str | None = None,
         effort: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        executor: CommandExecutor | None = None,
     ) -> HarnessResult:
         """Execute a single-turn read-only invocation and return captured output."""
         started = time.monotonic()
@@ -81,16 +259,23 @@ class ReviewHarness(ABC):
             cwd=cwd_path,
             model=model,
             effort=effort,
+            json_schema=json_schema,
         )
-        code, stdout, stderr = self._run_timeout(
-            cmd, self._stdin_payload(prompt, system_prompt), cwd_path, timeout_s
+        stdin_text = self._stdin_payload(
+            prompt, system_prompt, json_schema=json_schema
         )
+        env = build_sanitized_env()
+        code, stdout, stderr, direct_result = self._execute_command(
+            cmd, stdin_text, cwd_path, timeout_s, env, executor
+        )
+        if direct_result is not None:
+            return direct_result
         return HarnessResult(
             harness=self.name,
             model=model,
             command=cmd,
             exit_code=code,
-            stdout=stdout.strip(),
+            stdout=self._extract_stdout(stdout),
             stderr=stderr.strip(),
             duration_s=round(time.monotonic() - started, 3),
         )
@@ -101,6 +286,40 @@ class ClaudeHarness(ReviewHarness):
 
     name = "claude"
     binary = "claude"
+    confinement_mode = "setting-sources"
+
+    def __init__(
+        self,
+        *,
+        executor: CommandExecutor | None = None,
+        supports_restricted: bool | None = None,
+    ) -> None:
+        super().__init__(executor=executor)
+        self._supports_restricted = supports_restricted
+
+    def _has_restricted(self) -> bool:
+        if self._supports_restricted is None:
+            path = self.available_path()
+            if path is None:
+                self._supports_restricted = False
+            else:
+                help_text = self._probe_cli_text(["--help"], path=path) or ""
+                self._supports_restricted = "--restricted" in help_text
+        return self._supports_restricted
+
+    def _probe_capabilities(self, path: str | None) -> tuple[str | None, bool, str]:
+        if path is None:
+            mode = "restricted" if self._supports_restricted else "setting-sources"
+            return None, False, mode
+        help_text = self._probe_cli_text(["--help"], path=path) or ""
+        restricted = (
+            self._supports_restricted
+            if self._supports_restricted is not None
+            else ("--restricted" in help_text)
+        )
+        self._supports_restricted = restricted
+        mode = "restricted" if restricted else "setting-sources"
+        return self._probe_version(path), "--json-schema" in help_text, mode
 
     def build_command(
         self,
@@ -111,6 +330,7 @@ class ClaudeHarness(ReviewHarness):
         model: str | None = None,
         effort: str | None = None,
         output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -127,6 +347,13 @@ class ClaudeHarness(ReviewHarness):
             "--mcp-config",
             '{"mcpServers":{}}',
         ]
+        if self._has_restricted():
+            cmd.append("--restricted")
+        else:
+            cmd.extend(["--setting-sources", "user"])
+        schema_str = _normalize_json_schema(json_schema)
+        if schema_str:
+            cmd.extend(["--json-schema", schema_str])
         if system_prompt:
             cmd.extend(["--append-system-prompt", system_prompt])
         if model:
@@ -135,7 +362,13 @@ class ClaudeHarness(ReviewHarness):
             cmd.extend(["--effort", effort])
         return cmd
 
-    def _stdin_payload(self, prompt: str, system_prompt: str) -> str:
+    def _stdin_payload(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> str:
         return prompt
 
 
@@ -144,6 +377,13 @@ class CodexHarness(ReviewHarness):
 
     name = "codex"
     binary = "codex"
+    confinement_mode = "sandbox-read-only"
+
+    def _probe_capabilities(self, path: str | None) -> tuple[str | None, bool, str]:
+        if path is None:
+            return None, False, self.confinement_mode
+        exec_help = self._probe_cli_text(["exec", "--help"], path=path) or ""
+        return self._probe_version(path), "--output-schema" in exec_help, self.confinement_mode
 
     def build_command(
         self,
@@ -154,6 +394,8 @@ class CodexHarness(ReviewHarness):
         model: str | None = None,
         effort: str | None = None,
         output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        schema_file: str | None = None,
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -163,17 +405,39 @@ class CodexHarness(ReviewHarness):
             "--ephemeral",
             "--color",
             "never",
+            "-c",
+            "project_doc_max_bytes=0",
             "-C",
             str(cwd),
         ]
         if output_file:
             cmd.extend(["-o", output_file])
+        resolved_schema_file = schema_file
+        if resolved_schema_file is None and isinstance(json_schema, str):
+            candidate = json_schema.strip()
+            if candidate and not candidate.startswith("{"):
+                resolved_schema_file = candidate
+        if resolved_schema_file:
+            cmd.extend(["--output-schema", resolved_schema_file])
         if model:
             cmd.extend(["-m", model])
         if effort:
             cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
         cmd.append("-")
         return cmd
+
+    def _stdin_payload(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> str:
+        return (
+            f"## System Role\n\n{system_prompt}\n\n---\n\n{prompt}"
+            if system_prompt
+            else prompt
+        )
 
     def run(
         self,
@@ -184,6 +448,8 @@ class CodexHarness(ReviewHarness):
         timeout_s: int = 300,
         model: str | None = None,
         effort: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        executor: CommandExecutor | None = None,
     ) -> HarnessResult:
         started = time.monotonic()
         cwd_path = Path(cwd).resolve()
@@ -191,7 +457,21 @@ class CodexHarness(ReviewHarness):
             prefix="anvil-review-codex-", suffix=".md", delete=False
         ) as handle:
             out_path = Path(handle.name)
+
+        schema_path: Path | None = None
+        schema_str = _normalize_json_schema(json_schema)
         try:
+            if schema_str is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    prefix="anvil-review-codex-schema-",
+                    suffix=".json",
+                    delete=False,
+                ) as shandle:
+                    shandle.write(schema_str)
+                    schema_path = Path(shandle.name)
+
             cmd = self.build_command(
                 prompt=prompt,
                 system_prompt=system_prompt,
@@ -199,14 +479,23 @@ class CodexHarness(ReviewHarness):
                 model=model,
                 effort=effort,
                 output_file=str(out_path),
+                json_schema=json_schema,
+                schema_file=str(schema_path) if schema_path is not None else None,
             )
-            stdin_text = (
-                f"## System Role\n\n{system_prompt}\n\n---\n\n{prompt}"
-                if system_prompt
-                else prompt
+            stdin_text = self._stdin_payload(
+                prompt, system_prompt, json_schema=json_schema
             )
-            code, stdout, stderr = self._run_timeout(cmd, stdin_text, cwd_path, timeout_s)
-            message = out_path.read_text(encoding="utf-8", errors="replace").strip() if out_path.exists() else ""
+            env = build_sanitized_env()
+            code, stdout, stderr, direct_result = self._execute_command(
+                cmd, stdin_text, cwd_path, timeout_s, env, executor
+            )
+            if direct_result is not None:
+                return direct_result
+            message = (
+                out_path.read_text(encoding="utf-8", errors="replace").strip()
+                if out_path.exists()
+                else ""
+            )
             if not message:
                 message = stdout.strip()
             return HarnessResult(
@@ -220,13 +509,22 @@ class CodexHarness(ReviewHarness):
             )
         finally:
             out_path.unlink(missing_ok=True)
+            if schema_path is not None:
+                schema_path.unlink(missing_ok=True)
 
 
 class AgyHarness(ReviewHarness):
-    """Direct Antigravity CLI adapter using ``-p=<prompt> --mode plan --sandbox``."""
+    """Direct Antigravity CLI adapter using NDJSON stdin transport and ``--mode plan --sandbox``."""
 
     name = "agy"
     binary = "agy"
+    confinement_mode = "plan-sandbox"
+
+    def _probe_capabilities(self, path: str | None) -> tuple[str | None, bool, str]:
+        if path is None:
+            return None, False, self.confinement_mode
+        help_text = self._probe_cli_text(["--help"], path=path) or ""
+        return self._probe_version(path), "--json-schema" in help_text, self.confinement_mode
 
     def build_command(
         self,
@@ -237,33 +535,77 @@ class AgyHarness(ReviewHarness):
         model: str | None = None,
         effort: str | None = None,
         output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
-        combined = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
         cmd = [
             self.binary,
-            f"-p={combined}",
             "--mode",
             "plan",
             "--sandbox",
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "text",
+            "stream-json",
             "--disable-slash-commands",
         ]
+        schema_str = _normalize_json_schema(json_schema)
+        if schema_str:
+            cmd.extend(["--json-schema", schema_str])
         if model:
             cmd.extend(["--model", model])
         if effort:
             cmd.extend(["--effort", effort])
         return cmd
 
-    def _stdin_payload(self, prompt: str, system_prompt: str) -> str | None:
-        return None
+    def _stdin_payload(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> str:
+        combined = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
+        envelope = {
+            "type": "user",
+            "message": {"role": "user", "content": combined},
+        }
+        return json.dumps(envelope) + "\n"
+
+    def _extract_stdout(self, stdout: str) -> str:
+        text = stdout.strip()
+        if not text:
+            return ""
+        last_result: dict[str, Any] | None = None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("type") == "result":
+                last_result = obj
+        if last_result is not None:
+            structured = last_result.get("structured_output")
+            if structured is not None:
+                return (
+                    structured
+                    if isinstance(structured, str)
+                    else json.dumps(structured)
+                )
+            response = last_result.get("response")
+            if isinstance(response, str) and response.strip():
+                return response.strip()
+        return text
 
 
 class PiHarness(ReviewHarness):
-    """Direct Pi CLI adapter restricted to read-only built-in ``read`` tool."""
+    """Direct Pi CLI adapter restricted to read-only built-in tools with no extensions/skills."""
 
     name = "pi"
     binary = "pi"
+    confinement_mode = "tools-allowlist"
 
     def build_command(
         self,
@@ -274,6 +616,7 @@ class PiHarness(ReviewHarness):
         model: str | None = None,
         effort: str | None = None,
         output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -282,7 +625,9 @@ class PiHarness(ReviewHarness):
             "--mode",
             "text",
             "--tools",
-            "read",
+            "read,grep,find,ls",
+            "--no-extensions",
+            "--no-skills",
         ]
         if system_prompt:
             cmd.extend(["--append-system-prompt", system_prompt])
@@ -292,8 +637,15 @@ class PiHarness(ReviewHarness):
             cmd.extend(["--thinking", effort])
         return cmd
 
-    def _stdin_payload(self, prompt: str, system_prompt: str) -> str:
-        return prompt
+    def _stdin_payload(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> str:
+        schema_str = _normalize_json_schema(json_schema)
+        return _append_schema_instructions(prompt, schema_str)
 
 
 class MockHarness(ReviewHarness):
@@ -301,9 +653,19 @@ class MockHarness(ReviewHarness):
 
     name = "mock"
     binary = ""
+    confinement_mode = "in-memory"
 
-    def __init__(self, responder: Callable[[str, str], str] | None = None) -> None:
+    def __init__(
+        self,
+        responder: Callable[[str, str], str] | None = None,
+        *,
+        executor: CommandExecutor | None = None,
+    ) -> None:
+        super().__init__(executor=executor)
         self._responder = responder
+
+    def _probe_capabilities(self, path: str | None) -> tuple[str | None, bool, str]:
+        return "mock-v1", False, self.confinement_mode
 
     def build_command(
         self,
@@ -314,8 +676,19 @@ class MockHarness(ReviewHarness):
         model: str | None = None,
         effort: str | None = None,
         output_file: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
         return ["mock", "--cwd", str(cwd)]
+
+    def _stdin_payload(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        json_schema: dict[str, Any] | str | None = None,
+    ) -> str:
+        schema_str = _normalize_json_schema(json_schema)
+        return _append_schema_instructions(prompt, schema_str)
 
     def run(
         self,
@@ -326,16 +699,47 @@ class MockHarness(ReviewHarness):
         timeout_s: int = 300,
         model: str | None = None,
         effort: str | None = None,
+        json_schema: dict[str, Any] | str | None = None,
+        executor: CommandExecutor | None = None,
     ) -> HarnessResult:
         started = time.monotonic()
+        cwd_path = Path(cwd).resolve()
+        cmd = self.build_command(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            cwd=cwd_path,
+            model=model,
+            effort=effort,
+            json_schema=json_schema,
+        )
+        effective_prompt = self._stdin_payload(
+            prompt, system_prompt, json_schema=json_schema
+        )
+        active_executor = executor if executor is not None else self._executor
+        if active_executor is not None:
+            env = build_sanitized_env()
+            code, stdout, stderr, direct_result = self._execute_command(
+                cmd, effective_prompt, cwd_path, timeout_s, env, active_executor
+            )
+            if direct_result is not None:
+                return direct_result
+            return HarnessResult(
+                harness=self.name,
+                model=model or "mock-v1",
+                command=cmd,
+                exit_code=code,
+                stdout=stdout.strip(),
+                stderr=stderr.strip(),
+                duration_s=round(time.monotonic() - started, 3),
+            )
         if self._responder is not None:
-            text = self._responder(system_prompt, prompt)
+            text = self._responder(system_prompt, effective_prompt)
         else:
-            text = self._default_response(system_prompt)
+            text = self._default_response(system_prompt, json_schema=json_schema)
         return HarnessResult(
             harness=self.name,
             model=model or "mock-v1",
-            command=self.build_command(prompt=prompt, system_prompt=system_prompt, cwd=cwd),
+            command=cmd,
             exit_code=0,
             stdout=text,
             stderr="",
@@ -343,7 +747,11 @@ class MockHarness(ReviewHarness):
         )
 
     @staticmethod
-    def _default_response(system_prompt: str) -> str:
+    def _default_response(
+        system_prompt: str, *, json_schema: dict[str, Any] | str | None = None
+    ) -> str:
+        if _normalize_json_schema(json_schema) is not None:
+            return '```json\n{"status": "ok"}\n```'
         lower = system_prompt.lower()
         if "verification judge" in lower:
             return (
@@ -379,14 +787,5 @@ def get_harness(name: str) -> ReviewHarness:
 
 
 def probe_harnesses() -> dict[str, dict[str, Any]]:
-    """Inspect all registered harness CLIs and report PATH availability."""
-    out: dict[str, dict[str, Any]] = {}
-    for name, cls in _REGISTRY.items():
-        inst = cls()
-        path = inst.available_path()
-        out[name] = {
-            "available": path is not None,
-            "binary": inst.binary or "(builtin)",
-            "path": path,
-        }
-    return out
+    """Inspect all registered harness CLIs and report availability and capabilities."""
+    return {name: cls().probe() for name, cls in _REGISTRY.items()}
