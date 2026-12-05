@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
+import subprocess
 import sys
 import threading
 from typing import Any, Callable, Sequence
@@ -576,20 +578,25 @@ def run_serve_loop(
     """Start coordinator and HTTP servers and block until ``stop_event`` or signal."""
     active_stop = stop_event or threading.Event()
     servers: AppServers | None = None
-    threads: list[threading.Thread] = []
+    wh_thread: threading.Thread | None = None
+    cases_thread: threading.Thread | None = None
+    wh_started = False
+    cases_started = False
+    sigterm_received = False
     prev_sigterm: Any = None
     installed_sigterm = False
 
-    if threading.current_thread() is threading.main_thread():
-        def _handle_signal(signum: int, frame: Any) -> None:
-            del signum, frame
-            active_stop.set()
-
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, _handle_signal)
-        installed_sigterm = True
-
     try:
+        if threading.current_thread() is threading.main_thread():
+            def _handle_signal(signum: int, frame: Any) -> None:
+                nonlocal sigterm_received
+                del signum, frame
+                sigterm_received = True
+
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_signal)
+            installed_sigterm = True
+
         runtime.cases_dir.mkdir(parents=True, exist_ok=True)
         servers = create_app_servers(
             runtime.app_config,
@@ -607,7 +614,7 @@ def run_serve_loop(
             daemon=True,
         )
         wh_thread.start()
-        threads.append(wh_thread)
+        wh_started = True
 
         if servers.cases_server is not None:
             cases_thread = threading.Thread(
@@ -616,7 +623,7 @@ def run_serve_loop(
                 daemon=True,
             )
             cases_thread.start()
-            threads.append(cases_thread)
+            cases_started = True
 
         webhook_port = int(servers.webhook_server.server_address[1])
         cases_port = (
@@ -647,18 +654,34 @@ def run_serve_loop(
         try:
             if on_ready is not None:
                 on_ready(servers)
-            while not active_stop.wait(timeout=0.5):
+            while not sigterm_received and not active_stop.wait(timeout=0.25):
                 pass
+            if sigterm_received:
+                active_stop.set()
         except KeyboardInterrupt:
             active_stop.set()
         return 0
     finally:
         if servers is not None:
             try:
-                servers.shutdown_all()
+                try:
+                    if wh_started:
+                        servers.webhook_server.shutdown()
+                finally:
+                    try:
+                        servers.webhook_server.server_close()
+                    finally:
+                        if servers.cases_server is not None:
+                            try:
+                                if cases_started:
+                                    servers.cases_server.shutdown()
+                            finally:
+                                servers.cases_server.server_close()
             finally:
-                for thread in threads:
-                    thread.join(timeout=2.0)
+                if wh_started and wh_thread is not None:
+                    wh_thread.join(timeout=2.0)
+                if cases_started and cases_thread is not None:
+                    cases_thread.join(timeout=2.0)
         try:
             runtime.coordinator.stop(cancel_in_flight=True)
         finally:
@@ -786,6 +809,8 @@ def _handle_eval(args: argparse.Namespace) -> int:
     is_ablation = bool(args.ablation or args.profiles is not None)
     if args.markdown_out and not is_ablation:
         raise ValueError("--markdown-out requires --ablation or --profiles")
+    if args.select_profile is not None and not is_ablation:
+        raise ValueError("--select-profile requires --ablation or --profiles")
 
     common_kwargs: dict[str, Any] = {
         "review_harness": args.harness,
@@ -872,6 +897,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
         FileNotFoundError,
         OSError,
+        subprocess.SubprocessError,
+        sqlite3.Error,
         HarnessError,
         GitHubAuthError,
         GitHubAPIError,

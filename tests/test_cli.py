@@ -8,6 +8,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1059,4 +1061,267 @@ def test_real_run_tier_skip_and_serve_pem_env_and_interrupt_cleanup(
     # Verify QueueStore was closed in finally
     with pytest.raises(RuntimeError, match="closed"):
         rt.store.stats()
+
+
+def test_run_serve_loop_unwinds_without_deadlock_if_thread_start_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_thread_start_fail")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+
+    events: list[str] = []
+
+    class _FakeServer:
+        def __init__(self, name: str, port: int) -> None:
+            self.name = name
+            self.server_address = ("127.0.0.1", port)
+
+        def serve_forever(self) -> None:
+            events.append(f"{self.name}:serve_forever")
+
+        def shutdown(self) -> None:
+            events.append(f"{self.name}:shutdown")
+
+        def server_close(self) -> None:
+            events.append(f"{self.name}:server_close")
+
+    from anvil_review.github_app import AppServers
+
+    fake_servers = AppServers(
+        webhook_server=_FakeServer("wh", 9001),  # type: ignore[arg-type]
+        cases_server=_FakeServer("cases", 9002),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(cli, "create_app_servers", lambda *_a, **_kw: fake_servers)
+
+    real_thread_cls = threading.Thread
+
+    def _make_thread_factory(fail_on_name: str) -> Any:
+        def _factory(*args: Any, **kwargs: Any) -> Any:
+            name = kwargs.get("name", "")
+            if name == fail_on_name:
+                class _FailingThread:
+                    def start(self) -> None:
+                        raise RuntimeError(f"cannot start {name}")
+
+                    def join(self, timeout: float | None = None) -> None:
+                        events.append(f"unexpected_join:{name}")
+
+                    def is_alive(self) -> bool:
+                        return False
+
+                return _FailingThread()
+            if name in ("anvil-review-webhook-http", "anvil-review-cases-http"):
+                class _TrackedThread:
+                    def start(self) -> None:
+                        events.append(f"start:{name}")
+
+                    def join(self, timeout: float | None = None) -> None:
+                        events.append(f"join:{name}")
+
+                    def is_alive(self) -> bool:
+                        return False
+
+                return _TrackedThread()
+            return real_thread_cls(*args, **kwargs)
+
+        return _factory
+
+    # Case 1: first HTTP thread.start() raises before either server runs serve_forever
+    args1 = build_parser().parse_args(
+        [
+            "serve",
+            "--bind-port",
+            "0",
+            "--cases-bind-port",
+            "0",
+            "--cases-dir",
+            str(tmp_path / "cases1"),
+            "--db-path",
+            str(tmp_path / "q1.sqlite3"),
+        ]
+    )
+    rt1 = build_serve_runtime(args1)
+
+    with patch.object(cli.threading, "Thread", side_effect=_make_thread_factory("anvil-review-webhook-http")):
+        with pytest.raises(RuntimeError, match="cannot start anvil-review-webhook-http"):
+            run_serve_loop(rt1)
+
+    assert "wh:shutdown" not in events
+    assert "cases:shutdown" not in events
+    assert "wh:server_close" in events
+    assert "cases:server_close" in events
+    assert not any(ev.startswith("unexpected_join") for ev in events)
+    with pytest.raises(RuntimeError, match="closed"):
+        rt1.store.stats()
+
+    # Case 2: webhook thread starts, second (cases) thread.start() raises
+    events.clear()
+    args2 = build_parser().parse_args(
+        [
+            "serve",
+            "--bind-port",
+            "0",
+            "--cases-bind-port",
+            "0",
+            "--cases-dir",
+            str(tmp_path / "cases2"),
+            "--db-path",
+            str(tmp_path / "q2.sqlite3"),
+        ]
+    )
+    rt2 = build_serve_runtime(args2)
+
+    with patch.object(cli.threading, "Thread", side_effect=_make_thread_factory("anvil-review-cases-http")):
+        with pytest.raises(RuntimeError, match="cannot start anvil-review-cases-http"):
+            run_serve_loop(rt2)
+
+    assert "wh:shutdown" in events
+    assert "wh:server_close" in events
+    assert "cases:shutdown" not in events
+    assert "cases:server_close" in events
+    assert "join:anvil-review-webhook-http" in events
+    assert not any(ev.startswith("unexpected_join") for ev in events)
+    with pytest.raises(RuntimeError, match="closed"):
+        rt2.store.stats()
+
+
+def test_run_serve_loop_terminates_cleanly_on_sigterm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_sigterm_test")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+
+    args = build_parser().parse_args(
+        [
+            "serve",
+            "--bind-port",
+            "0",
+            "--cases-dir",
+            str(tmp_path / "cases-sigterm"),
+            "--db-path",
+            str(tmp_path / "queue-sigterm.sqlite3"),
+        ]
+    )
+    rt = build_serve_runtime(args)
+    stop_ev = threading.Event()
+    prev_handler = signal.getsignal(signal.SIGTERM)
+
+    def _send_sigterm(_servers: Any) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    rc = run_serve_loop(rt, stop_event=stop_ev, on_ready=_send_sigterm)
+    assert rc == 0
+    assert stop_ev.is_set()
+    assert signal.getsignal(signal.SIGTERM) == prev_handler
+    with pytest.raises(RuntimeError, match="closed"):
+        rt.store.stats()
+
+
+def test_main_redacts_subprocess_and_sqlite_errors_on_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. subprocess.CalledProcessError with synthetic GitHub token
+    def raise_subproc(**_kwargs: Any) -> dict[str, Any]:
+        raise subprocess.CalledProcessError(
+            128,
+            ["git", "fetch"],
+            stderr="fatal: Bearer ghp_secret1234567890abcdef failed",
+        )
+
+    monkeypatch.setattr(cli, "run_review_pipeline", raise_subproc)
+    rc_sub = main(
+        [
+            "run",
+            "--repo",
+            str(tmp_path),
+            "--base",
+            "main",
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc_sub == 1
+    captured_sub = capsys.readouterr()
+    assert "Traceback" not in captured_sub.err
+    assert "ghp_secret1234567890abcdef" not in captured_sub.err
+    err_sub = json.loads(captured_sub.err)
+    assert err_sub["ok"] is False
+
+    def raise_subproc_msg(**_kwargs: Any) -> dict[str, Any]:
+        raise subprocess.SubprocessError(
+            "git failed with Authorization: Bearer secret_bearer_token_123456 and ghp_secret123456"
+        )
+
+    monkeypatch.setattr(cli, "run_review_pipeline", raise_subproc_msg)
+    rc_sub2 = main(
+        [
+            "run",
+            "--repo",
+            str(tmp_path),
+            "--base",
+            "main",
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc_sub2 == 1
+    captured_sub2 = capsys.readouterr()
+    assert "secret_bearer_token_123456" not in captured_sub2.err
+    assert "ghp_secret123456" not in captured_sub2.err
+    err_sub2 = json.loads(captured_sub2.err)
+    assert err_sub2["ok"] is False
+    assert "[REDACTED" in err_sub2["error"]
+
+    # 2. sqlite3.DatabaseError with synthetic token
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_sqlite_err")
+
+    def raise_sqlite(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlite3.DatabaseError("file is not a database; token=ghp_secret123456")
+
+    monkeypatch.setattr(cli, "QueueStore", raise_sqlite)
+    rc_sql = main(
+        [
+            "serve",
+            "--cases-dir",
+            str(tmp_path / "cases-sql"),
+            "--db-path",
+            str(tmp_path / "corrupt.sqlite3"),
+            "--check-config",
+        ]
+    )
+    assert rc_sql == 1
+    captured_sql = capsys.readouterr()
+    assert "Traceback" not in captured_sql.err
+    assert "ghp_secret123456" not in captured_sql.err
+    err_sql = json.loads(captured_sql.err)
+    assert err_sql["ok"] is False
+    assert "[REDACTED" in err_sql["error"]
+
+
+def test_eval_rejects_select_profile_without_ablation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path = _write_eval_manifest(tmp_path)
+    rc = main(
+        [
+            "eval",
+            "--manifest",
+            str(manifest_path),
+            "--select-profile",
+            "light_2spec",
+        ]
+    )
+    assert rc == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["ok"] is False
+    assert "--select-profile" in err["error"]
 
