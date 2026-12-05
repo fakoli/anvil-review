@@ -2,7 +2,7 @@
 
 This runbook covers deploying `anvil-review serve` behind **Cloudflare Tunnel** and **Cloudflare Access** with **NVIDIA OpenShell** sandbox isolation for external pull-request forks.
 
-> **Transport & Loopback Rules:** `anvil-review serve` binds to `127.0.0.1` (or `::1`) by default and refuses non-loopback addresses unless `--allow-non-loopback` is passed. All examples below use `127.0.0.1` and synthetic hostnames (`review.example.test`, `cases.example.test`).
+> **Transport & Loopback Rules:** `anvil-review serve` binds to `127.0.0.1` by default (loopback addresses such as `127.0.0.1` or `::1` are permitted) and refuses non-loopback addresses unless `--allow-non-loopback` is passed. All examples below use `127.0.0.1` and synthetic hostnames (`review.example.test`, `cases.example.test`).
 
 ---
 
@@ -68,7 +68,7 @@ Set the GitHub App **Webhook URL** to `https://review.example.test/webhook` and 
   - Atomic delivery idempotency via `X-GitHub-Delivery` stored in SQLite (`webhook_deliveries` table); duplicate deliveries return `200 OK` with `{"ok": true, "duplicate": true, ...}`.
   - Bounded request body reading capped at **1 MiB** (`1048576` bytes by default, configurable via `--max-webhook-body-bytes`), supporting `Content-Length` and `Transfer-Encoding: chunked` while rejecting conflicting framing headers.
 
-Validate configuration without binding ports or printing secret values:
+Validate configuration without binding ports or printing secret values (note that `--check-config` initializes the SQLite schema at `--db-path` inside `build_serve_runtime`; pass `--db-path :memory:` for a pure dry check without creating local files):
 
 ```bash
 export ANVIL_REVIEW_WEBHOOK_SECRET="replace-with-runtime-secret"

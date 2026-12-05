@@ -218,14 +218,15 @@ anvil-review eval --manifest <PATH> [OPTIONS]
 }
 ```
 
-Ablation runs also include `"profiles"`, `"selection_reason"`, `"comparison"`, and `"markdown_table"`.
+Ablation runs replace top-level `"cases"` with `"profiles"` (a map of profile name to single-profile receipt, each containing its own `"cases"` list) and also include `"selection_reason"`, `"comparison"`, and `"markdown_table"`.
 
 Receipt `status` values produced by `eval_harness.py`:
 
 - `"measured"`: live non-mock harness execution with at least one non-failed case.
 - `"mock"`: offline `mock` harness or `review_runner` execution (`eval_harness.py` rejects `status="measured"` whenever a mock harness is present).
 - `"failed"`: live `"measured"` run where every evaluated case failed (CLI exits `1`).
-- Before a genuine non-synthetic corpus is supplied, benchmark artifacts remain held out (`pending_corpus` state); never commit fabricated `"measured"` receipts.
+
+> **Pre-corpus holdout:** Before a genuine non-synthetic corpus is supplied, benchmark artifacts remain held out in a pre-corpus state (`pending_corpus` checklist status, not an `eval_harness.py` JSON `status` value); never commit fabricated `"measured"` receipts.
 
 ---
 
