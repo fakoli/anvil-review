@@ -1382,3 +1382,51 @@ def test_default_checkout_refs_pull_and_non_default_origin_base(tmp_path: Path) 
                 prepared.cleanup()
     finally:
         store.close()
+
+
+def test_zero_debounce_on_queued_always_precedes_in_progress_and_completed(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+
+    class SlowQueuedPublisher(RecordingPublisher):
+        def on_queued(
+            self,
+            job: ReviewJob,
+            *,
+            details_url: str | None = None,
+        ) -> dict[str, Any] | None:
+            # Yield long enough that an unguarded dispatcher poll at 1ms would claim and complete first.
+            time.sleep(0.03)
+            return super().on_queued(job, details_url=details_url)
+
+    publisher = SlowQueuedPublisher()
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            debounce_seconds=0.0,
+            max_workers=2,
+            poll_interval_s=0.001,
+        ),
+        publisher=publisher,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=lambda **kwargs: {"ok": True, "status": "completed"},
+    )
+    try:
+        coord.start()
+        for idx in range(5):
+            sha = f"sha-order-{idx}"
+            job, _ = coord.enqueue_pr_event("org/repo", 200 + idx, sha)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                row = store.get_job(job.job_id)
+                if row is not None and row.status == "completed":
+                    break
+                time.sleep(0.005)
+            assert store.get_job(job.job_id).status == "completed"  # type: ignore[union-attr]
+            events_for_job = [ev[0] for ev in publisher.events if ev[1] == job.job_id]
+            assert events_for_job == ["queued", "in_progress", "completed"]
+    finally:
+        coord.stop(timeout=5.0)
+        store.close()

@@ -542,12 +542,6 @@ class DefaultGitCheckoutManager:
                 self._repos_dir / validated_repo,
             ):
                 if candidate.exists() or candidate.is_symlink():
-                    if candidate.is_symlink():
-                        resolved_cand = candidate.resolve()
-                        if not resolved_cand.is_relative_to(repos_root) or resolved_cand == repos_root:
-                            raise CoordinatorError(
-                                f"Repository path for {validated_repo!r} escapes repos_dir."
-                            )
                     resolved_cand = candidate.resolve()
                     if not resolved_cand.is_relative_to(repos_root) or resolved_cand == repos_root:
                         raise CoordinatorError(
@@ -962,7 +956,7 @@ class ReviewCoordinator:
         pr_lock = self._get_pr_lock(validated_repo, pr_number)
         publish_lock = self._get_pr_publish_lock(validated_repo, pr_number)
 
-        with pr_lock:
+        with pr_lock, publish_lock:
             existing_active_ids: set[str] = set()
             if not allow_rerun:
                 existing_jobs = self.store.list_jobs(
@@ -1001,8 +995,7 @@ class ReviewCoordinator:
                     self._stats.enqueued += 1
                 case_id, _ = self.store.get_or_create_pr_case(job.repo_full_name, job.pr_number)
                 details_url = self.build_details_url(case_id)
-                with publish_lock:
-                    self._safe_publish("on_queued", job, details_url=details_url)
+                self._safe_publish("on_queued", job, details_url=details_url)
 
         self._wakeup_event.set()
         return job, superseded_ids
