@@ -577,3 +577,33 @@ def test_registry_lookup_and_probe_fields(monkeypatch: pytest.MonkeyPatch) -> No
     assert probe["mock"]["available"] is True
     assert probe["mock"]["version"] == "mock-v1"
     assert probe["mock"]["confinement_mode"] == "in-memory"
+
+
+def test_claude_harness_strips_top_level_dollar_schema_without_mutation() -> None:
+    from anvil_review.prompts import JUDGE_VERDICT_SCHEMA
+
+    h = ClaudeHarness(supports_restricted=True, supports_safe_mode=True)
+    cmd = h.build_command(
+        prompt="p",
+        system_prompt="s",
+        cwd="/tmp/repo",
+        json_schema=JUDGE_VERDICT_SCHEMA,
+    )
+    emitted = json.loads(cmd[cmd.index("--json-schema") + 1])
+    assert "$schema" not in emitted
+    assert emitted["type"] == "object"
+    assert emitted["required"] == JUDGE_VERDICT_SCHEMA["required"]
+    assert emitted["properties"] == JUDGE_VERDICT_SCHEMA["properties"]
+    assert JUDGE_VERDICT_SCHEMA["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+
+    raw_schema = json.dumps(
+        {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object"}
+    )
+    cmd_raw = h.build_command(
+        prompt="p",
+        system_prompt="s",
+        cwd="/tmp/repo",
+        json_schema=raw_schema,
+    )
+    emitted_raw = json.loads(cmd_raw[cmd_raw.index("--json-schema") + 1])
+    assert emitted_raw == {"type": "object"}

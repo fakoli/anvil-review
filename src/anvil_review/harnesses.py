@@ -84,6 +84,21 @@ def _normalize_json_schema(json_schema: dict[str, Any] | str | None) -> str | No
     raise HarnessError(f"Unsupported json_schema type: {type(json_schema).__name__}")
 
 
+def _normalize_claude_json_schema(json_schema: dict[str, Any] | str | None) -> str | None:
+    """Serialize a schema for ``claude --json-schema`` without a top-level ``$schema`` ref."""
+    schema_str = _normalize_json_schema(json_schema)
+    if schema_str is None:
+        return None
+    try:
+        parsed = json.loads(schema_str)
+    except json.JSONDecodeError:
+        return schema_str
+    if isinstance(parsed, dict) and "$schema" in parsed:
+        sanitized = {k: v for k, v in parsed.items() if k != "$schema"}
+        return json.dumps(sanitized, separators=(",", ":"))
+    return schema_str
+
+
 def _format_role_and_prompt(prompt: str, system_prompt: str) -> str:
     """Combine system role instructions and prompt for stdin-only transport."""
     if system_prompt:
@@ -361,7 +376,7 @@ class ClaudeHarness(ReviewHarness):
         json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
         restricted, safe_mode = self._detect_confinement_flags()
-        schema_str = _normalize_json_schema(json_schema)
+        schema_str = _normalize_claude_json_schema(json_schema)
         output_format = "json" if schema_str else "text"
         cmd = [
             self.binary,
