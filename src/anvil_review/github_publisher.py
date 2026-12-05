@@ -32,6 +32,10 @@ VALID_CHECK_CONCLUSIONS: frozenset[str] = frozenset(
 _MAX_CHECK_TITLE_CHARS = 255
 _MAX_CHECK_SUMMARY_CHARS = 60000
 _MAX_INLINE_BODY_CHARS = 60000
+_MAX_CACHED_CHECK_RUNS = 1024
+_EXPECTED_OUTPUT_FILENAMES: frozenset[str] = frozenset(
+    {"case.html", "pr-comment.md", "case.md"}
+)
 
 
 def _utc_now_iso(time_fn: Callable[[], datetime] | None = None) -> str:
@@ -69,8 +73,17 @@ def _sanitize_marker_id(case_id: str) -> str:
     return cleaned
 
 
-def _build_case_marker(case_id: str) -> str:
-    return f"<!-- anvil-review:case={_sanitize_marker_id(case_id)} -->"
+def _build_case_marker(
+    case_id: str,
+    *,
+    fallback_case_id: str | None = None,
+) -> str:
+    sanitized = _sanitize_marker_id(case_id).strip()
+    if not sanitized and fallback_case_id is not None:
+        sanitized = _sanitize_marker_id(fallback_case_id).strip()
+    if not sanitized:
+        raise ValueError("case_id produces an empty comment marker after sanitization")
+    return f"<!-- anvil-review:case={sanitized} -->"
 
 
 def _validate_http_url(
@@ -106,11 +119,24 @@ def _derive_case_details_url(public_base_url: str | None, case_id: str) -> str |
     base = _validate_http_url(public_base_url, is_base_url=True)
     if base is None:
         return None
-    segment = case_id.strip()
+    redacted_id = redact_text(case_id)
+    segment = redacted_id.strip()
     if not segment or segment in {".", ".."}:
         return None
-    encoded_case = urllib.parse.quote(case_id, safe="")
+    encoded_case = urllib.parse.quote(redacted_id, safe="")
     return f"{base.rstrip('/')}/cases/{encoded_case}/case.html"
+
+
+def _is_safe_case_id_segment(case_id: str) -> bool:
+    if not isinstance(case_id, str) or not case_id:
+        return False
+    if case_id != case_id.strip():
+        return False
+    if any(ch in case_id for ch in ("/", "\\", "\x00", ".")):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in case_id):
+        return False
+    return True
 
 
 def _resolve_job_repo(job: ReviewJob | Any) -> str:
@@ -202,10 +228,15 @@ def _extract_candidate_findings(
     report: VerificationReport | None,
 ) -> list[Finding]:
     if report is not None:
-        if report.verified_findings:
-            return list(report.verified_findings)
         if report.inline_findings:
             return list(report.inline_findings)
+        if "inline_selected" in report.counts:
+            raw_sel = report.counts["inline_selected"]
+            if _is_strict_int(raw_sel) and raw_sel == 0:
+                return []
+        if report.verified_findings:
+            return list(report.verified_findings)
+        return []
 
     for key in ("verified_findings", "findings"):
         raw_items = result.get(key)
@@ -293,7 +324,9 @@ def select_inline_findings(
     max_inline_comments: int = DEFAULT_MAX_INLINE_COMMENTS,
 ) -> list[Finding]:
     """Filter and order verified ``blocker``/``should_fix`` hunk findings up to the budget."""
-    budget = max(0, int(max_inline_comments))
+    if not _is_strict_int(max_inline_comments):
+        raise ValueError("max_inline_comments must be an integer, not bool")
+    budget = max(0, max_inline_comments)
     if budget == 0:
         return []
 
@@ -361,7 +394,7 @@ def _to_github_inline_comment(
     details_url: str | None = None,
 ) -> dict[str, Any]:
     comment: dict[str, Any] = {
-        "path": finding.path,
+        "path": finding.path.strip(),
         "line": finding.line_end,
         "side": finding.side,
         "body": format_inline_comment_body(finding, details_url=details_url),
@@ -403,51 +436,92 @@ class GitHubReviewPublisher:
         self._default_installation_id = default_installation_id
         self._time_fn = time_fn
         self._lock = threading.Lock()
-        self._check_runs_by_job: dict[str, int] = {}
-        self._check_runs_by_head: dict[tuple[str, int, str], int] = {}
+        self._check_runs: dict[tuple[Any, ...], int] = {}
+        self._check_run_locks: dict[tuple[Any, ...], threading.Lock] = {}
 
-    def _get_cached_check_run_id(
-        self,
+    @staticmethod
+    def _check_run_cache_key(
         job_id: str | None,
         repo: str,
         pr_number: int,
         head_sha: str,
-    ) -> int | None:
-        with self._lock:
-            if job_id and job_id in self._check_runs_by_job:
-                return self._check_runs_by_job[job_id]
-            return self._check_runs_by_head.get((repo, pr_number, head_sha))
+    ) -> tuple[Any, ...]:
+        if job_id:
+            return ("job", job_id)
+        return ("head", repo, pr_number, head_sha)
 
-    def _cache_check_run_id(
-        self,
-        job_id: str | None,
-        repo: str,
-        pr_number: int,
-        head_sha: str,
-        check_run_id: int,
-    ) -> None:
+    def _get_check_run_key_lock(self, cache_key: tuple[Any, ...]) -> threading.Lock:
         with self._lock:
-            if job_id:
-                self._check_runs_by_job[job_id] = check_run_id
-            self._check_runs_by_head[(repo, pr_number, head_sha)] = check_run_id
+            key_lock = self._check_run_locks.get(cache_key)
+            if key_lock is None:
+                key_lock = threading.Lock()
+                self._check_run_locks[cache_key] = key_lock
+                if len(self._check_run_locks) > _MAX_CACHED_CHECK_RUNS:
+                    for existing_key in list(self._check_run_locks):
+                        if existing_key == cache_key:
+                            continue
+                        candidate_lock = self._check_run_locks[existing_key]
+                        if not candidate_lock.locked():
+                            self._check_run_locks.pop(existing_key, None)
+                        if len(self._check_run_locks) <= _MAX_CACHED_CHECK_RUNS:
+                            break
+            return key_lock
 
-    def _clear_cached_check_run_id(
-        self,
-        job_id: str | None,
-        repo: str,
-        pr_number: int,
-        head_sha: str,
-    ) -> None:
+    def _get_cached_check_run_id(self, cache_key: tuple[Any, ...]) -> int | None:
         with self._lock:
-            if job_id:
-                self._check_runs_by_job.pop(job_id, None)
-            self._check_runs_by_head.pop((repo, pr_number, head_sha), None)
+            return self._check_runs.get(cache_key)
+
+    def _cache_check_run_id(self, cache_key: tuple[Any, ...], check_run_id: int) -> None:
+        with self._lock:
+            self._check_runs.pop(cache_key, None)
+            self._check_runs[cache_key] = check_run_id
+            while len(self._check_runs) > _MAX_CACHED_CHECK_RUNS:
+                oldest_key = next(iter(self._check_runs))
+                self._check_runs.pop(oldest_key, None)
+
+    def _clear_cached_check_run_id(self, cache_key: tuple[Any, ...]) -> None:
+        with self._lock:
+            self._check_runs.pop(cache_key, None)
 
     def _resolve_details_url(self, details_url: str | None, case_id: str) -> str | None:
         explicit = _validate_http_url(details_url)
         if explicit is not None:
             return explicit
         return _derive_case_details_url(self._public_base_url, case_id)
+
+    def _is_within_cases_root(self, candidate: Path) -> bool:
+        if self._cases_root is None:
+            return False
+        resolved = candidate.resolve()
+        return resolved.is_relative_to(self._cases_root) and resolved != self._cases_root
+
+    def _collect_result_case_dir_candidates(
+        self,
+        result: Mapping[str, Any] | None,
+    ) -> list[Path]:
+        if result is None:
+            return []
+        candidates: list[Path] = []
+        raw_case_dir = result.get("case_dir")
+        if isinstance(raw_case_dir, (str, Path)):
+            raw_str = str(raw_case_dir)
+            if raw_str.strip() and "\x00" not in raw_str:
+                candidates.append(Path(raw_str).resolve())
+
+        outputs = result.get("outputs")
+        if isinstance(outputs, Mapping):
+            for key in ("case_html", "pr_comment_md", "case_md"):
+                raw_path = outputs.get(key)
+                if isinstance(raw_path, str) and raw_path.strip() and "\x00" not in raw_path:
+                    artifact_path = Path(raw_path)
+                    if artifact_path.name in _EXPECTED_OUTPUT_FILENAMES:
+                        candidates.append(artifact_path.resolve().parent)
+
+        deduped: list[Path] = []
+        for cand in candidates:
+            if cand not in deduped:
+                deduped.append(cand)
+        return deduped
 
     def _resolve_case_dir(
         self,
@@ -456,16 +530,29 @@ class GitHubReviewPublisher:
     ) -> Path | None:
         if self._case_dir is not None:
             return self._case_dir
-        if self._cases_root is not None and case_id and case_id not in {".", ".."}:
-            return self._cases_root / case_id
-        if result is not None:
-            outputs = result.get("outputs")
-            if isinstance(outputs, Mapping):
-                for key in ("case_html", "pr_comment_md", "case_md"):
-                    raw_path = outputs.get(key)
-                    if isinstance(raw_path, str) and raw_path.strip():
-                        return Path(raw_path).resolve().parent
-        return None
+
+        result_candidates = self._collect_result_case_dir_candidates(result)
+
+        if self._cases_root is not None:
+            if not _is_safe_case_id_segment(case_id):
+                return None
+            primary = (self._cases_root / case_id).resolve()
+            if not self._is_within_cases_root(primary):
+                return None
+            contained_candidates = [
+                cand for cand in result_candidates if self._is_within_cases_root(cand)
+            ]
+            if (primary / "case.json").is_file():
+                return primary
+            for cand in contained_candidates:
+                if (cand / "case.json").is_file():
+                    return cand
+            return primary
+
+        for cand in result_candidates:
+            if (cand / "case.json").is_file():
+                return cand
+        return result_candidates[0] if result_candidates else None
 
     def _publish_check_run(
         self,
@@ -489,44 +576,59 @@ class GitHubReviewPublisher:
         output = {"title": safe_title, "summary": safe_summary}
         now_iso = _utc_now_iso(self._time_fn)
 
-        cached_id = self._get_cached_check_run_id(job_id, repo, pr_number, head_sha)
-        if cached_id is not None:
-            try:
-                resp = self._client.update_check_run(
-                    installation_id,
-                    repo,
-                    cached_id,
-                    status=status,
-                    conclusion=conclusion,
-                    details_url=details_url,
-                    external_id=job_id,
-                    output=output,
-                    completed_at=now_iso if status == "completed" else None,
-                )
-                resolved_id = int(resp["id"]) if isinstance(resp, Mapping) and resp.get("id") else cached_id
-                self._cache_check_run_id(job_id, repo, pr_number, head_sha, resolved_id)
-                return resolved_id
-            except GitHubAPIError as exc:
-                if exc.status_code != 404:
-                    raise
-                self._clear_cached_check_run_id(job_id, repo, pr_number, head_sha)
+        cache_key = self._check_run_cache_key(job_id, repo, pr_number, head_sha)
+        key_lock = self._get_check_run_key_lock(cache_key)
+        with key_lock:
+            cached_id = self._get_cached_check_run_id(cache_key)
+            if cached_id is not None:
+                try:
+                    resp = self._client.update_check_run(
+                        installation_id,
+                        repo,
+                        cached_id,
+                        status=status,
+                        conclusion=conclusion,
+                        details_url=details_url,
+                        external_id=job_id,
+                        output=output,
+                        completed_at=now_iso if status == "completed" else None,
+                    )
+                    resolved_id = (
+                        int(resp["id"])
+                        if isinstance(resp, Mapping) and _is_strict_int(resp.get("id"))
+                        else cached_id
+                    )
+                    self._cache_check_run_id(cache_key, resolved_id)
+                    return resolved_id
+                except GitHubAPIError as exc:
+                    if exc.status_code != 404:
+                        raise
+                    self._clear_cached_check_run_id(cache_key)
 
-        created = self._client.create_check_run(
-            installation_id,
-            repo,
-            name=self._check_name,
-            head_sha=head_sha,
-            status=status,
-            conclusion=conclusion,
-            details_url=details_url,
-            external_id=job_id,
-            output=output,
-            started_at=now_iso,
-            completed_at=now_iso if status == "completed" else None,
-        )
-        new_id = int(created["id"])
-        self._cache_check_run_id(job_id, repo, pr_number, head_sha, new_id)
-        return new_id
+            created = self._client.create_check_run(
+                installation_id,
+                repo,
+                name=self._check_name,
+                head_sha=head_sha,
+                status=status,
+                conclusion=conclusion,
+                details_url=details_url,
+                external_id=job_id,
+                output=output,
+                started_at=now_iso,
+                completed_at=now_iso if status == "completed" else None,
+            )
+            if (
+                not isinstance(created, Mapping)
+                or not _is_strict_int(created.get("id"))
+                or int(created["id"]) <= 0
+            ):
+                raise GitHubAPIError(
+                    502, "GitHub Check Run creation response missing valid integer 'id'"
+                )
+            new_id = int(created["id"])
+            self._cache_check_run_id(cache_key, new_id)
+            return new_id
 
     def _build_synthetic_case_and_round(
         self,
@@ -602,20 +704,36 @@ class GitHubReviewPublisher:
         pr_number: int,
         head_sha: str,
         case_id: str,
+        fallback_case_id: str | None = None,
         result: Mapping[str, Any],
         report: VerificationReport | None,
         case_dir: Path | None,
         details_url: str | None,
         inline_fallback_used: bool,
+        prefer_case_file: bool = True,
     ) -> str:
-        marker = _build_case_marker(case_id)
+        marker = _build_case_marker(case_id, fallback_case_id=fallback_case_id)
+        expected_round_status, _, _ = _extract_summary_fields(result, report)
+        expected_round = (
+            int(result["round_number"])
+            if _is_strict_int(result.get("round_number"))
+            else None
+        )
         body: str | None = None
 
-        if case_dir is not None and (case_dir / "case.json").is_file():
+        if prefer_case_file and case_dir is not None and (case_dir / "case.json").is_file():
             try:
                 loaded_case = load_case(case_dir)
-                target_round: RoundRecord | None = loaded_case.rounds[-1] if loaded_case.rounds else None
-                if loaded_case.case_id == case_id:
+                target_round: RoundRecord | None = (
+                    loaded_case.rounds[-1] if loaded_case.rounds else None
+                )
+                if (
+                    loaded_case.case_id == case_id
+                    and target_round is not None
+                    and target_round.status == expected_round_status
+                    and (expected_round is None or target_round.round_number == expected_round)
+                    and target_round.head_sha == head_sha
+                ):
                     body = format_pr_comment(
                         loaded_case,
                         target_round,
@@ -651,16 +769,18 @@ class GitHubReviewPublisher:
                 public_base_url=self._public_base_url,
                 case_dir=case_dir,
             )
+            if marker not in body:
+                body = f"{marker}\n{body}"
 
         if self._public_base_url is None and details_url is not None:
             safe_details = _validate_http_url(details_url, for_markdown_link=True)
             if safe_details is not None and safe_details not in body:
-                body = body.rstrip() + f"\n- **Case File Link:** [Open Case File]({safe_details})\n"
+                body = body.rstrip() + f"\n\n- **Case File Link:** [Open Case File]({safe_details})\n"
 
         if inline_fallback_used:
             body = (
                 body.rstrip()
-                + "\n- **Inline review fallback:** Inline comments could not be anchored on the diff "
+                + "\n\n- **Inline review fallback:** Inline comments could not be anchored on the diff "
                 "(HTTP 422); all verified findings are summarized above and in the Case File.\n"
             )
 
@@ -688,6 +808,12 @@ class GitHubReviewPublisher:
             for item in comments:
                 if not isinstance(item, Mapping):
                     continue
+                user = item.get("user")
+                if isinstance(user, Mapping):
+                    user_type = str(user.get("type") or "").strip().lower()
+                    via_app = item.get("performed_via_github_app")
+                    if user_type == "user" and not via_app:
+                        continue
                 body = str(item.get("body") or "")
                 if any(marker in body for marker in markers):
                     cid = item.get("id")
@@ -754,6 +880,14 @@ class GitHubReviewPublisher:
             pr_number,
             body=safe_body,
         )
+        if (
+            not isinstance(created, Mapping)
+            or not _is_strict_int(created.get("id"))
+            or int(created["id"]) <= 0
+        ):
+            raise GitHubAPIError(
+                502, "GitHub issue comment creation response missing valid integer 'id'"
+            )
         new_id = int(created["id"])
         self._queue_store.set_living_comment_id(
             repo, pr_number, new_id, head_sha=head_sha
@@ -852,6 +986,34 @@ class GitHubReviewPublisher:
             }
         )
 
+    def _resolve_max_inline_comments(
+        self,
+        result: Mapping[str, Any],
+        report: VerificationReport | None,
+    ) -> int:
+        raw_max_inline = result.get("max_inline_comments")
+        if _is_strict_int(raw_max_inline) and raw_max_inline >= 0:
+            return int(raw_max_inline)
+
+        for key in ("policy", "repo_policy"):
+            pol = result.get(key)
+            if pol is None:
+                continue
+            pol_val = (
+                pol.get("max_inline_comments")
+                if isinstance(pol, Mapping)
+                else getattr(pol, "max_inline_comments", None)
+            )
+            if _is_strict_int(pol_val) and pol_val >= 0:
+                return int(pol_val)
+
+        if report is not None and "inline_selected" in report.counts:
+            sel_val = report.counts["inline_selected"]
+            if _is_strict_int(sel_val) and sel_val >= 0:
+                return min(self._max_inline_comments, int(sel_val))
+
+        return self._max_inline_comments
+
     def on_completed(
         self,
         job: ReviewJob,
@@ -876,13 +1038,7 @@ class GitHubReviewPublisher:
 
         round_status, recommendation, counts = _extract_summary_fields(result, report)
         conclusion = map_check_run_conclusion(result, report=report)
-
-        raw_max_inline = result.get("max_inline_comments")
-        max_inline = (
-            int(raw_max_inline)
-            if _is_strict_int(raw_max_inline) and raw_max_inline >= 0
-            else self._max_inline_comments
-        )
+        max_inline = self._resolve_max_inline_comments(result, report)
 
         inline_findings: list[Finding] = []
         if round_status not in {"failed", "skipped"}:
@@ -923,9 +1079,11 @@ class GitHubReviewPublisher:
                     )
                 )
 
-        markers = [_build_case_marker(case_id)]
+        markers = [_build_case_marker(case_id, fallback_case_id=pr_case_id)]
         if pr_case_id != case_id:
-            markers.append(_build_case_marker(pr_case_id))
+            pr_marker = _build_case_marker(pr_case_id)
+            if pr_marker not in markers:
+                markers.append(pr_marker)
 
         comment_body = self._render_summary_comment_body(
             job,
@@ -933,11 +1091,13 @@ class GitHubReviewPublisher:
             pr_number=pr_number,
             head_sha=head_sha,
             case_id=case_id,
+            fallback_case_id=pr_case_id,
             result=result,
             report=report,
             case_dir=case_dir,
             details_url=resolved_details_url,
             inline_fallback_used=inline_fallback_used,
+            prefer_case_file=True,
         )
         comment_id, comment_action = self._upsert_living_comment(
             installation_id=installation_id,
@@ -1058,15 +1218,19 @@ class GitHubReviewPublisher:
                 pr_number=pr_number,
                 head_sha=head_sha,
                 case_id=case_id,
+                fallback_case_id=pr_case_id,
                 result=effective_result,
                 report=report,
                 case_dir=case_dir,
                 details_url=resolved_details_url,
                 inline_fallback_used=False,
+                prefer_case_file=(result is not None),
             )
-            markers = [_build_case_marker(case_id)]
+            markers = [_build_case_marker(case_id, fallback_case_id=pr_case_id)]
             if pr_case_id != case_id:
-                markers.append(_build_case_marker(pr_case_id))
+                pr_marker = _build_case_marker(pr_case_id)
+                if pr_marker not in markers:
+                    markers.append(pr_marker)
             comment_id, comment_action = self._upsert_living_comment(
                 installation_id=installation_id,
                 repo=repo,

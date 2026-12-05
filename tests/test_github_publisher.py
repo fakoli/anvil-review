@@ -10,14 +10,21 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 import pytest
 
 from anvil_review.case_store import save_case
 from anvil_review.github_client import GitHubAPIError, GitHubAppClient, HTTPResponse
-from anvil_review.github_publisher import GitHubReviewPublisher, map_check_run_conclusion
+from anvil_review.github_publisher import (
+    GitHubReviewPublisher,
+    map_check_run_conclusion,
+    select_inline_findings,
+)
 from anvil_review.models import CaseRecord, ReviewSummary, RoundRecord, StageArtifact
+from anvil_review.policy import RepoPolicy
 from anvil_review.queue_store import QueueStore, ReviewJob
 from anvil_review.verify import Finding, VerificationReport
 
@@ -456,7 +463,7 @@ def test_living_comment_uses_case_dir_case_json_when_present(
                 round_number=1,
                 created_at="2026-12-05T12:01:00+00:00",
                 base_sha="00001111",
-                head_sha="deadbeef0000",
+                head_sha="deadbeef00001111222233334444555566667777",
                 prior_head_sha=None,
                 harness="codex",
                 stages={
@@ -628,7 +635,10 @@ def test_http_422_inline_review_falls_back_gracefully_to_summary_only(
     assert res["warnings"]
     assert "422" in res["warnings"][0]
     assert len(state["issue_comments"]) == 1
-    assert "HTTP 422" in state["issue_comments"][0]["body"]
+    comment_body = state["issue_comments"][0]["body"]
+    assert f"<!-- anvil-review:case={res['case_id']} -->" in comment_body
+    assert "\n\n- **Inline review fallback:**" in comment_body
+    assert "HTTP 422" in comment_body
     cr = state["check_runs"][res["check_run_id"]]
     assert cr["status"] == "completed"
     assert cr["conclusion"] == "action_required"
@@ -764,4 +774,409 @@ def test_on_failed_comment_behavior_and_max_inline_override(
     assert fail2["comment_id"] == res2["comment_id"]
     assert len(state["issue_comments"]) == 1
     assert "judge timed out" in state["issue_comments"][0]["body"]
+    store.close()
+
+
+def test_resolve_case_dir_containment_and_candidate_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, _ = _make_fake_github_transport()
+    client = _make_client(monkeypatch, transport)
+    store = QueueStore(tmp_path / "queue.db")
+    cases_root = tmp_path / "cases"
+    cases_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "case.json").write_text("{}", encoding="utf-8")
+
+    pub = GitHubReviewPublisher(client, store, cases_root=cases_root)
+
+    for bad_id in ("../outside", "/etc", "..", ".", " case-1", "case-1 ", "a/b", "a\\b", "a\x00b", "a.b"):
+        assert (
+            pub._resolve_case_dir(
+                bad_id,
+                {
+                    "case_dir": str(outside),
+                    "outputs": {"case_html": str(outside / "case.html")},
+                },
+            )
+            is None
+        )
+
+    # Symlink inside cases_root escaping outside is also rejected
+    symlink_case = cases_root / "sym-case"
+    symlink_case.symlink_to(outside, target_is_directory=True)
+    assert pub._resolve_case_dir("sym-case") is None
+
+    # Safe case_id ignores uncontained outputs/case_dir and stays inside cases_root
+    safe_dir = pub._resolve_case_dir(
+        "case-safe",
+        {
+            "case_dir": str(outside),
+            "outputs": {"case_html": str(outside / "case.html")},
+        },
+    )
+    assert safe_dir == (cases_root / "case-safe").resolve()
+
+    # Without cases_root: rejects unexpected artifact filenames and prefers candidate with case.json
+    pub_no_root = GitHubReviewPublisher(client, store)
+    dir_no_case = tmp_path / "no_case"
+    dir_no_case.mkdir()
+    dir_with_case = tmp_path / "with_case"
+    dir_with_case.mkdir()
+    (dir_with_case / "case.json").write_text("{}", encoding="utf-8")
+
+    assert (
+        pub_no_root._resolve_case_dir(
+            "case-1",
+            {"outputs": {"case_html": str(dir_with_case / "evil.txt")}},
+        )
+        is None
+    )
+    resolved = pub_no_root._resolve_case_dir(
+        "case-1",
+        {
+            "case_dir": str(dir_no_case),
+            "outputs": {"pr_comment_md": str(dir_with_case / "pr-comment.md")},
+        },
+    )
+    assert resolved == dir_with_case.resolve()
+    store.close()
+
+
+def test_round2_on_failed_does_not_overwrite_with_stale_round1_approve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, state = _make_fake_github_transport()
+    client = _make_client(monkeypatch, transport)
+    store = QueueStore(tmp_path / "queue.db")
+    case_id, _ = store.get_or_create_pr_case("acme/widget", 17)
+    cases_root = tmp_path / "cases"
+    case_dir = cases_root / case_id
+    head_r1 = "aaaa111100001111222233334444555566667777"
+    head_r2 = "bbbb222200001111222233334444555566667777"
+
+    case_rec = CaseRecord(
+        case_id=case_id,
+        title="PR #17",
+        repo="acme/widget",
+        base_ref="main",
+        created_at="2026-12-05T12:00:00+00:00",
+        rounds=[
+            RoundRecord(
+                round_number=1,
+                created_at="2026-12-05T12:01:00+00:00",
+                base_sha="00001111",
+                head_sha=head_r1,
+                prior_head_sha=None,
+                harness="codex",
+                summary=ReviewSummary(recommendation="Approve", blockers=0),
+                status="completed",
+            )
+        ],
+    )
+    save_case(case_dir, case_rec)
+
+    pub = GitHubReviewPublisher(
+        client,
+        store,
+        cases_root=cases_root,
+        public_base_url="https://reviews.example.test",
+    )
+    job1 = _make_job(store, head_sha=head_r1)
+    r1 = pub.on_completed(
+        job1,
+        {
+            "case_id": case_id,
+            "round_number": 1,
+            "status": "completed",
+            "summary": {"recommendation": "Approve", "blockers": 0},
+        },
+    )
+    assert "Approve" in state["issue_comments"][0]["body"]
+
+    # Case A: Round 2 fails with result=None (case.json still has Round 1 Approve)
+    job2 = _make_job(store, head_sha=head_r2)
+    fail_res = pub.on_failed(job2, "sandbox failed")
+    assert fail_res["comment_id"] == r1["comment_id"]
+    body_after_fail = state["issue_comments"][0]["body"]
+    assert "sandbox failed" in body_after_fail
+    assert "`Approve`" not in body_after_fail
+    assert "`failed`" in body_after_fail
+
+    # Case B: Round 2 fails with partial result before case.json was updated
+    job3 = _make_job(store, head_sha="cccc333300001111222233334444555566667777")
+    pub.on_failed(
+        job3,
+        "judge parse error",
+        result={
+            "case_id": case_id,
+            "round_number": 2,
+            "status": "failed",
+            "status_reason": "judge parse error",
+            "summary": {"recommendation": "Error", "blockers": 0},
+        },
+    )
+    body_after_partial = state["issue_comments"][0]["body"]
+    assert "Round 2" in body_after_partial
+    assert "judge parse error" in body_after_partial
+    assert "`Approve`" not in body_after_partial
+    store.close()
+
+
+def test_policy_max_inline_comments_and_zero_verified_no_unverified_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, state = _make_fake_github_transport()
+    client = _make_client(monkeypatch, transport)
+    store = QueueStore(tmp_path / "queue.db")
+    pub = GitHubReviewPublisher(client, store)
+
+    findings = [
+        _make_finding(f"F-{i}", severity="blocker", path=f"src/f{i}.py", line_start=i + 1, line_end=i + 1)
+        for i in range(4)
+    ]
+
+    # 1. Policy RepoPolicy(base_sha=..., max_inline_comments=2) enforced
+    job1 = _make_job(store, pr_number=41, head_sha="11110000")
+    res1 = pub.on_completed(
+        job1,
+        {
+            "round_number": 1,
+            "status": "completed",
+            "repo_policy": RepoPolicy(base_sha="00001111", max_inline_comments=2),
+            "summary": {"recommendation": "Changes Requested", "blockers": 4},
+            "verification_report": VerificationReport(
+                recommendation="Changes Requested",
+                verified_findings=findings,
+                inline_findings=findings[:2],
+                counts={"blockers": 4, "inline_selected": 2},
+            ).to_dict(),
+        },
+    )
+    assert res1["inline_attempted"] == 2
+    assert res1["inline_posted"] == 2
+
+    # 2. Policy max_inline_comments=0 suppresses inline comments even if verified_findings is non-empty
+    job2 = _make_job(store, pr_number=42, head_sha="22220000")
+    res2 = pub.on_completed(
+        job2,
+        {
+            "round_number": 1,
+            "status": "completed",
+            "policy": RepoPolicy(base_sha="00001111", max_inline_comments=0),
+            "summary": {"recommendation": "Changes Requested", "blockers": 4},
+            "verification_report": VerificationReport(
+                recommendation="Changes Requested",
+                verified_findings=findings,
+                inline_findings=[],
+                counts={"blockers": 4, "inline_selected": 0},
+            ).to_dict(),
+        },
+    )
+    assert res2["inline_attempted"] == 0
+    assert res2["inline_posted"] == 0
+
+    # 3. 0 verified findings in VerificationReport NEVER falls back to unverified result["findings"]
+    job3 = _make_job(store, pr_number=43, head_sha="33330000")
+    res3 = pub.on_completed(
+        job3,
+        {
+            "round_number": 1,
+            "status": "completed",
+            "summary": {"recommendation": "Comment", "blockers": 0},
+            "verification_report": VerificationReport(
+                recommendation="Comment",
+                verified_findings=[],
+                inline_findings=[],
+                counts={"blockers": 0, "inline_selected": 0},
+            ).to_dict(),
+            "findings": [f.to_dict() for f in findings],
+        },
+    )
+    assert res3["inline_attempted"] == 0
+    assert res3["inline_posted"] == 0
+
+    # 4. report.counts["inline_selected"]=2 caps verified_findings even without explicit policy field
+    job4 = _make_job(store, pr_number=44, head_sha="44440000")
+    res4 = pub.on_completed(
+        job4,
+        {
+            "round_number": 1,
+            "status": "completed",
+            "summary": {"recommendation": "Changes Requested", "blockers": 4},
+            "verification_report": VerificationReport(
+                recommendation="Changes Requested",
+                verified_findings=findings,
+                inline_findings=[],
+                counts={"blockers": 4, "inline_selected": 2},
+            ).to_dict(),
+        },
+    )
+    assert res4["inline_attempted"] == 2
+    assert res4["inline_posted"] == 2
+    assert len(state["pr_reviews"]) == 2  # job1 + job4
+
+    with pytest.raises(ValueError):
+        select_inline_findings(findings, max_inline_comments=True)  # type: ignore[arg-type]
+    store.close()
+
+
+def test_manual_rerun_gets_fresh_check_run_and_concurrent_same_job_is_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, state = _make_fake_github_transport()
+
+    def slow_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        if method == "POST" and url.endswith("/check-runs"):
+            time.sleep(0.02)
+        return transport(method, url, headers, body)
+
+    client = _make_client(monkeypatch, slow_transport)
+    store = QueueStore(tmp_path / "queue.db")
+    pub = GitHubReviewPublisher(client, store)
+
+    shared_sha = "deadbeef00001111222233334444555566667777"
+    job1, _ = store.enqueue_job(
+        "acme/widget",
+        17,
+        shared_sha,
+        payload={"installation": {"id": 999}},
+    )
+    r1 = pub.on_completed(
+        job1,
+        {"status": "completed", "summary": {"recommendation": "Approve", "blockers": 0}},
+    )
+
+    # Manual rerun on the EXACT SAME head_sha gets a new job_id -> must create a new Check Run
+    job2, _ = store.enqueue_job(
+        "acme/widget",
+        17,
+        shared_sha,
+        allow_rerun=True,
+        payload={"installation": {"id": 999}},
+    )
+    assert job2.job_id != job1.job_id
+    q2 = pub.on_queued(job2)
+    assert q2["check_run_id"] != r1["check_run_id"]
+    assert state["check_runs"][r1["check_run_id"]]["status"] == "completed"
+    assert state["check_runs"][q2["check_run_id"]]["status"] == "queued"
+
+    # Concurrent transitions on the SAME job3 create only 1 Check Run
+    job3, _ = store.enqueue_job(
+        "acme/widget",
+        18,
+        shared_sha,
+        payload={"installation": {"id": 999}},
+    )
+    results: list[dict[str, Any]] = []
+    errors: list[BaseException] = []
+
+    def run_queued() -> None:
+        try:
+            results.append(pub.on_queued(job3))
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def run_progress() -> None:
+        try:
+            results.append(pub.on_in_progress(job3))
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_queued)
+    t2 = threading.Thread(target=run_progress)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert not errors
+    assert len(results) == 2
+    assert results[0]["check_run_id"] == results[1]["check_run_id"]
+    store.close()
+
+
+def test_human_comment_spoofing_skipped_marker_fallback_and_case_id_url_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, state = _make_fake_github_transport()
+    client = _make_client(monkeypatch, transport)
+    store = QueueStore(tmp_path / "queue.db")
+    pub = GitHubReviewPublisher(
+        client,
+        store,
+        public_base_url="https://reviews.example.test",
+    )
+
+    pr_case_id, _ = store.get_or_create_pr_case("acme/widget", 17)
+    # Human user quoting the hidden marker must be ignored
+    state["issue_comments"].append(
+        {
+            "id": 901,
+            "user": {"type": "User", "login": "outsider"},
+            "body": f"Quoting <!-- anvil-review:case={pr_case_id} --> in discussion",
+        }
+    )
+    # Bot comment with the marker should be matched
+    state["issue_comments"].append(
+        {
+            "id": 902,
+            "user": {"type": "Bot", "login": "anvil-review[bot]"},
+            "body": f"<!-- anvil-review:case={pr_case_id} -->\nRound 1",
+        }
+    )
+
+    job = _make_job(store)
+    res = pub.on_completed(
+        job,
+        {
+            "round_number": 2,
+            "status": "completed",
+            "summary": {"recommendation": "Approve", "blockers": 0},
+        },
+    )
+    assert res["comment_action"] == "updated"
+    assert res["comment_id"] == 902
+    assert "Quoting" in state["issue_comments"][0]["body"]
+
+    # Secret in case_id is redacted before entering details_url; empty sanitized marker falls back to pr_case_id
+    job2 = _make_job(store, pr_number=19)
+    pr_case_19, _ = store.get_or_create_pr_case("acme/widget", 19)
+    secret_case_id = "case-ghp_SyntheticCaseSecret1234567890"
+    res2 = pub.on_completed(
+        job2,
+        {
+            "case_id": secret_case_id,
+            "round_number": 1,
+            "status": "completed",
+            "summary": {"recommendation": "Comment", "blockers": 0},
+        },
+    )
+    assert "ghp_SyntheticCaseSecret1234567890" not in str(res2["details_url"])
+    assert "REDACTED" in str(res2["details_url"])
+
+    # Empty-after-sanitization case_id ('<<<>>>') falls back cleanly to pr_case_id marker
+    job3 = _make_job(store, pr_number=20)
+    pr_case_20, _ = store.get_or_create_pr_case("acme/widget", 20)
+    res3 = pub.on_completed(
+        job3,
+        {
+            "case_id": "<<<>>>",
+            "round_number": 1,
+            "status": "completed",
+            "summary": {"recommendation": "Comment", "blockers": 0},
+        },
+    )
+    posted_20 = [c for c in state["issue_comments"] if c["id"] == res3["comment_id"]][0]
+    assert f"<!-- anvil-review:case={pr_case_20} -->" in posted_20["body"]
     store.close()
