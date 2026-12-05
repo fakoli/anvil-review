@@ -1,0 +1,1755 @@
+"""Empirical evaluation harness and stage-count ablation engine."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import tempfile
+import time
+from typing import Any
+
+from .case_store import utc_now_iso
+from .git_context import DiffContext, parse_unified_diff
+from .harnesses import HarnessError, MockHarness, ReviewHarness, get_harness
+from .pipeline import run_review_pipeline
+from .prompts import DEEP_SPECIALISTS, LIGHT_SPECIALISTS, STANDARD_SPECIALISTS
+from .verify import VALID_SEVERITIES, VALID_SIDES
+
+
+SCHEMA_VERSION = "1.0"
+
+VALID_CORPUS_SOURCES: tuple[str, ...] = (
+    "swr_bench",
+    "aacr_bench",
+    "martian",
+    "local",
+)
+
+DEFAULT_SCORED_SEVERITIES: tuple[str, ...] = ("blocker", "should_fix")
+DEFAULT_LINE_TOLERANCE = 3
+
+TARGET_PRECISION_PCT = 75
+TARGET_CLEAN_FPR_PCT = 10
+TARGET_RECALL_PCT = 50
+TARGET_STANDARD_P50_S = 360
+TARGET_LIGHT_P50_S = 180
+
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+
+
+class EvalConfigError(ValueError):
+    """Raised when an evaluation manifest, profile, or judge configuration is invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class EvalProfile:
+    """Named pipeline topology evaluated by the empirical benchmark harness."""
+
+    name: str
+    pipeline_tier: str
+    specialists: tuple[str, ...]
+    run_explorer: bool
+    description: str
+    p50_target_s: int = TARGET_STANDARD_P50_S
+
+    @property
+    def expected_llm_calls(self) -> int:
+        """Return expected LLM stage invocations per non-skipped PR."""
+        return (1 if self.run_explorer else 0) + len(self.specialists) + 1
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the profile definition."""
+        return {
+            "name": self.name,
+            "pipeline_tier": self.pipeline_tier,
+            "specialists": list(self.specialists),
+            "run_explorer": self.run_explorer,
+            "expected_llm_calls": self.expected_llm_calls,
+            "p50_target_s": self.p50_target_s,
+            "description": self.description,
+        }
+
+
+EVAL_PROFILES: dict[str, EvalProfile] = {
+    "single_pass": EvalProfile(
+        name="single_pass",
+        pipeline_tier="light",
+        specialists=(),
+        run_explorer=False,
+        p50_target_s=TARGET_LIGHT_P50_S,
+        description="Single-pass baseline (1 LLM review call + Stage 4 deterministic gate).",
+    ),
+    "light_2spec": EvalProfile(
+        name="light_2spec",
+        pipeline_tier="light",
+        specialists=LIGHT_SPECIALISTS,
+        run_explorer=False,
+        p50_target_s=TARGET_LIGHT_P50_S,
+        description="Light tier (no Explorer, 2 parallel specialists + Judge + Stage 4).",
+    ),
+    "standard_3spec": EvalProfile(
+        name="standard_3spec",
+        pipeline_tier="standard",
+        specialists=STANDARD_SPECIALISTS,
+        run_explorer=True,
+        p50_target_s=TARGET_STANDARD_P50_S,
+        description="Standard tier (Explorer + 3 non-overlapping specialists + Judge + Stage 4).",
+    ),
+    "deep_4spec": EvalProfile(
+        name="deep_4spec",
+        pipeline_tier="deep",
+        specialists=DEEP_SPECIALISTS,
+        run_explorer=True,
+        p50_target_s=TARGET_STANDARD_P50_S,
+        description="Deep tier (Explorer + 4 specialists + Judge + Stage 4).",
+    ),
+    "no_explorer_ablation": EvalProfile(
+        name="no_explorer_ablation",
+        pipeline_tier="light",
+        specialists=STANDARD_SPECIALISTS,
+        run_explorer=False,
+        p50_target_s=TARGET_STANDARD_P50_S,
+        description="Ablation profile (3 standard specialists + Judge with Stage 1 Explorer skipped).",
+    ),
+}
+
+DEFAULT_ABLATION_PROFILES: tuple[str, ...] = (
+    "single_pass",
+    "light_2spec",
+    "standard_3spec",
+    "deep_4spec",
+    "no_explorer_ablation",
+)
+
+DEFAULT_SELECTION_ORDER: tuple[str, ...] = (
+    "single_pass",
+    "light_2spec",
+    "no_explorer_ablation",
+    "standard_3spec",
+    "deep_4spec",
+)
+
+
+def get_eval_profile(name: str) -> EvalProfile:
+    """Return a named pipeline ablation profile or raise ``EvalConfigError``."""
+    key = name.strip() if isinstance(name, str) else ""
+    profile = EVAL_PROFILES.get(key)
+    if profile is None:
+        valid = ", ".join(EVAL_PROFILES)
+        raise EvalConfigError(
+            f"Unknown evaluation profile {name!r}; expected one of: {valid}"
+        )
+    return profile
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _normalize_relpath(raw_path: Any, *, field_name: str = "path") -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise EvalConfigError(f"{field_name} must be a non-empty relative path")
+    norm = raw_path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm.startswith("/") or ".." in PurePosixPath(norm).parts:
+        raise EvalConfigError(f"{field_name} must be a safe relative path, got {raw_path!r}")
+    return norm
+
+
+@dataclass(slots=True)
+class ExpectedDefect:
+    """Ground-truth defect specification for one corpus PR."""
+
+    id: str
+    path: str
+    line_start: int
+    line_end: int
+    severity: str = "should_fix"
+    description: str = ""
+    keywords: list[str] = field(default_factory=list)
+    side: str = "RIGHT"
+    category: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise EvalConfigError("ExpectedDefect.id must be a non-empty string")
+        self.id = self.id.strip()
+        self.path = _normalize_relpath(self.path, field_name="ExpectedDefect.path")
+        if not _is_strict_int(self.line_start) or not _is_strict_int(self.line_end):
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} line_start and line_end must be integers"
+            )
+        if self.line_start < 1 or self.line_end < self.line_start:
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} has invalid line range "
+                f"{self.line_start}..{self.line_end}"
+            )
+        if self.severity not in VALID_SEVERITIES:
+            valid = ", ".join(VALID_SEVERITIES)
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} has invalid severity {self.severity!r}; "
+                f"expected one of: {valid}"
+            )
+        if self.side not in VALID_SIDES:
+            valid = ", ".join(VALID_SIDES)
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} has invalid side {self.side!r}; "
+                f"expected one of: {valid}"
+            )
+        if not isinstance(self.description, str):
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} description must be a string"
+            )
+        if not isinstance(self.keywords, list) or any(
+            not isinstance(kw, str) or not kw.strip() for kw in self.keywords
+        ):
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} keywords must be a list of non-empty strings"
+            )
+        self.keywords = [kw.strip() for kw in self.keywords]
+        if self.category is not None and (
+            not isinstance(self.category, str) or not self.category.strip()
+        ):
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} category must be a non-empty string when set"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the expected defect specification."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExpectedDefect:
+        """Parse and validate an expected defect entry from JSON data."""
+        if not isinstance(data, Mapping):
+            raise EvalConfigError("ExpectedDefect entry must be an object")
+        raw_id = data.get("id") if "id" in data else data.get("defect_id")
+        if "line_start" not in data or "line_end" not in data:
+            raise EvalConfigError(
+                f"ExpectedDefect {raw_id!r} must specify both line_start and line_end"
+            )
+        raw_keywords = data.get("keywords")
+        keywords = [] if raw_keywords is None else raw_keywords
+        raw_desc = data.get("description")
+        description = "" if raw_desc is None else raw_desc
+        return cls(
+            id=raw_id,  # type: ignore[arg-type]
+            path=data.get("path"),  # type: ignore[arg-type]
+            line_start=data["line_start"],
+            line_end=data["line_end"],
+            severity=data.get("severity", "should_fix"),
+            description=description,
+            keywords=keywords,
+            side=data.get("side", "RIGHT"),
+            category=data.get("category"),
+        )
+
+
+@dataclass(slots=True)
+class EvalCase:
+    """Single defect or clean zero-defect control PR in an evaluation corpus."""
+
+    case_id: str
+    is_clean_control: bool
+    expected_defects: list[ExpectedDefect] = field(default_factory=list)
+    repo_path: str | None = None
+    base_ref: str = "main"
+    head_ref: str = "HEAD"
+    base_sha: str | None = None
+    head_sha: str | None = None
+    diff_text: str | None = None
+    fixtures: dict[str, Any] = field(default_factory=dict)
+    mock_responses: dict[str, Any] = field(default_factory=dict)
+    title: str = ""
+    ground_truth_command: str | list[str] | None = None
+    language: str | None = None
+    source: str = "local"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.case_id, str) or not self.case_id.strip():
+            raise EvalConfigError("EvalCase.case_id must be a non-empty string")
+        self.case_id = self.case_id.strip()
+        if not isinstance(self.is_clean_control, bool):
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} is_clean_control must be a boolean"
+            )
+        if not isinstance(self.expected_defects, list):
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} expected_defects must be a list"
+            )
+        seen_defect_ids: set[str] = set()
+        for defect in self.expected_defects:
+            if not isinstance(defect, ExpectedDefect):
+                raise EvalConfigError(
+                    f"EvalCase {self.case_id!r} expected_defects must contain ExpectedDefect items"
+                )
+            if defect.id in seen_defect_ids:
+                raise EvalConfigError(
+                    f"EvalCase {self.case_id!r} has duplicate expected defect id {defect.id!r}"
+                )
+            seen_defect_ids.add(defect.id)
+
+        if self.is_clean_control and self.expected_defects:
+            raise EvalConfigError(
+                f"Clean control case {self.case_id!r} must have empty expected_defects"
+            )
+        if not self.is_clean_control and not self.expected_defects:
+            raise EvalConfigError(
+                f"Defect case {self.case_id!r} must declare at least one expected defect"
+            )
+
+        if self.repo_path is not None and (
+            not isinstance(self.repo_path, str) or not self.repo_path.strip()
+        ):
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} repo_path must be a non-empty string when set"
+            )
+        if not isinstance(self.base_ref, str) or not self.base_ref.strip():
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} base_ref must be a non-empty string"
+            )
+        if not isinstance(self.head_ref, str) or not self.head_ref.strip():
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} head_ref must be a non-empty string"
+            )
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} source must be a non-empty string"
+            )
+        self.source = self.source.strip()
+        if self.ground_truth_command is not None:
+            if isinstance(self.ground_truth_command, str):
+                if not self.ground_truth_command.strip():
+                    raise EvalConfigError(
+                        f"EvalCase {self.case_id!r} ground_truth_command cannot be empty"
+                    )
+            elif isinstance(self.ground_truth_command, list):
+                if not self.ground_truth_command or any(
+                    not isinstance(arg, str) or not arg for arg in self.ground_truth_command
+                ):
+                    raise EvalConfigError(
+                        f"EvalCase {self.case_id!r} ground_truth_command list must contain non-empty strings"
+                    )
+            else:
+                raise EvalConfigError(
+                    f"EvalCase {self.case_id!r} ground_truth_command must be a string or string list"
+                )
+        if not isinstance(self.fixtures, dict):
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} fixtures must be a mapping"
+            )
+        if not isinstance(self.mock_responses, dict):
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} mock_responses must be a mapping"
+            )
+        if not isinstance(self.metadata, dict):
+            raise EvalConfigError(
+                f"EvalCase {self.case_id!r} metadata must be a mapping"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the evaluation case."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EvalCase:
+        """Parse and validate an evaluation case from JSON data."""
+        if not isinstance(data, Mapping):
+            raise EvalConfigError("EvalCase entry must be an object")
+        raw_case_id = data.get("case_id") if "case_id" in data else data.get("id")
+        if "is_clean_control" not in data:
+            raise EvalConfigError(
+                f"EvalCase {raw_case_id!r} must specify is_clean_control"
+            )
+        raw_defects = data.get("expected_defects", [])
+        if not isinstance(raw_defects, list):
+            raise EvalConfigError(
+                f"EvalCase {raw_case_id!r} expected_defects must be a list"
+            )
+        defects = [ExpectedDefect.from_dict(item) for item in raw_defects]
+        return cls(
+            case_id=raw_case_id,  # type: ignore[arg-type]
+            is_clean_control=data["is_clean_control"],
+            expected_defects=defects,
+            repo_path=data.get("repo_path"),
+            base_ref=str(data.get("base_ref") or "main"),
+            head_ref=str(data.get("head_ref") or "HEAD"),
+            base_sha=str(data["base_sha"]) if data.get("base_sha") is not None else None,
+            head_sha=str(data["head_sha"]) if data.get("head_sha") is not None else None,
+            diff_text=data.get("diff_text"),
+            fixtures=dict(data.get("fixtures") or {}),
+            mock_responses=dict(data.get("mock_responses") or {}),
+            title=str(data.get("title") or ""),
+            ground_truth_command=data.get("ground_truth_command"),
+            language=(
+                str(data["language"]) if data.get("language") is not None else None
+            ),
+            source=data.get("source", "local"),
+            metadata=dict(data.get("metadata") or {}),
+        )
+
+
+def _canonical_case_payload(case: EvalCase) -> dict[str, Any]:
+    return {
+        "case_id": case.case_id,
+        "is_clean_control": case.is_clean_control,
+        "expected_defects": [d.to_dict() for d in case.expected_defects],
+        "repo_path": case.repo_path,
+        "base_ref": case.base_ref,
+        "head_ref": case.head_ref,
+        "base_sha": case.base_sha,
+        "head_sha": case.head_sha,
+        "diff_text": case.diff_text,
+        "fixtures": case.fixtures,
+        "title": case.title,
+        "ground_truth_command": case.ground_truth_command,
+        "language": case.language,
+        "source": case.source,
+    }
+
+
+def compute_corpus_digest(
+    corpus_id: str,
+    version: str,
+    cases: Sequence[EvalCase],
+) -> str:
+    """Compute a deterministic SHA-256 hex digest over normalized corpus metadata and cases."""
+    payload = {
+        "corpus_id": corpus_id,
+        "version": version,
+        "cases": [_canonical_case_payload(case) for case in cases],
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(slots=True)
+class CorpusManifest:
+    """Frozen evaluation corpus manifest combining defect and clean-control PRs."""
+
+    corpus_id: str
+    version: str
+    cases: list[EvalCase]
+    corpus_digest: str = ""
+    schema_version: str = SCHEMA_VERSION
+    description: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    base_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.corpus_id, str) or not self.corpus_id.strip():
+            raise EvalConfigError("CorpusManifest.corpus_id must be a non-empty string")
+        self.corpus_id = self.corpus_id.strip()
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise EvalConfigError("CorpusManifest.version must be a non-empty string")
+        self.version = self.version.strip()
+        if not isinstance(self.cases, list) or not self.cases:
+            raise EvalConfigError("CorpusManifest.cases must be a non-empty list")
+
+        seen_ids: set[str] = set()
+        for case in self.cases:
+            if not isinstance(case, EvalCase):
+                raise EvalConfigError("CorpusManifest.cases must contain EvalCase items")
+            if case.case_id in seen_ids:
+                raise EvalConfigError(
+                    f"Duplicate case_id {case.case_id!r} in corpus {self.corpus_id!r}"
+                )
+            seen_ids.add(case.case_id)
+
+        computed = compute_corpus_digest(self.corpus_id, self.version, self.cases)
+        if self.corpus_digest:
+            if self.corpus_digest != computed:
+                raise EvalConfigError(
+                    f"CorpusManifest {self.corpus_id!r} corpus_digest mismatch: "
+                    f"expected {computed}, got {self.corpus_digest}"
+                )
+        else:
+            self.corpus_digest = computed
+
+    @property
+    def defect_pr_count(self) -> int:
+        """Number of defect-bearing PR cases in the corpus."""
+        return sum(1 for case in self.cases if not case.is_clean_control)
+
+    @property
+    def clean_control_count(self) -> int:
+        """Number of clean zero-defect control PR cases in the corpus."""
+        return sum(1 for case in self.cases if case.is_clean_control)
+
+    @property
+    def total_expected_defects(self) -> int:
+        """Total number of expected defects across all corpus cases."""
+        return sum(len(case.expected_defects) for case in self.cases)
+
+    def summary_dict(self) -> dict[str, Any]:
+        """Return the receipt ``corpus`` metadata summary."""
+        return {
+            "corpus_id": self.corpus_id,
+            "version": self.version,
+            "digest": self.corpus_digest,
+            "total_cases": len(self.cases),
+            "defect_pr_count": self.defect_pr_count,
+            "clean_control_count": self.clean_control_count,
+            "total_expected_defects": self.total_expected_defects,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the manifest to a JSON-compatible dict."""
+        return {
+            "schema_version": self.schema_version,
+            "corpus_id": self.corpus_id,
+            "version": self.version,
+            "corpus_digest": self.corpus_digest,
+            "description": self.description,
+            "metadata": dict(self.metadata),
+            "cases": [case.to_dict() for case in self.cases],
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        base_dir: Path | None = None,
+    ) -> CorpusManifest:
+        """Parse and validate a CorpusManifest from JSON data."""
+        if not isinstance(data, Mapping):
+            raise EvalConfigError("Corpus manifest must be a JSON object")
+        raw_cases = data.get("cases")
+        if not isinstance(raw_cases, list) or not raw_cases:
+            raise EvalConfigError("Corpus manifest must define a non-empty cases list")
+        cases = [EvalCase.from_dict(item) for item in raw_cases]
+        raw_digest = data.get("corpus_digest")
+        digest = raw_digest.strip() if isinstance(raw_digest, str) else ""
+        return cls(
+            corpus_id=data.get("corpus_id"),  # type: ignore[arg-type]
+            version=str(data.get("version") or "1.0"),
+            cases=cases,
+            corpus_digest=digest,
+            schema_version=str(data.get("schema_version") or SCHEMA_VERSION),
+            description=str(data.get("description") or ""),
+            metadata=dict(data.get("metadata") or {}),
+            base_dir=base_dir,
+        )
+
+
+def load_corpus_manifest(path: str | Path) -> CorpusManifest:
+    """Load, validate, and digest a frozen JSON evaluation corpus manifest."""
+    manifest_path = Path(path).resolve()
+    if not manifest_path.is_file():
+        raise EvalConfigError(f"Corpus manifest not found: {manifest_path}")
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EvalConfigError(
+            f"Failed to parse corpus manifest {manifest_path}: {exc}"
+        ) from exc
+    return CorpusManifest.from_dict(payload, base_dir=manifest_path.parent)
+
+
+def _norm_opt_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip().lower()
+    return stripped or None
+
+
+def validate_judge_independence(
+    *,
+    review_harness: str,
+    review_model: str | None = None,
+    stage_harnesses: Mapping[str, str] | None = None,
+    stage_models: Mapping[str, str | None] | None = None,
+    judge_harness: str | None = None,
+    judge_model: str | None = None,
+    independent_judge: bool = True,
+    uses_llm_judge: bool | None = None,
+) -> None:
+    """Enforce non-self evaluation judging when ``independent_judge=True``.
+
+    When an LLM scorer (``judge_harness`` or ``uses_llm_judge=True``) is used,
+    rejects any configuration where ``judge_harness`` matches the default review
+    harness or any entry in ``stage_harnesses`` (including Stage 3
+    ``verifier_judge``), or where an explicit ``judge_model`` matches an
+    evaluated model. Deterministic/executable-only evaluation with
+    ``judge_harness=None`` is permitted.
+    """
+    if not independent_judge:
+        return
+
+    norm_judge_harness = _norm_opt_str(judge_harness)
+    norm_judge_model = _norm_opt_str(judge_model)
+
+    if norm_judge_harness is None:
+        if uses_llm_judge:
+            raise EvalConfigError(
+                "independent_judge=True requires a non-empty judge_harness when an LLM scorer is enabled"
+            )
+        return
+
+    norm_review_harness = _norm_opt_str(review_harness)
+    if norm_review_harness is None:
+        raise EvalConfigError("review_harness must be a non-empty string")
+    norm_review_model = _norm_opt_str(review_model)
+
+    evaluated_pairs: list[tuple[str, str, str | None]] = [
+        ("default", norm_review_harness, norm_review_model)
+    ]
+    for stage_name, stage_h in (stage_harnesses or {}).items():
+        norm_stage_h = _norm_opt_str(stage_h)
+        if not norm_stage_h:
+            continue
+        stage_m = (
+            _norm_opt_str(stage_models.get(stage_name))
+            if stage_models is not None and stage_name in stage_models
+            else norm_review_model
+        )
+        evaluated_pairs.append((f"stage:{stage_name}", norm_stage_h, stage_m))
+
+    for source_label, eval_harness, eval_model in evaluated_pairs:
+        if norm_judge_harness == eval_harness:
+            raise EvalConfigError(
+                "Self-judging configuration rejected when independent_judge=True: "
+                f"judge_harness={judge_harness!r} matches evaluated {source_label} "
+                f"harness={eval_harness!r} (judge_model={judge_model!r}, "
+                f"evaluated_model={eval_model!r})"
+            )
+        if (
+            norm_judge_model is not None
+            and eval_model is not None
+            and norm_judge_model == eval_model
+        ):
+            raise EvalConfigError(
+                "Self-judging configuration rejected when independent_judge=True: "
+                f"judge_model={judge_model!r} matches evaluated {source_label} "
+                f"model={eval_model!r}"
+            )
+
+
+@dataclass(slots=True)
+class CaseMatchResult:
+    """Deterministic 1-to-1 matching outcome for one evaluation case."""
+
+    tp: int
+    fp: int
+    fn: int
+    matched_pairs: list[tuple[int, str]]
+    missed_defect_ids: list[str]
+    unmatched_finding_indices: list[int]
+
+
+def _extract_tokens(text: str) -> set[str]:
+    return set(_WORD_RE.findall(text.lower()))
+
+
+def _finding_text(finding: Mapping[str, Any]) -> str:
+    parts = [
+        str(finding.get("title", "")),
+        str(finding.get("category", "")),
+        str(finding.get("evidence", "")),
+        str(finding.get("why_it_matters", "")),
+        str(finding.get("suggested_fix", "")),
+    ]
+    return " ".join(parts).lower()
+
+
+def _keyword_hits(finding: Mapping[str, Any], defect: ExpectedDefect) -> int:
+    if not defect.keywords:
+        return 0
+    haystack = _finding_text(finding)
+    tokens = _extract_tokens(haystack)
+    hits = 0
+    for kw in defect.keywords:
+        kw_lower = kw.lower()
+        if kw_lower in haystack or kw_lower in tokens:
+            hits += 1
+    return hits
+
+
+def _line_distance(
+    p_start: int,
+    p_end: int,
+    d_start: int,
+    d_end: int,
+) -> int:
+    if p_start <= d_end and d_start <= p_end:
+        return 0
+    if p_end < d_start:
+        return d_start - p_end
+    return p_start - d_end
+
+
+def _default_finding_matches(
+    finding: Mapping[str, Any],
+    defect: ExpectedDefect,
+    *,
+    line_tolerance: int,
+    require_keywords: bool,
+) -> tuple[bool, int, int]:
+    raw_path = finding.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False, 0, 0
+    try:
+        pred_path = _normalize_relpath(raw_path, field_name="finding.path")
+    except EvalConfigError:
+        return False, 0, 0
+    if pred_path != defect.path:
+        return False, 0, 0
+
+    pred_side = str(finding.get("side") or "RIGHT")
+    if defect.side and pred_side != defect.side:
+        return False, 0, 0
+
+    p_start = finding.get("line_start")
+    p_end = finding.get("line_end", p_start)
+    if not _is_strict_int(p_start) or not _is_strict_int(p_end) or p_start < 1 or p_end < p_start:
+        return False, 0, 0
+
+    dist = _line_distance(p_start, p_end, defect.line_start, defect.line_end)
+    if dist > line_tolerance:
+        return False, 0, 0
+
+    hits = _keyword_hits(finding, defect)
+    if require_keywords and defect.keywords and hits == 0:
+        return False, 0, 0
+    return True, dist, hits
+
+
+DefectMatcher = Callable[[EvalCase, Mapping[str, Any], ExpectedDefect], bool]
+
+
+def match_case_findings(
+    predicted: Sequence[Mapping[str, Any]],
+    expected: Sequence[ExpectedDefect],
+    *,
+    line_tolerance: int = DEFAULT_LINE_TOLERANCE,
+    require_keywords: bool = False,
+    defect_matcher: DefectMatcher | None = None,
+    case: EvalCase | None = None,
+) -> CaseMatchResult:
+    """Perform deterministic 1-to-1 maximum-cardinality bipartite matching."""
+    if line_tolerance < 0:
+        raise EvalConfigError("line_tolerance must be non-negative")
+
+    num_pred = len(predicted)
+    num_exp = len(expected)
+    if num_pred == 0 or num_exp == 0:
+        return CaseMatchResult(
+            tp=0,
+            fp=num_pred,
+            fn=num_exp,
+            matched_pairs=[],
+            missed_defect_ids=[d.id for d in expected],
+            unmatched_finding_indices=list(range(num_pred)),
+        )
+
+    adj: list[list[tuple[int, int, int]]] = [[] for _ in range(num_pred)]
+    for p_idx, finding in enumerate(predicted):
+        candidates: list[tuple[int, int, int]] = []
+        for e_idx, defect in enumerate(expected):
+            if defect_matcher is not None:
+                if case is None:
+                    raise EvalConfigError(
+                        "case must be provided when defect_matcher is used"
+                    )
+                matched = bool(defect_matcher(case, finding, defect))
+                if not matched:
+                    continue
+                p_start = finding.get("line_start")
+                p_end = finding.get("line_end", p_start)
+                dist = (
+                    _line_distance(p_start, p_end, defect.line_start, defect.line_end)
+                    if _is_strict_int(p_start) and _is_strict_int(p_end)
+                    else 0
+                )
+                hits = _keyword_hits(finding, defect)
+            else:
+                matched, dist, hits = _default_finding_matches(
+                    finding,
+                    defect,
+                    line_tolerance=line_tolerance,
+                    require_keywords=require_keywords,
+                )
+                if not matched:
+                    continue
+            candidates.append((dist, -hits, e_idx))
+        candidates.sort()
+        adj[p_idx] = candidates
+
+    # Maximum-cardinality bipartite matching (Kuhn's algorithm) ordered by best-fit edges.
+    match_exp_to_pred: list[int] = [-1] * num_exp
+    pred_order = sorted(
+        range(num_pred),
+        key=lambda idx: (
+            adj[idx][0] if adj[idx] else (1_000_000, 0, 1_000_000),
+            idx,
+        ),
+    )
+
+    def _augment(p_idx: int, seen: list[bool]) -> bool:
+        for _, _, e_idx in adj[p_idx]:
+            if seen[e_idx]:
+                continue
+            seen[e_idx] = True
+            if match_exp_to_pred[e_idx] == -1 or _augment(
+                match_exp_to_pred[e_idx], seen
+            ):
+                match_exp_to_pred[e_idx] = p_idx
+                return True
+        return False
+
+    for p_idx in pred_order:
+        if adj[p_idx]:
+            _augment(p_idx, [False] * num_exp)
+
+    matched_pred_indices: set[int] = set()
+    matched_pairs: list[tuple[int, str]] = []
+    missed_defect_ids: list[str] = []
+    for e_idx, defect in enumerate(expected):
+        p_idx = match_exp_to_pred[e_idx]
+        if p_idx == -1:
+            missed_defect_ids.append(defect.id)
+        else:
+            matched_pred_indices.add(p_idx)
+            matched_pairs.append((p_idx, defect.id))
+
+    unmatched_finding_indices = [
+        idx for idx in range(num_pred) if idx not in matched_pred_indices
+    ]
+    tp = len(matched_pairs)
+    fp = len(unmatched_finding_indices)
+    fn = len(missed_defect_ids)
+    return CaseMatchResult(
+        tp=tp,
+        fp=fp,
+        fn=fn,
+        matched_pairs=sorted(matched_pairs),
+        missed_defect_ids=missed_defect_ids,
+        unmatched_finding_indices=unmatched_finding_indices,
+    )
+
+
+def compute_latency_percentiles(latencies: Sequence[float]) -> tuple[int, int]:
+    """Return integer ``(p50_latency_s, p95_latency_s)`` using nearest-rank quantiles."""
+    if not latencies:
+        return 0, 0
+    ordered = sorted(max(0.0, float(val)) for val in latencies)
+    n = len(ordered)
+    p50_idx = max(0, min(n - 1, math.ceil(0.50 * n) - 1))
+    p95_idx = max(0, min(n - 1, math.ceil(0.95 * n) - 1))
+    return int(round(ordered[p50_idx])), int(round(ordered[p95_idx]))
+
+
+def _round_pct(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        return 0
+    return int(round((100 * numerator) / denominator))
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _write_repo_files(repo: Path, files: Mapping[str, str]) -> None:
+    for rel, content in files.items():
+        norm = _normalize_relpath(rel, field_name="fixture file path")
+        target = (repo / norm).resolve()
+        if not target.is_relative_to(repo.resolve()):
+            raise EvalConfigError(f"Fixture file escapes repo root: {rel!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+
+
+def _materialize_fixture_repo(
+    case: EvalCase,
+    scratch_root: Path,
+) -> tuple[Path, str, str, DiffContext | None]:
+    repo = scratch_root / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Anvil Eval")
+    _git(repo, "config", "user.email", "eval@example.invalid")
+
+    fixtures = case.fixtures
+    base_files = fixtures.get("base_files")
+    head_files = fixtures.get("head_files")
+    if head_files is None and "files" in fixtures:
+        head_files = fixtures["files"]
+
+    if isinstance(base_files, Mapping) and base_files:
+        _write_repo_files(repo, base_files)
+    else:
+        (repo / ".gitkeep").write_text("", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    if isinstance(head_files, Mapping) and head_files:
+        _write_repo_files(repo, head_files)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "--allow-empty", "-m", "head")
+    elif case.diff_text:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "apply", "--index", "-"],
+            input=case.diff_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            _git(repo, "commit", "--allow-empty", "-m", "head")
+        else:
+            _git(repo, "commit", "--allow-empty", "-m", "head")
+    else:
+        _git(repo, "commit", "--allow-empty", "-m", "head")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    diff_ctx: DiffContext | None = None
+    if case.diff_text and not (isinstance(head_files, Mapping) and head_files):
+        file_diffs = parse_unified_diff(case.diff_text)
+        changed = [fd.path for fd in file_diffs]
+        diff_ctx = DiffContext(
+            repo=str(repo),
+            base_ref=case.base_ref,
+            head_ref=case.head_ref,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            changed_files=changed,
+            diff_stat="",
+            commit_log="",
+            diff_text=case.diff_text,
+            merge_base_sha=base_sha,
+            file_diffs=file_diffs,
+        )
+    return repo, base_sha, head_sha, diff_ctx
+
+
+def _resolve_case_repo(
+    case: EvalCase,
+    *,
+    base_dir: Path | None,
+    scratch_root: Path,
+) -> tuple[Path, str, str, DiffContext | None]:
+    if case.repo_path:
+        raw = Path(case.repo_path)
+        if not raw.is_absolute() and base_dir is not None:
+            candidate = (base_dir / raw).resolve()
+            if candidate.exists():
+                raw = candidate
+            else:
+                raw = raw.resolve()
+        else:
+            raw = raw.resolve()
+        if not raw.exists():
+            raise EvalConfigError(
+                f"EvalCase {case.case_id!r} repo_path does not exist: {raw}"
+            )
+        base_ref = case.base_sha or case.base_ref
+        head_ref = case.head_sha or case.head_ref
+        return raw, base_ref, head_ref, None
+
+    if case.fixtures or case.diff_text:
+        return _materialize_fixture_repo(case, scratch_root)
+
+    raise EvalConfigError(
+        f"EvalCase {case.case_id!r} requires repo_path, fixtures, or diff_text when running without review_runner"
+    )
+
+
+def _detect_stage_from_prompt(system_prompt: str) -> str:
+    lower = system_prompt.lower()
+    if "stage 1 (codebase explorer)" in lower:
+        return "explorer"
+    if "stage 3 (skeptical verification judge)" in lower:
+        return "verifier_judge"
+    for stage_key in (
+        "correctness_invariants",
+        "contracts_hygiene",
+        "simplicity_scope",
+        "contracts_simplicity",
+        "value_charter",
+        "subtraction",
+        "contracts_gates",
+        "code_correctness",
+    ):
+        if stage_key.replace("_", " ") in lower:
+            return stage_key
+    return "specialist"
+
+
+def _build_case_mock_harness(case: EvalCase, profile: EvalProfile) -> MockHarness:
+    responses = case.mock_responses
+    profile_bucket = responses.get(profile.name)
+    active_map: Mapping[str, Any] = (
+        profile_bucket if isinstance(profile_bucket, Mapping) else responses
+    )
+
+    def _responder(system_prompt: str, user_prompt: str) -> str:
+        _ = user_prompt
+        stage = _detect_stage_from_prompt(system_prompt)
+        payload = active_map.get(stage)
+        if payload is None and stage != "verifier_judge":
+            payload = active_map.get("specialist")
+        if isinstance(payload, Mapping):
+            return json.dumps(payload)
+        if isinstance(payload, str):
+            return payload
+        if stage == "verifier_judge":
+            return json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "recommendation": "Approve",
+                    "summary_markdown": "No defects verified.",
+                    "findings": [],
+                    "dropped_findings": [],
+                }
+            )
+        return "### Findings\nNo verified issues found in this stage.\n"
+
+    return MockHarness(responder=_responder)
+
+
+def _extract_scored_findings(
+    result: Mapping[str, Any],
+    *,
+    scored_severities: frozenset[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    vreport = result.get("verification_report")
+    summary = result.get("summary")
+    summary_map = summary if isinstance(summary, Mapping) else {}
+
+    if isinstance(vreport, Mapping):
+        raw_findings = vreport.get("verified_findings", [])
+        dropped_judge_items = vreport.get("dropped_judge", [])
+        dropped_det_items = vreport.get("dropped_deterministic", [])
+        suppressed_items = vreport.get("suppressed_findings", [])
+        counts_map = vreport.get("counts")
+        counts = counts_map if isinstance(counts_map, Mapping) else {}
+
+        dropped_judge = int(
+            vreport.get(
+                "dropped_judge_count",
+                len(dropped_judge_items)
+                if isinstance(dropped_judge_items, Sequence)
+                else counts.get("dropped_judge", 0),
+            )
+        )
+        dropped_det = (
+            len(dropped_det_items)
+            if isinstance(dropped_det_items, Sequence)
+            else int(counts.get("dropped_deterministic", 0))
+        )
+        suppressed = (
+            len(suppressed_items)
+            if isinstance(suppressed_items, Sequence)
+            else int(counts.get("suppressed", 0))
+        )
+        by_reason: dict[str, int] = {}
+        if isinstance(dropped_det_items, Sequence):
+            for item in dropped_det_items:
+                if isinstance(item, Mapping):
+                    reason = str(item.get("reason") or "unknown")
+                    by_reason[reason] = by_reason.get(reason, 0) + 1
+    else:
+        raw_findings = result.get("findings", [])
+        dropped_judge = int(summary_map.get("dropped_judge", 0))
+        dropped_det = int(summary_map.get("dropped_deterministic", 0))
+        suppressed = int(summary_map.get("suppressed", 0))
+        by_reason = {}
+
+    predicted: list[dict[str, Any]] = []
+    if isinstance(raw_findings, Sequence):
+        for item in raw_findings:
+            if not isinstance(item, Mapping):
+                continue
+            sev = str(item.get("severity") or "")
+            if sev in scored_severities:
+                predicted.append(dict(item))
+
+    dropped_info = {
+        "dropped_judge": dropped_judge,
+        "dropped_deterministic": dropped_det,
+        "dropped_deterministic_by_reason": dict(sorted(by_reason.items())),
+        "suppressed": suppressed,
+        "total_dropped": dropped_judge + dropped_det,
+    }
+    return predicted, dropped_info
+
+
+def _extract_case_latency_s(
+    result: Mapping[str, Any],
+    *,
+    wall_elapsed_s: float,
+    case_dir: Path | None,
+) -> float:
+    for key in ("duration_s", "latency_s"):
+        if key in result and isinstance(result[key], (int, float)):
+            return max(0.0, float(result[key]))
+
+    stage_critical_s = 0.0
+    if case_dir is not None:
+        round_num = result.get("round_number", 1)
+        round_path = case_dir / "rounds" / f"round_{round_num}.json"
+        if round_path.is_file():
+            try:
+                round_data = json.loads(round_path.read_text(encoding="utf-8"))
+                stages = round_data.get("stages") or {}
+                if isinstance(stages, Mapping):
+                    exp_s = float((stages.get("explorer") or {}).get("duration_s", 0.0))
+                    judge_s = float(
+                        (stages.get("verifier_judge") or {}).get("duration_s", 0.0)
+                    )
+                    spec_durs = [
+                        float(art.get("duration_s", 0.0))
+                        for name, art in stages.items()
+                        if name not in {"explorer", "verifier_judge"}
+                        and isinstance(art, Mapping)
+                    ]
+                    spec_s = max(spec_durs) if spec_durs else 0.0
+                    stage_critical_s = exp_s + spec_s + judge_s
+            except (OSError, ValueError, TypeError):
+                stage_critical_s = 0.0
+    return max(0.0, wall_elapsed_s, stage_critical_s)
+
+
+def _extract_stage_calls(result: Mapping[str, Any], profile: EvalProfile) -> int:
+    if "stage_calls" in result and _is_strict_int(result["stage_calls"]):
+        return int(result["stage_calls"])
+    stages = result.get("stages")
+    if isinstance(stages, Mapping) and stages:
+        return len(stages)
+    status = str(result.get("status") or "completed")
+    if status == "skipped":
+        return 0
+    return profile.expected_llm_calls
+
+
+def _collect_harness_versions(
+    *,
+    review_harness: str,
+    stage_harnesses: Mapping[str, str] | None,
+    judge_harness: str | None,
+    probe_versions: bool,
+    explicit_versions: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if explicit_versions is not None:
+        return dict(explicit_versions)
+    names: list[str] = [review_harness]
+    for h in (stage_harnesses or {}).values():
+        if h not in names:
+            names.append(h)
+    if judge_harness and judge_harness not in names:
+        names.append(judge_harness)
+
+    versions: dict[str, Any] = {}
+    for name in names:
+        if name == "mock":
+            versions[name] = {
+                "version": "mock-v1",
+                "available": True,
+                "confinement_mode": "in-memory",
+            }
+            continue
+        if not probe_versions:
+            versions[name] = {
+                "version": None,
+                "available": None,
+                "confinement_mode": None,
+            }
+            continue
+        try:
+            info = get_harness(name).probe()
+            versions[name] = {
+                "version": info.get("version"),
+                "available": info.get("available"),
+                "confinement_mode": info.get("confinement_mode"),
+            }
+        except HarnessError as exc:
+            versions[name] = {
+                "version": None,
+                "available": False,
+                "error": str(exc),
+            }
+    return versions
+
+
+def _resolve_status(
+    *,
+    status: str | None,
+    review_harness: str,
+    stage_harnesses: Mapping[str, str] | None,
+    uses_review_runner: bool,
+) -> str:
+    if status is not None:
+        cleaned = status.strip()
+        if not cleaned:
+            raise EvalConfigError("status must be a non-empty string")
+        return cleaned
+    if uses_review_runner or review_harness == "mock":
+        return "mock"
+    if any(val == "mock" for val in (stage_harnesses or {}).values()):
+        return "mock"
+    return "measured"
+
+
+ReviewRunner = Callable[[EvalCase, EvalProfile], Mapping[str, Any]]
+HarnessFactory = Callable[[EvalCase, EvalProfile], ReviewHarness | dict[str, ReviewHarness]]
+
+
+def run_evaluation(
+    manifest: CorpusManifest | str | Path,
+    *,
+    profile: str | EvalProfile = "standard_3spec",
+    review_harness: str = "claude",
+    review_model: str | None = None,
+    effort: str | None = None,
+    stage_harnesses: Mapping[str, str] | None = None,
+    stage_models: Mapping[str, str | None] | None = None,
+    judge_harness: str | None = None,
+    judge_model: str | None = None,
+    independent_judge: bool = True,
+    uses_llm_judge: bool | None = None,
+    scored_severities: Sequence[str] = DEFAULT_SCORED_SEVERITIES,
+    line_tolerance: int = DEFAULT_LINE_TOLERANCE,
+    require_keywords: bool = False,
+    defect_matcher: DefectMatcher | None = None,
+    review_runner: ReviewRunner | None = None,
+    harness_factory: HarnessFactory | None = None,
+    harness_instances: Mapping[str, ReviewHarness] | None = None,
+    out_dir: str | Path | None = None,
+    sandbox_backend: str = "local",
+    timeout_s: int = 300,
+    max_workers: int = 4,
+    status: str | None = None,
+    probe_versions: bool | None = None,
+    harness_versions: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate one named pipeline profile over a frozen corpus manifest."""
+    resolved_manifest = (
+        load_corpus_manifest(manifest)
+        if isinstance(manifest, (str, Path))
+        else manifest
+    )
+    resolved_profile = (
+        get_eval_profile(profile) if isinstance(profile, str) else profile
+    )
+
+    sev_set = frozenset(scored_severities)
+    if not sev_set or not (sev_set <= set(VALID_SEVERITIES)):
+        valid = ", ".join(VALID_SEVERITIES)
+        raise EvalConfigError(
+            f"scored_severities must be a non-empty subset of: {valid}"
+        )
+
+    validate_judge_independence(
+        review_harness=review_harness,
+        review_model=review_model,
+        stage_harnesses=stage_harnesses,
+        stage_models=stage_models,
+        judge_harness=judge_harness,
+        judge_model=judge_model,
+        independent_judge=independent_judge,
+        uses_llm_judge=uses_llm_judge,
+    )
+
+    effective_status = _resolve_status(
+        status=status,
+        review_harness=review_harness,
+        stage_harnesses=stage_harnesses,
+        uses_review_runner=review_runner is not None,
+    )
+    should_probe = (
+        probe_versions
+        if probe_versions is not None
+        else (effective_status == "measured" and harness_factory is None and harness_instances is None)
+    )
+    versions = _collect_harness_versions(
+        review_harness=review_harness,
+        stage_harnesses=stage_harnesses,
+        judge_harness=judge_harness,
+        probe_versions=should_probe,
+        explicit_versions=harness_versions,
+    )
+
+    total_tp = 0
+    total_fp = 0
+    total_fn = 0
+    clean_fp_prs = 0
+    clean_fp_findings = 0
+    failed_cases = 0
+    skipped_cases = 0
+    total_stage_calls = 0
+    dropped_judge_total = 0
+    dropped_det_total = 0
+    suppressed_total = 0
+    dropped_det_reasons: dict[str, int] = {}
+    latencies: list[float] = []
+    case_outcomes: list[dict[str, Any]] = []
+
+    overrides = dict(stage_harnesses or {})
+    base_instances = dict(harness_instances or {})
+
+    with tempfile.TemporaryDirectory(prefix="anvil-review-eval-") as tmp_root_str:
+        tmp_root = Path(tmp_root_str)
+        eval_out_root = (
+            Path(out_dir).resolve() / resolved_profile.name
+            if out_dir is not None
+            else tmp_root / "cases" / resolved_profile.name
+        )
+
+        for case in resolved_manifest.cases:
+            case_dir: Path | None = None
+            started = time.monotonic()
+            if review_runner is not None:
+                raw_result = dict(review_runner(case, resolved_profile))
+            else:
+                case_scratch = tmp_root / "repos" / case.case_id
+                repo_path, base_ref, head_ref, diff_ctx = _resolve_case_repo(
+                    case,
+                    base_dir=resolved_manifest.base_dir,
+                    scratch_root=case_scratch,
+                )
+                case_dir = eval_out_root / case.case_id
+                case_instances = dict(base_instances)
+                if harness_factory is not None:
+                    built = harness_factory(case, resolved_profile)
+                    if isinstance(built, ReviewHarness):
+                        case_instances[built.name] = built
+                    elif isinstance(built, Mapping):
+                        case_instances.update(built)
+                    else:
+                        raise EvalConfigError(
+                            "harness_factory must return a ReviewHarness or dict[str, ReviewHarness]"
+                        )
+                elif review_harness == "mock" and "mock" not in case_instances:
+                    case_instances["mock"] = _build_case_mock_harness(
+                        case, resolved_profile
+                    )
+
+                raw_result = run_review_pipeline(
+                    repo=repo_path,
+                    base_ref=base_ref,
+                    head_ref=head_ref,
+                    out_dir=case_dir,
+                    harness_name=review_harness,
+                    stage_harnesses=overrides,
+                    model=review_model,
+                    effort=effort,
+                    title=case.title or case.case_id,
+                    timeout_s=timeout_s,
+                    max_workers=max_workers,
+                    specialists=resolved_profile.specialists,
+                    harness_instances=case_instances or None,
+                    tier=resolved_profile.pipeline_tier,
+                    sandbox_backend=sandbox_backend,
+                    diff_ctx=diff_ctx,
+                )
+            wall_elapsed = time.monotonic() - started
+            case_latency_s = _extract_case_latency_s(
+                raw_result,
+                wall_elapsed_s=wall_elapsed,
+                case_dir=case_dir,
+            )
+            latencies.append(case_latency_s)
+
+            case_status = str(raw_result.get("status") or "completed")
+            if case_status == "failed":
+                failed_cases += 1
+            elif case_status == "skipped":
+                skipped_cases += 1
+
+            stage_calls = _extract_stage_calls(raw_result, resolved_profile)
+            total_stage_calls += stage_calls
+
+            predicted, dropped_info = _extract_scored_findings(
+                raw_result, scored_severities=sev_set
+            )
+            dropped_judge_total += dropped_info["dropped_judge"]
+            dropped_det_total += dropped_info["dropped_deterministic"]
+            suppressed_total += dropped_info["suppressed"]
+            for reason, count in dropped_info[
+                "dropped_deterministic_by_reason"
+            ].items():
+                dropped_det_reasons[reason] = (
+                    dropped_det_reasons.get(reason, 0) + count
+                )
+
+            match_res = match_case_findings(
+                predicted,
+                case.expected_defects,
+                line_tolerance=line_tolerance,
+                require_keywords=require_keywords,
+                defect_matcher=defect_matcher,
+                case=case,
+            )
+            total_tp += match_res.tp
+            total_fp += match_res.fp
+            total_fn += match_res.fn
+
+            fp_on_clean = case.is_clean_control and len(predicted) > 0
+            if fp_on_clean:
+                clean_fp_prs += 1
+                clean_fp_findings += len(predicted)
+
+            case_outcomes.append(
+                {
+                    "case_id": case.case_id,
+                    "is_clean_control": case.is_clean_control,
+                    "status": case_status,
+                    "tp": match_res.tp,
+                    "fp": match_res.fp,
+                    "fn": match_res.fn,
+                    "predicted_count": len(predicted),
+                    "expected_count": len(case.expected_defects),
+                    "false_positive_on_clean": fp_on_clean,
+                    "latency_s": round(case_latency_s, 3),
+                    "stage_calls": stage_calls,
+                    "matched_defects": [
+                        {"finding_index": p_idx, "defect_id": d_id}
+                        for p_idx, d_id in match_res.matched_pairs
+                    ],
+                    "missed_defects": match_res.missed_defect_ids,
+                    "unmatched_finding_indices": match_res.unmatched_finding_indices,
+                    "dropped_by_stage": dropped_info,
+                }
+            )
+
+    precision_pct = _round_pct(total_tp, total_tp + total_fp)
+    recall_pct = _round_pct(total_tp, total_tp + total_fn)
+    f1_pct = _round_pct(2 * total_tp, 2 * total_tp + total_fp + total_fn)
+    clean_pr_fpr_pct = _round_pct(
+        clean_fp_prs, resolved_manifest.clean_control_count
+    )
+    p50_latency_s, p95_latency_s = compute_latency_percentiles(latencies)
+    avg_stage_calls = (
+        int(round(total_stage_calls / len(resolved_manifest.cases)))
+        if resolved_manifest.cases
+        else 0
+    )
+
+    selected_summary = {
+        "profile": resolved_profile.name,
+        "pipeline_tier": resolved_profile.pipeline_tier,
+        "specialists": list(resolved_profile.specialists),
+        "specialist_count": len(resolved_profile.specialists),
+        "run_explorer": resolved_profile.run_explorer,
+        "harness": review_harness,
+        "model": review_model,
+        "stage_harnesses": overrides,
+        "judge_harness": judge_harness,
+        "judge_model": judge_model,
+        "precision_pct": precision_pct,
+        "recall_pct": recall_pct,
+        "f1_pct": f1_pct,
+        "clean_pr_fpr_pct": clean_pr_fpr_pct,
+        "p50_latency_s": p50_latency_s,
+        "p95_latency_s": p95_latency_s,
+        "stage_call_count": total_stage_calls,
+        "avg_stage_calls_per_case": avg_stage_calls,
+        "tp": total_tp,
+        "fp": total_fp,
+        "fn": total_fn,
+        "clean_control_false_positive_prs": clean_fp_prs,
+        "clean_control_false_positive_findings": clean_fp_findings,
+        "failed_cases": failed_cases,
+        "skipped_cases": skipped_cases,
+        "dropped_by_stage": {
+            "dropped_judge": dropped_judge_total,
+            "dropped_deterministic": dropped_det_total,
+            "dropped_deterministic_by_reason": dict(sorted(dropped_det_reasons.items())),
+            "suppressed": suppressed_total,
+            "total_dropped": dropped_judge_total + dropped_det_total,
+        },
+    }
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "created_at": utc_now_iso(),
+        "status": effective_status,
+        "independent_judge": independent_judge,
+        "harness_versions": versions,
+        "corpus": resolved_manifest.summary_dict(),
+        "selected_profile": selected_summary,
+        "cases": case_outcomes,
+    }
+
+
+def _meets_v1_targets(summary: Mapping[str, Any]) -> bool:
+    profile_name = str(summary.get("profile") or "")
+    profile_obj = EVAL_PROFILES.get(profile_name)
+    p50_limit = profile_obj.p50_target_s if profile_obj else TARGET_STANDARD_P50_S
+    return (
+        int(summary.get("precision_pct", 0)) >= TARGET_PRECISION_PCT
+        and int(summary.get("clean_pr_fpr_pct", 100)) <= TARGET_CLEAN_FPR_PCT
+        and int(summary.get("recall_pct", 0)) >= TARGET_RECALL_PCT
+        and int(summary.get("p50_latency_s", 1_000_000)) <= p50_limit
+    )
+
+
+def _select_ablation_profile(
+    profile_summaries: Mapping[str, Mapping[str, Any]],
+    *,
+    select_profile: str | None,
+) -> tuple[dict[str, Any], str]:
+    if select_profile is not None:
+        if select_profile not in profile_summaries:
+            valid = ", ".join(profile_summaries)
+            raise EvalConfigError(
+                f"select_profile {select_profile!r} was not evaluated; available: {valid}"
+            )
+        return (
+            dict(profile_summaries[select_profile]),
+            f"Explicitly selected profile {select_profile!r}.",
+        )
+
+    simplicity_rank = {name: idx for idx, name in enumerate(DEFAULT_SELECTION_ORDER)}
+    ordered = sorted(
+        profile_summaries.values(),
+        key=lambda row: (
+            simplicity_rank.get(str(row["profile"]), 100),
+            int(row["specialist_count"]),
+            1 if row["run_explorer"] else 0,
+        ),
+    )
+
+    for row in ordered:
+        if _meets_v1_targets(row):
+            return (
+                dict(row),
+                (
+                    f"Selected simplest topology meeting all v1 targets "
+                    f"(precision_pct={row['precision_pct']} >= {TARGET_PRECISION_PCT}, "
+                    f"clean_pr_fpr_pct={row['clean_pr_fpr_pct']} <= {TARGET_CLEAN_FPR_PCT}, "
+                    f"recall_pct={row['recall_pct']} >= {TARGET_RECALL_PCT}, "
+                    f"p50_latency_s={row['p50_latency_s']})."
+                ),
+            )
+
+    best = max(
+        ordered,
+        key=lambda row: (
+            int(row["f1_pct"]),
+            -int(row["clean_pr_fpr_pct"]),
+            -simplicity_rank.get(str(row["profile"]), 100),
+        ),
+    )
+    return (
+        dict(best),
+        (
+            f"No profile met all v1 targets; selected highest-F1 topology "
+            f"{best['profile']!r} (f1_pct={best['f1_pct']}, "
+            f"clean_pr_fpr_pct={best['clean_pr_fpr_pct']})."
+        ),
+    )
+
+
+def format_ablation_markdown(comparison: Sequence[Mapping[str, Any]]) -> str:
+    """Render a side-by-side Markdown comparison table for evaluated ablation profiles."""
+    headers = (
+        "| Profile | Tier | Specialists | Explorer | Precision (%) | "
+        "Recall (%) | F1 (%) | Clean FPR (%) | p50 (s) | p95 (s) | Stage Calls |"
+    )
+    divider = (
+        "| --- | --- | ---: | :---: | ---: | "
+        "---: | ---: | ---: | ---: | ---: | ---: |"
+    )
+    lines = [headers, divider]
+    for row in comparison:
+        explorer_label = "yes" if row.get("run_explorer") else "no"
+        lines.append(
+            f"| `{row['profile']}` "
+            f"| `{row['pipeline_tier']}` "
+            f"| {int(row['specialist_count'])} "
+            f"| {explorer_label} "
+            f"| {int(row['precision_pct'])} "
+            f"| {int(row['recall_pct'])} "
+            f"| {int(row['f1_pct'])} "
+            f"| {int(row['clean_pr_fpr_pct'])} "
+            f"| {int(row['p50_latency_s'])} "
+            f"| {int(row['p95_latency_s'])} "
+            f"| {int(row['stage_call_count'])} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def run_ablation(
+    manifest: CorpusManifest | str | Path,
+    *,
+    profiles: Sequence[str] = DEFAULT_ABLATION_PROFILES,
+    select_profile: str | None = None,
+    review_harness: str = "claude",
+    review_model: str | None = None,
+    effort: str | None = None,
+    stage_harnesses: Mapping[str, str] | None = None,
+    stage_models: Mapping[str, str | None] | None = None,
+    judge_harness: str | None = None,
+    judge_model: str | None = None,
+    independent_judge: bool = True,
+    uses_llm_judge: bool | None = None,
+    scored_severities: Sequence[str] = DEFAULT_SCORED_SEVERITIES,
+    line_tolerance: int = DEFAULT_LINE_TOLERANCE,
+    require_keywords: bool = False,
+    defect_matcher: DefectMatcher | None = None,
+    review_runner: ReviewRunner | None = None,
+    harness_factory: HarnessFactory | None = None,
+    harness_instances: Mapping[str, ReviewHarness] | None = None,
+    out_dir: str | Path | None = None,
+    sandbox_backend: str = "local",
+    timeout_s: int = 300,
+    max_workers: int = 4,
+    status: str | None = None,
+    probe_versions: bool | None = None,
+    harness_versions: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate multiple named profiles over the same frozen corpus and compare results."""
+    if not profiles:
+        raise EvalConfigError("profiles must be a non-empty sequence of profile names")
+
+    resolved_manifest = (
+        load_corpus_manifest(manifest)
+        if isinstance(manifest, (str, Path))
+        else manifest
+    )
+    resolved_profiles: list[EvalProfile] = []
+    seen_profiles: set[str] = set()
+    for prof_name in profiles:
+        prof = get_eval_profile(prof_name)
+        if prof.name in seen_profiles:
+            raise EvalConfigError(f"Duplicate ablation profile {prof.name!r}")
+        seen_profiles.add(prof.name)
+        resolved_profiles.append(prof)
+
+    validate_judge_independence(
+        review_harness=review_harness,
+        review_model=review_model,
+        stage_harnesses=stage_harnesses,
+        stage_models=stage_models,
+        judge_harness=judge_harness,
+        judge_model=judge_model,
+        independent_judge=independent_judge,
+        uses_llm_judge=uses_llm_judge,
+    )
+
+    effective_status = _resolve_status(
+        status=status,
+        review_harness=review_harness,
+        stage_harnesses=stage_harnesses,
+        uses_review_runner=review_runner is not None,
+    )
+    should_probe = (
+        probe_versions
+        if probe_versions is not None
+        else (effective_status == "measured" and harness_factory is None and harness_instances is None)
+    )
+    versions = _collect_harness_versions(
+        review_harness=review_harness,
+        stage_harnesses=stage_harnesses,
+        judge_harness=judge_harness,
+        probe_versions=should_probe,
+        explicit_versions=harness_versions,
+    )
+
+    profile_results: dict[str, dict[str, Any]] = {}
+    profile_summaries: dict[str, dict[str, Any]] = {}
+    comparison: list[dict[str, Any]] = []
+
+    for prof in resolved_profiles:
+        res = run_evaluation(
+            resolved_manifest,
+            profile=prof,
+            review_harness=review_harness,
+            review_model=review_model,
+            effort=effort,
+            stage_harnesses=stage_harnesses,
+            stage_models=stage_models,
+            judge_harness=judge_harness,
+            judge_model=judge_model,
+            independent_judge=independent_judge,
+            uses_llm_judge=uses_llm_judge,
+            scored_severities=scored_severities,
+            line_tolerance=line_tolerance,
+            require_keywords=require_keywords,
+            defect_matcher=defect_matcher,
+            review_runner=review_runner,
+            harness_factory=harness_factory,
+            harness_instances=harness_instances,
+            out_dir=out_dir,
+            sandbox_backend=sandbox_backend,
+            timeout_s=timeout_s,
+            max_workers=max_workers,
+            status=effective_status,
+            probe_versions=False,
+            harness_versions=versions,
+        )
+        profile_results[prof.name] = res
+        summary_row = dict(res["selected_profile"])
+        profile_summaries[prof.name] = summary_row
+        comparison.append(summary_row)
+
+    selected_summary, selection_reason = _select_ablation_profile(
+        profile_summaries, select_profile=select_profile
+    )
+    markdown_table = format_ablation_markdown(comparison)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "created_at": utc_now_iso(),
+        "status": effective_status,
+        "independent_judge": independent_judge,
+        "harness_versions": versions,
+        "corpus": resolved_manifest.summary_dict(),
+        "profiles": profile_results,
+        "selected_profile": selected_summary,
+        "selection_reason": selection_reason,
+        "comparison": comparison,
+        "markdown_table": markdown_table,
+    }
+
+
+def write_eval_receipt(path: str | Path, receipt: Mapping[str, Any]) -> Path:
+    """Atomically write an evaluation or ablation receipt JSON file."""
+    target = Path(path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(dict(receipt), indent=2, sort_keys=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
