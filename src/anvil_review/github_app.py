@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 import re
 import socket
+import sys
 from typing import Any, NamedTuple
 import urllib.parse
 
@@ -33,6 +34,7 @@ _REQUEST_TIMEOUT_S = 30.0
 
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CHUNK_HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
 
 _STATIC_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     (
@@ -203,10 +205,17 @@ class AppServers(NamedTuple):
 
     def shutdown_all(self) -> None:
         """Shut down and close all servers in this bundle."""
-        for srv in (self.webhook_server, self.cases_server):
-            if srv is not None:
-                srv.shutdown()
-                srv.server_close()
+        try:
+            self.webhook_server.shutdown()
+        finally:
+            try:
+                self.webhook_server.server_close()
+            finally:
+                if self.cases_server is not None:
+                    try:
+                        self.cases_server.shutdown()
+                    finally:
+                        self.cases_server.server_close()
 
 
 def _validate_repo_full_name(repo_full_name: Any) -> str:
@@ -355,14 +364,16 @@ def verify_webhook_signature(
     secret: str, payload_bytes: bytes, signature_header: str | None
 ) -> bool:
     """Verify GitHub ``X-Hub-Signature-256`` header using constant-time HMAC."""
-    if not secret or not signature_header:
+    if not secret or not isinstance(signature_header, str) or not signature_header:
         return False
-    if not signature_header.startswith("sha256="):
+    if not signature_header.startswith("sha256=") or not signature_header.isascii():
         return False
-    expected_hex = hmac.new(
-        secret.encode("utf-8"), payload_bytes, hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(signature_header[7:], expected_hex)
+    expected_bytes = (
+        hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256)
+        .hexdigest()
+        .encode("ascii")
+    )
+    return hmac.compare_digest(signature_header[7:].encode("ascii"), expected_bytes)
 
 
 def route_github_event(
@@ -469,7 +480,7 @@ def route_github_event(
                 pr_num_opt,
                 requester=requester,
             )
-        if "pull_request" not in issue:
+        if not isinstance(issue.get("pull_request"), Mapping):
             return WebhookAction(
                 "ignore",
                 "comment is on an issue, not a pull request",
@@ -626,22 +637,6 @@ def handle_webhook_request(
             {"ok": False, "error": "Webhook JSON payload must be an object"},
         )
 
-    raw_delivery = _get_header(headers, "X-GitHub-Delivery")
-    delivery_id = raw_delivery.strip() if isinstance(raw_delivery, str) else ""
-    if queue_store is not None and delivery_id:
-        is_new = queue_store.record_delivery_if_new(delivery_id, event_name)
-        if not is_new:
-            return (
-                int(HTTPStatus.OK),
-                {
-                    "ok": True,
-                    "duplicate": True,
-                    "delivery_id": delivery_id,
-                    "action": "ignore",
-                    "reason": "duplicate delivery",
-                },
-            )
-
     try:
         decision = route_github_event(
             event_name,
@@ -655,35 +650,58 @@ def handle_webhook_request(
             {"ok": False, "error": str(exc)},
         )
 
-    response: dict[str, Any] = {
-        "ok": True,
-        "duplicate": False,
-        **decision.to_dict(),
-    }
-    if delivery_id:
-        response["delivery_id"] = delivery_id
+    raw_delivery = _get_header(headers, "X-GitHub-Delivery")
+    delivery_id = raw_delivery.strip() if isinstance(raw_delivery, str) else ""
+    try:
+        if queue_store is not None and delivery_id:
+            is_new = queue_store.record_delivery_if_new(delivery_id, event_name)
+            if not is_new:
+                return (
+                    int(HTTPStatus.OK),
+                    {
+                        "ok": True,
+                        "duplicate": True,
+                        "delivery_id": delivery_id,
+                        "action": "ignore",
+                        "reason": "duplicate delivery",
+                    },
+                )
 
-    if decision.action != "trigger_review":
-        return (int(HTTPStatus.OK), response)
+        response: dict[str, Any] = {
+            "ok": True,
+            "duplicate": False,
+            **decision.to_dict(),
+        }
+        if delivery_id:
+            response["delivery_id"] = delivery_id
 
-    if queue_store is not None:
-        job, superseded_ids = _enqueue_triggered_action(
-            config, queue_store, event_name, decision, payload
+        if decision.action != "trigger_review":
+            return (int(HTTPStatus.OK), response)
+
+        if queue_store is not None:
+            job, superseded_ids = _enqueue_triggered_action(
+                config, queue_store, event_name, decision, payload
+            )
+            response["job_id"] = job.job_id
+            response["job_status"] = job.status
+            response["is_fork"] = job.is_fork
+            response["superseded_job_ids"] = superseded_ids
+            if on_job_enqueued is not None:
+                try:
+                    on_job_enqueued(job)
+                except Exception:
+                    _LOGGER.warning("on_job_enqueued callback failed for job %s", job.job_id)
+
+        if on_action is not None:
+            on_action(decision, payload)
+
+        return (int(HTTPStatus.ACCEPTED), response)
+    except Exception as exc:
+        _LOGGER.warning("Unhandled webhook processing error: %s", type(exc).__name__)
+        return (
+            int(HTTPStatus.INTERNAL_SERVER_ERROR),
+            {"ok": False, "error": "Internal server error"},
         )
-        response["job_id"] = job.job_id
-        response["job_status"] = job.status
-        response["is_fork"] = job.is_fork
-        response["superseded_job_ids"] = superseded_ids
-        if on_job_enqueued is not None:
-            try:
-                on_job_enqueued(job)
-            except Exception:
-                _LOGGER.warning("on_job_enqueued callback failed for job %s", job.job_id)
-
-    if on_action is not None:
-        on_action(decision, payload)
-
-    return (int(HTTPStatus.ACCEPTED), response)
 
 
 def _read_exact_bounded(rfile: Any, length: int) -> bytes:
@@ -705,24 +723,24 @@ def _read_chunked_bounded(rfile: Any, max_bytes: int) -> bytes:
         raw_line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
         if not raw_line or len(raw_line) > _MAX_CHUNK_LINE_BYTES or not raw_line.endswith(b"\n"):
             raise _BadRequestError("Malformed chunked encoding size line")
-        line = raw_line.rstrip(b"\r\n").split(b";", 1)[0].strip()
-        if not line:
-            raise _BadRequestError("Empty chunk size line")
-        try:
-            chunk_size = int(line.decode("ascii"), 16)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise _BadRequestError("Invalid chunk size") from exc
-        if chunk_size < 0:
-            raise _BadRequestError("Negative chunk size")
+        line = raw_line.rstrip(b"\r\n").split(b";", 1)[0].strip(b" \t")
+        if not line or not line.isascii():
+            raise _BadRequestError("Invalid chunk size")
+        line_str = line.decode("ascii")
+        if not _CHUNK_HEX_RE.fullmatch(line_str):
+            raise _BadRequestError("Invalid chunk size")
+        chunk_size = int(line_str, 16)
 
         if chunk_size == 0:
             for _ in range(_MAX_TRAILER_LINES):
                 trailer = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
                 if not trailer:
-                    break
+                    raise _BadRequestError("Unterminated chunked trailers")
+                if len(trailer) > _MAX_CHUNK_LINE_BYTES or not trailer.endswith(b"\n"):
+                    raise _BadRequestError("Oversized or unterminated chunked trailer line")
                 if trailer in (b"\r\n", b"\n"):
                     return b"".join(chunks)
-            raise _BadRequestError("Unterminated chunked trailers")
+            raise _BadRequestError("Too many chunked trailer lines")
 
         if total + chunk_size > max_bytes:
             raise _PayloadTooLargeError("Chunked webhook body exceeds maximum size")
@@ -781,6 +799,16 @@ def _read_bounded_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> bytes
     return b""
 
 
+def _split_target_path(raw_target: str) -> str:
+    """Safely extract the path component from an HTTP request target."""
+    if not isinstance(raw_target, str) or not raw_target:
+        raise _BadRequestError("Malformed request URI")
+    try:
+        return urllib.parse.urlsplit(raw_target).path
+    except ValueError as exc:
+        raise _BadRequestError("Malformed request URI") from exc
+
+
 def _resolve_static_case_file(
     cases_root: Path, raw_target: str
 ) -> tuple[int, Path | str | None]:
@@ -789,14 +817,17 @@ def _resolve_static_case_file(
     Returns ``(status_code, path_or_redirect_location)``:
     - ``(200, Path)`` when a regular contained file is ready to serve.
     - ``(302, location)`` for ``/cases/<case_id>`` -> ``/cases/<case_id>/case.html``.
+    - ``(400, None)`` for malformed request URIs.
     - ``(403, None)`` for path traversal, dotfiles, encoded slashes/nulls, or symlink escapes.
     - ``(404, None)`` when ``cases_root`` or target file does not exist.
     """
     if "\x00" in raw_target or "\\" in raw_target or _CONTROL_CHAR_RE.search(raw_target):
         return (int(HTTPStatus.FORBIDDEN), None)
 
-    split_res = urllib.parse.urlsplit(raw_target)
-    raw_path = split_res.path
+    try:
+        raw_path = _split_target_path(raw_target)
+    except _BadRequestError:
+        return (int(HTTPStatus.BAD_REQUEST), None)
     low_raw = raw_path.lower()
     if "%00" in low_raw or "%5c" in low_raw or "%2f" in low_raw:
         return (int(HTTPStatus.FORBIDDEN), None)
@@ -852,7 +883,11 @@ def _resolve_static_case_file(
     if len(decoded_segments) == 1:
         case_html = resolved_case_root / "case.html"
         if case_html.is_symlink():
-            if not case_html.resolve().is_relative_to(resolved_case_root):
+            resolved_case_html = case_html.resolve()
+            if (
+                not resolved_case_html.is_relative_to(resolved_case_root)
+                or resolved_case_html.name.startswith(".")
+            ):
                 return (int(HTTPStatus.FORBIDDEN), None)
         if not case_html.is_file():
             return (int(HTTPStatus.NOT_FOUND), None)
@@ -878,6 +913,12 @@ def _resolve_static_case_file(
     ):
         return (int(HTTPStatus.FORBIDDEN), None)
 
+    if resolved_target.name.startswith(".") or any(
+        part.startswith(".")
+        for part in resolved_target.relative_to(resolved_case_root).parts
+    ):
+        return (int(HTTPStatus.FORBIDDEN), None)
+
     if not resolved_target.exists():
         return (int(HTTPStatus.NOT_FOUND), None)
     if not resolved_target.is_file():
@@ -889,6 +930,16 @@ def _resolve_static_case_file(
 class _LoopbackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError, OSError)):
+            return
+        _LOGGER.warning(
+            "Unhandled HTTP server error for client %s: %s",
+            client_address[0] if isinstance(client_address, tuple) and client_address else "unknown",
+            type(exc).__name__ if exc is not None else "unknown",
+        )
 
 
 class _LoopbackHTTPServerV6(_LoopbackHTTPServer):
@@ -931,6 +982,7 @@ def _build_http_handler(
             *,
             close_conn: bool = False,
             head_only: bool = False,
+            extra_headers: Mapping[str, str] | None = None,
         ) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status_code)
@@ -940,12 +992,36 @@ def _build_http_handler(
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "private, no-store")
             self.send_header("X-Frame-Options", "DENY")
+            if extra_headers is not None:
+                for header_name, header_val in extra_headers.items():
+                    self.send_header(header_name, header_val)
             if close_conn:
                 self.send_header("Connection", "close")
                 self.close_connection = True
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
+
+        def send_error(
+            self,
+            code: int,
+            message: str | None = None,
+            explain: str | None = None,
+        ) -> None:
+            try:
+                phrase = message or HTTPStatus(code).phrase
+            except ValueError:
+                phrase = "Error"
+            head_only = getattr(self, "command", None) == "HEAD"
+            try:
+                self._send_json(
+                    int(code),
+                    {"ok": False, "error": phrase},
+                    close_conn=True,
+                    head_only=head_only,
+                )
+            except OSError:
+                self.close_connection = True
 
         def _send_static_bytes(
             self,
@@ -964,57 +1040,100 @@ def _build_http_handler(
             if not head_only:
                 self.wfile.write(body)
 
-        def _handle_get_or_head(self, *, head_only: bool) -> None:
-            path_only = urllib.parse.urlsplit(self.path).path
-            if path_only == "/healthz":
+        def _send_internal_error(self, *, head_only: bool = False) -> None:
+            try:
                 self._send_json(
-                    int(HTTPStatus.OK),
-                    {"ok": True, "mode": mode},
+                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    {"ok": False, "error": "Internal server error"},
+                    close_conn=True,
                     head_only=head_only,
                 )
-                return
+            except OSError:
+                self.close_connection = True
 
-            if allow_cases and cases_root is not None and (
-                path_only == "/cases" or path_only.startswith("/cases/")
-            ):
-                status, resolved = _resolve_static_case_file(cases_root, self.path)
-                if status == int(HTTPStatus.FOUND) and isinstance(resolved, str):
-                    self.send_response(HTTPStatus.FOUND)
-                    self.send_header("Location", resolved)
-                    self.send_header("Content-Length", "0")
-                    for header_name, header_val in _STATIC_SECURITY_HEADERS:
-                        self.send_header(header_name, header_val)
-                    self.end_headers()
-                    return
-                if status == int(HTTPStatus.OK) and isinstance(resolved, Path):
-                    try:
-                        data = resolved.read_bytes()
-                    except OSError:
-                        self._send_json(
-                            int(HTTPStatus.NOT_FOUND),
-                            {"ok": False, "error": "Case file not found"},
-                            head_only=head_only,
-                        )
-                        return
-                    content_type = _STATIC_CONTENT_TYPES.get(
-                        resolved.suffix.lower(), "application/octet-stream"
-                    )
-                    self._send_static_bytes(
-                        int(HTTPStatus.OK),
-                        content_type,
-                        data,
+        def _allowed_methods_for_current_path(self) -> str:
+            try:
+                path_only = _split_target_path(self.path)
+            except _BadRequestError:
+                return "GET, HEAD"
+            if path_only == "/healthz":
+                return "GET, HEAD"
+            if allow_webhook and path_only == "/webhook":
+                return "POST"
+            if allow_cases and (path_only == "/cases" or path_only.startswith("/cases/")):
+                return "GET, HEAD"
+            return "GET, HEAD, POST" if allow_webhook else "GET, HEAD"
+
+        def _handle_get_or_head(self, *, head_only: bool) -> None:
+            try:
+                try:
+                    path_only = _split_target_path(self.path)
+                except _BadRequestError as exc:
+                    self._send_json(
+                        int(HTTPStatus.BAD_REQUEST),
+                        {"ok": False, "error": str(exc)},
+                        close_conn=True,
                         head_only=head_only,
                     )
                     return
-                msg = "Forbidden" if status == int(HTTPStatus.FORBIDDEN) else "Not found"
-                self._send_json(status, {"ok": False, "error": msg}, head_only=head_only)
-                return
 
-            self._send_json(
-                int(HTTPStatus.NOT_FOUND),
-                {"ok": False, "error": "Not found"},
-                head_only=head_only,
-            )
+                if path_only == "/healthz":
+                    self._send_json(
+                        int(HTTPStatus.OK),
+                        {"ok": True, "mode": mode},
+                        head_only=head_only,
+                    )
+                    return
+
+                if allow_cases and cases_root is not None and (
+                    path_only == "/cases" or path_only.startswith("/cases/")
+                ):
+                    status, resolved = _resolve_static_case_file(cases_root, self.path)
+                    if status == int(HTTPStatus.FOUND) and isinstance(resolved, str):
+                        self.send_response(HTTPStatus.FOUND)
+                        self.send_header("Location", resolved)
+                        self.send_header("Content-Length", "0")
+                        for header_name, header_val in _STATIC_SECURITY_HEADERS:
+                            self.send_header(header_name, header_val)
+                        self.end_headers()
+                        return
+                    if status == int(HTTPStatus.OK) and isinstance(resolved, Path):
+                        try:
+                            data = resolved.read_bytes()
+                        except OSError:
+                            self._send_json(
+                                int(HTTPStatus.NOT_FOUND),
+                                {"ok": False, "error": "Case file not found"},
+                                head_only=head_only,
+                            )
+                            return
+                        content_type = _STATIC_CONTENT_TYPES.get(
+                            resolved.suffix.lower(), "application/octet-stream"
+                        )
+                        self._send_static_bytes(
+                            int(HTTPStatus.OK),
+                            content_type,
+                            data,
+                            head_only=head_only,
+                        )
+                        return
+                    if status == int(HTTPStatus.BAD_REQUEST):
+                        msg = "Malformed request URI"
+                    elif status == int(HTTPStatus.FORBIDDEN):
+                        msg = "Forbidden"
+                    else:
+                        msg = "Not found"
+                    self._send_json(status, {"ok": False, "error": msg}, head_only=head_only)
+                    return
+
+                self._send_json(
+                    int(HTTPStatus.NOT_FOUND),
+                    {"ok": False, "error": "Not found"},
+                    head_only=head_only,
+                )
+            except Exception as exc:
+                _LOGGER.warning("Unhandled GET/HEAD error: %s", type(exc).__name__)
+                self._send_internal_error(head_only=head_only)
 
         def do_GET(self) -> None:  # noqa: N802
             self._handle_get_or_head(head_only=False)
@@ -1023,47 +1142,61 @@ def _build_http_handler(
             self._handle_get_or_head(head_only=True)
 
         def do_POST(self) -> None:  # noqa: N802
-            path_only = urllib.parse.urlsplit(self.path).path
-            if not allow_webhook or path_only != "/webhook":
-                self._send_json(
-                    int(HTTPStatus.NOT_FOUND),
-                    {"ok": False, "error": "Not found"},
-                    close_conn=True,
-                )
-                return
-
             try:
-                raw = _read_bounded_body(self, config.max_webhook_body_bytes)
-            except _PayloadTooLargeError as exc:
-                self._send_json(
-                    int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
-                    {"ok": False, "error": str(exc)},
-                    close_conn=True,
-                )
-                return
-            except _BadRequestError as exc:
-                self._send_json(
-                    int(HTTPStatus.BAD_REQUEST),
-                    {"ok": False, "error": str(exc)},
-                    close_conn=True,
-                )
-                return
+                try:
+                    path_only = _split_target_path(self.path)
+                except _BadRequestError as exc:
+                    self._send_json(
+                        int(HTTPStatus.BAD_REQUEST),
+                        {"ok": False, "error": str(exc)},
+                        close_conn=True,
+                    )
+                    return
 
-            status_code, resp_payload = handle_webhook_request(
-                config,
-                self.headers,
-                raw,
-                queue_store=queue_store,
-                on_action=on_action,
-                on_job_enqueued=on_job_enqueued,
-            )
-            self._send_json(status_code, resp_payload)
+                if not allow_webhook or path_only != "/webhook":
+                    self._send_json(
+                        int(HTTPStatus.NOT_FOUND),
+                        {"ok": False, "error": "Not found"},
+                        close_conn=True,
+                    )
+                    return
+
+                try:
+                    raw = _read_bounded_body(self, config.max_webhook_body_bytes)
+                except _PayloadTooLargeError as exc:
+                    self._send_json(
+                        int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
+                        {"ok": False, "error": str(exc)},
+                        close_conn=True,
+                    )
+                    return
+                except _BadRequestError as exc:
+                    self._send_json(
+                        int(HTTPStatus.BAD_REQUEST),
+                        {"ok": False, "error": str(exc)},
+                        close_conn=True,
+                    )
+                    return
+
+                status_code, resp_payload = handle_webhook_request(
+                    config,
+                    self.headers,
+                    raw,
+                    queue_store=queue_store,
+                    on_action=on_action,
+                    on_job_enqueued=on_job_enqueued,
+                )
+                self._send_json(status_code, resp_payload)
+            except Exception as exc:
+                _LOGGER.warning("Unhandled POST error: %s", type(exc).__name__)
+                self._send_internal_error()
 
         def do_PUT(self) -> None:  # noqa: N802
             self._send_json(
                 int(HTTPStatus.METHOD_NOT_ALLOWED),
                 {"ok": False, "error": "Method not allowed"},
                 close_conn=True,
+                extra_headers={"Allow": self._allowed_methods_for_current_path()},
             )
 
         def do_DELETE(self) -> None:  # noqa: N802
@@ -1071,6 +1204,7 @@ def _build_http_handler(
                 int(HTTPStatus.METHOD_NOT_ALLOWED),
                 {"ok": False, "error": "Method not allowed"},
                 close_conn=True,
+                extra_headers={"Allow": self._allowed_methods_for_current_path()},
             )
 
         def do_PATCH(self) -> None:  # noqa: N802
@@ -1078,6 +1212,7 @@ def _build_http_handler(
                 int(HTTPStatus.METHOD_NOT_ALLOWED),
                 {"ok": False, "error": "Method not allowed"},
                 close_conn=True,
+                extra_headers={"Allow": self._allowed_methods_for_current_path()},
             )
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
