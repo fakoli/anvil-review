@@ -1429,3 +1429,86 @@ def test_midrun_cancel_during_stage2_and_prebuilt_diffctx_across_skipped_round(
     assert r3["verification_report"]["verified_findings"][0]["inline_eligible"] is True
 
 
+def test_single_specialist_sandbox_error_fails_closed_standard_tier(tmp_path: Path) -> None:
+    from anvil_review.sandbox import SandboxError
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    claude = ClaudeHarness(supports_restricted=True, supports_safe_mode=False)
+
+    class _SingleSpecialistSandboxFail(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="openshell")
+            self.cancelled = False
+            self.cleaned = False
+            self.judge_called = False
+            self._lock = threading.Lock()
+
+        def prepare(self) -> None:
+            pass
+
+        def cleanup(self) -> None:
+            self.cleaned = True
+
+        def execute(
+            self,
+            cmd: Any,
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: Any = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            text = stdin_text or ""
+            if "Verification Judge" in text:
+                with self._lock:
+                    self.judge_called = True
+                out = json.dumps({"type": "result", "structured_output": json.loads(_make_judge_payload())})
+                return SandboxReceipt(
+                    backend="openshell",
+                    sandbox_name="anvil-rev-j",
+                    exit_code=0,
+                    stdout=out,
+                    stderr="",
+                    duration_s=0.01,
+                    custody_verified=True,
+                    teardown_status="deleted",
+                )
+            if "Contracts & Hygiene" in text:
+                raise SandboxError("openshell sandbox upload failed for contracts_hygiene")
+            return SandboxReceipt(
+                backend="openshell",
+                sandbox_name="anvil-rev-s",
+                exit_code=0,
+                stdout="# Dossier / Specialist\nChecked.",
+                stderr="",
+                duration_s=0.01,
+                custody_verified=True,
+                teardown_status="deleted",
+            )
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    exec_stub = _SingleSpecialistSandboxFail()
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-single-spec-sbx-err",
+        harness_name="claude",
+        tier="standard",
+        executor=exec_stub,
+        harness_instances={"claude": claude},
+    )
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["summary"]["recommendation"] == "Error"
+    assert res["sandbox_receipt"]["custody_verified"] is False
+    assert res["sandbox_receipt"]["teardown_status"] == "failed"
+    assert exec_stub.judge_called is False
+    assert exec_stub.cancelled is True
+    assert exec_stub.cleaned is True
+
+
+

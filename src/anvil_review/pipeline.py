@@ -446,7 +446,7 @@ def _make_stage_command_executor(
                     "stdout": "",
                     "stderr": str(exc),
                     "duration_s": 0.0,
-                    "cancelled": False,
+                    "cancelled": _is_cancelled(cancel_event),
                     "custody_verified": False,
                     "teardown_status": "failed",
                     "staged_archive_sha256": None,
@@ -595,6 +595,8 @@ def _run_stage(
             json_schema=json_schema,
             executor=cmd_executor,
         )
+    except SandboxError:
+        raise
     except (HarnessError, OSError, RuntimeError, ValueError) as exc:
         err_text = str(exc) or type(exc).__name__
         body = f"> Stage {stage} raised {type(exc).__name__}: {err_text}\n"
