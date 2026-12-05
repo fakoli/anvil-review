@@ -1,25 +1,146 @@
-"""Tests for GitHub App webhook HMAC verification, routing, and HTTP handler."""
+"""Tests for GitHub App webhook HMAC verification, routing, and hardened HTTP servers."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
+from pathlib import Path
+import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 
+import pytest
+
+from anvil_review.case_store import case_lock, save_case
 from anvil_review.github_app import (
+    DEFAULT_MAX_WEBHOOK_BODY_BYTES,
     GitHubAppConfig,
+    create_app_servers,
+    create_cases_server,
     create_webhook_server,
+    extract_pr_metadata,
+    handle_webhook_request,
     route_github_event,
     verify_webhook_signature,
 )
+from anvil_review.models import CaseRecord, ReviewSummary, RoundRecord
+from anvil_review.queue_store import QueueStore
+from anvil_review.render import render_case_bundle
 
 
 def _sign(secret: str, payload: bytes) -> str:
     digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
+
+
+def _make_pr_payload(
+    *,
+    action: str = "opened",
+    repo: str = "org/repo",
+    pr_number: int = 1,
+    head_sha: str = "deadbeef1234",
+    base_ref: str = "main",
+    base_sha: str = "0000cafe",
+    head_ref: str = "feature/test",
+    title: str = "Test PR",
+    installation_id: int = 999,
+    head_repo_full_name: str | None = None,
+    head_repo_fork: bool = False,
+    head_owner: str | None = None,
+    base_repo_fork: bool = False,
+    base_owner: str | None = None,
+    deleted_head_repo: bool = False,
+    body: str = "",
+    draft: bool = False,
+    user_login: str = "alice",
+) -> dict[str, object]:
+    head_obj: dict[str, object] = {"sha": head_sha, "ref": head_ref}
+    if deleted_head_repo:
+        head_obj["repo"] = None
+    elif head_repo_full_name is not None or head_repo_fork or head_owner is not None:
+        head_repo: dict[str, object] = {"fork": head_repo_fork}
+        if head_repo_full_name is not None:
+            head_repo["full_name"] = head_repo_full_name
+        if head_owner is not None:
+            head_repo["owner"] = {"login": head_owner}
+        head_obj["repo"] = head_repo
+
+    base_repo: dict[str, object] = {"full_name": repo, "fork": base_repo_fork}
+    if base_owner is not None:
+        base_repo["owner"] = {"login": base_owner}
+
+    return {
+        "action": action,
+        "installation": {"id": installation_id},
+        "repository": {"full_name": repo},
+        "pull_request": {
+            "number": pr_number,
+            "title": title,
+            "draft": draft,
+            "body": body,
+            "head": head_obj,
+            "base": {"ref": base_ref, "sha": base_sha, "repo": base_repo},
+            "user": {"login": user_login},
+        },
+    }
+
+
+def _http_get_raw_path(host: str, port: int, raw_path: str) -> tuple[int, dict[str, str], bytes]:
+    """Send a raw HTTP/1.1 GET without client-side dot-segment normalization."""
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        req = (
+            f"GET {raw_path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+        chunks: list[bytes] = []
+        while True:
+            buf = sock.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+    raw_resp = b"".join(chunks)
+    head_bytes, _, body = raw_resp.partition(b"\r\n\r\n")
+    lines = head_bytes.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, body
+
+
+def _make_rendered_case(cases_root: Path, case_id: str = "case-abc") -> Path:
+    case_dir = cases_root / case_id
+    case = CaseRecord(
+        case_id=case_id,
+        title="Hardened Web Test",
+        repo="org/repo",
+        base_ref="main",
+        created_at="2026-12-05T00:00:00Z",
+        rounds=[
+            RoundRecord(
+                round_number=1,
+                created_at="2026-12-05T00:01:00Z",
+                base_sha="000011112222",
+                head_sha="aaaabbbbcccc",
+                prior_head_sha=None,
+                harness="claude",
+                summary=ReviewSummary(recommendation="Approve"),
+            )
+        ],
+    )
+    with case_lock(case_dir):
+        save_case(case_dir, case)
+    render_case_bundle(case_dir, case, public_base_url="https://reviews.example.test")
+    assert (case_dir / ".case.lock").exists()
+    return case_dir
 
 
 def test_verify_webhook_signature() -> None:
@@ -132,3 +253,803 @@ def test_webhook_http_server_loopback() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_config_loopback_and_port_validation(tmp_path: Path) -> None:
+    cfg = GitHubAppConfig(app_id="10", webhook_secret="sec", cases_dir=tmp_path)
+    assert cfg.bind_host == "127.0.0.1"
+    assert cfg.bind_port == 8787
+    assert cfg.max_webhook_body_bytes == DEFAULT_MAX_WEBHOOK_BODY_BYTES
+    assert cfg.debounce_seconds == 15.0
+
+    # IPv6 loopback is valid
+    cfg_v6 = GitHubAppConfig(app_id="10", webhook_secret="sec", bind_host="::1")
+    assert cfg_v6.bind_host == "::1"
+
+    for bad_host in ("0.0.0.0", "::", "192.168.1.25", "localhost", "example.com", ""):
+        with pytest.raises(ValueError):
+            GitHubAppConfig(app_id="10", webhook_secret="sec", bind_host=bad_host)
+
+    # Explicit opt-in allows non-loopback bind_host
+    cfg_opt = GitHubAppConfig(
+        app_id="10", webhook_secret="sec", bind_host="0.0.0.0", allow_non_loopback=True
+    )
+    assert cfg_opt.bind_host == "0.0.0.0"
+
+    # Port bounds and collision checks
+    with pytest.raises(ValueError):
+        GitHubAppConfig(app_id="10", webhook_secret="sec", bind_port=70000)
+    with pytest.raises(ValueError):
+        GitHubAppConfig(
+            app_id="10", webhook_secret="sec", bind_port=8787, cases_bind_port=8787
+        )
+    # Ephemeral port 0 allowed for both
+    ephem = GitHubAppConfig(
+        app_id="10", webhook_secret="sec", bind_port=0, cases_bind_port=0
+    )
+    assert ephem.cases_bind_port == 0
+
+    with pytest.raises(ValueError):
+        GitHubAppConfig(app_id="10", webhook_secret="sec", max_webhook_body_bytes=0)
+    with pytest.raises(ValueError):
+        GitHubAppConfig(app_id="10", webhook_secret="sec", debounce_seconds=-1.0)
+
+
+def test_extract_pr_metadata_fork_detection_and_validation() -> None:
+    # Same-repo PR
+    same = _make_pr_payload(
+        repo="org/repo",
+        pr_number=12,
+        head_repo_full_name="org/repo",
+        head_owner="org",
+        base_owner="org",
+    )
+    meta_same = extract_pr_metadata(same)
+    assert meta_same.installation_id == 999
+    assert meta_same.repo == "org/repo"
+    assert meta_same.pr_number == 12
+    assert meta_same.base_ref == "main"
+    assert meta_same.base_sha == "0000cafe"
+    assert meta_same.head_ref == "feature/test"
+    assert meta_same.head_sha == "deadbeef1234"
+    assert meta_same.title == "Test PR"
+    assert meta_same.action == "opened"
+    assert meta_same.is_fork is False
+
+    # Base repo itself is a fork, internal branch PR within that same fork -> NOT external fork
+    internal_on_fork = _make_pr_payload(
+        repo="forkorg/repo",
+        head_repo_full_name="forkorg/repo",
+        head_repo_fork=True,
+        base_repo_fork=True,
+        head_owner="forkorg",
+        base_owner="forkorg",
+    )
+    assert extract_pr_metadata(internal_on_fork).is_fork is False
+
+    # External fork across different repo/owner
+    external_fork = _make_pr_payload(
+        repo="org/repo",
+        head_repo_full_name="outsider/repo",
+        head_repo_fork=True,
+        head_owner="outsider",
+        base_owner="org",
+    )
+    assert extract_pr_metadata(external_fork).is_fork is True
+
+    # Different full_name even if fork boolean omitted
+    cross_repo = _make_pr_payload(
+        repo="org/repo",
+        head_repo_full_name="other/repo",
+        head_repo_fork=False,
+    )
+    assert extract_pr_metadata(cross_repo).is_fork is True
+
+    # Deleted fork repo (head.repo is null)
+    deleted_fork = _make_pr_payload(repo="org/repo", deleted_head_repo=True)
+    assert extract_pr_metadata(deleted_fork).is_fork is True
+
+    # Missing required fields raise ValueError
+    missing_sha = _make_pr_payload()
+    missing_sha["pull_request"]["head"] = {"ref": "feature"}  # type: ignore[index]
+    with pytest.raises(ValueError):
+        extract_pr_metadata(missing_sha)
+    with pytest.raises(ValueError):
+        route_github_event("pull_request", missing_sha)
+
+    bad_repo = _make_pr_payload(repo="../escape")
+    with pytest.raises(ValueError):
+        route_github_event("pull_request", bad_repo)
+
+    # Ping event returns ignore cleanly
+    assert route_github_event("ping", {"zen": "keep calm"}).action == "ignore"
+
+
+def test_webhook_limits_malformed_json_idempotency_and_async_enqueue(
+    tmp_path: Path,
+) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    enqueued_ids: list[str] = []
+
+    def _notify(job: object) -> None:
+        enqueued_ids.append(job.job_id)  # type: ignore[attr-defined]
+        raise RuntimeError("best-effort callback error must not fail HTTP 202")
+
+    cfg = GitHubAppConfig(
+        app_id="1",
+        webhook_secret="sec123",
+        bind_port=0,
+        debounce_seconds=10.0,
+        max_webhook_body_bytes=DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+    )
+    srv = create_webhook_server(cfg, queue_store=store, on_job_enqueued=_notify)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Oversized Content-Length (> 1 MiB) via urllib.request AND http.client -> 413
+        oversized = b"{" + b" " * DEFAULT_MAX_WEBHOOK_BODY_BYTES + b"}"
+        assert len(oversized) > DEFAULT_MAX_WEBHOOK_BODY_BYTES
+        req_big = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=oversized,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": _sign("sec123", oversized),
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_big:
+            urllib.request.urlopen(req_big, timeout=5)
+        assert exc_big.value.code == 413
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("POST", "/webhook")
+            conn.putheader("Content-Length", str(len(oversized)))
+            conn.putheader("X-GitHub-Event", "pull_request")
+            conn.putheader("X-Hub-Signature-256", "sha256=00")
+            conn.endheaders()
+            resp = conn.getresponse()
+            assert resp.status == 413
+        finally:
+            conn.close()
+
+        # 2. Oversized chunked/streamed body -> 413
+        small_cfg = GitHubAppConfig(
+            app_id="1", webhook_secret="sec123", bind_port=0, max_webhook_body_bytes=1024
+        )
+        small_srv = create_webhook_server(small_cfg, queue_store=store)
+        small_port = small_srv.server_address[1]
+        small_thread = threading.Thread(target=small_srv.serve_forever, daemon=True)
+        small_thread.start()
+        try:
+            chunk_conn = http.client.HTTPConnection("127.0.0.1", small_port, timeout=5)
+            try:
+                chunk_conn.request(
+                    "POST",
+                    "/webhook",
+                    body=iter([b"a" * 600, b"b" * 600]),
+                    headers={
+                        "X-GitHub-Event": "pull_request",
+                        "X-Hub-Signature-256": "sha256=00",
+                    },
+                    encode_chunked=True,
+                )
+                chunk_resp = chunk_conn.getresponse()
+                assert chunk_resp.status == 413
+            finally:
+                chunk_conn.close()
+
+            # Valid chunked body under limit succeeds
+            ok_payload = json.dumps(_make_pr_payload(pr_number=55, head_sha="c0ffee")).encode("utf-8")
+            assert len(ok_payload) <= 1024
+            ok_sig = _sign("sec123", ok_payload)
+            ok_chunk_conn = http.client.HTTPConnection("127.0.0.1", small_port, timeout=5)
+            try:
+                ok_chunk_conn.request(
+                    "POST",
+                    "/webhook",
+                    body=iter([ok_payload[:80], ok_payload[80:]]),
+                    headers={
+                        "X-GitHub-Event": "pull_request",
+                        "X-GitHub-Delivery": "deliv-chunk-ok",
+                        "X-Hub-Signature-256": ok_sig,
+                    },
+                    encode_chunked=True,
+                )
+                ok_resp = ok_chunk_conn.getresponse()
+                assert ok_resp.status == 202
+            finally:
+                ok_chunk_conn.close()
+        finally:
+            small_srv.shutdown()
+            small_srv.server_close()
+
+        # 3. Malformed JSON (signed) -> 400
+        bad_json = b"{not-json"
+        req_bad_json = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=bad_json,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": _sign("sec123", bad_json),
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_bad:
+            urllib.request.urlopen(req_bad_json, timeout=5)
+        assert exc_bad.value.code == 400
+
+        # Non-object JSON -> 400; missing X-GitHub-Event -> 400
+        arr_json = b"[1, 2, 3]"
+        status_arr, body_arr = handle_webhook_request(
+            cfg,
+            {"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": _sign("sec123", arr_json)},
+            arr_json,
+            queue_store=store,
+        )
+        assert status_arr == 400
+        assert body_arr["ok"] is False
+
+        status_no_ev, _ = handle_webhook_request(
+            cfg,
+            {"X-Hub-Signature-256": _sign("sec123", b"{}")},
+            b"{}",
+            queue_store=store,
+        )
+        assert status_no_ev == 400
+
+        # 4. Valid signed fork PR webhook -> 202 Accepted in < 500 ms & enqueued
+        pr_body = json.dumps(
+            _make_pr_payload(
+                repo="org/repo",
+                pr_number=77,
+                head_sha="sha777",
+                head_repo_full_name="forker/repo",
+                head_repo_fork=True,
+                head_owner="forker",
+                base_owner="org",
+            )
+        ).encode("utf-8")
+        pr_headers = {
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": "deliv-unique-77",
+            "X-Hub-Signature-256": _sign("sec123", pr_body),
+            "Content-Type": "application/json",
+        }
+        t0 = time.monotonic()
+        req_ok = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=pr_body,
+            method="POST",
+            headers=pr_headers,
+        )
+        with urllib.request.urlopen(req_ok, timeout=5) as resp:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            assert resp.status == 202
+            assert elapsed_ms < 500.0
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data["ok"] is True
+            assert data["duplicate"] is False
+            assert data["is_fork"] is True
+            first_job_id = data["job_id"]
+
+        jobs = store.list_jobs(repo_full_name="org/repo", pr_number=77)
+        assert len(jobs) == 1
+        assert jobs[0].job_id == first_job_id
+        assert jobs[0].is_fork is True
+        assert jobs[0].status == "debouncing"
+        assert enqueued_ids.count(first_job_id) == 1
+
+        # 5. Duplicate X-GitHub-Delivery -> 200 idempotently, no double-enqueue
+        req_dup = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=pr_body,
+            method="POST",
+            headers=pr_headers,
+        )
+        with urllib.request.urlopen(req_dup, timeout=5) as dup_resp:
+            assert dup_resp.status == 200
+            dup_data = json.loads(dup_resp.read().decode("utf-8"))
+            assert dup_data["ok"] is True
+            assert dup_data["duplicate"] is True
+        assert len(store.list_jobs(repo_full_name="org/repo", pr_number=77)) == 1
+        assert enqueued_ids.count(first_job_id) == 1
+
+        # 6. issue_comment @anvil-review reuses PR SHA & fork status and supersedes prior job
+        comment_body = json.dumps(
+            {
+                "action": "created",
+                "repository": {"full_name": "org/repo"},
+                "issue": {"number": 77, "pull_request": {"url": "https://api.github.com/..."}},
+                "comment": {"body": "@anvil-review please re-check"},
+                "sender": {"login": "bob", "type": "User"},
+            }
+        ).encode("utf-8")
+        req_comment = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=comment_body,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "issue_comment",
+                "X-GitHub-Delivery": "deliv-comment-77",
+                "X-Hub-Signature-256": _sign("sec123", comment_body),
+            },
+        )
+        with urllib.request.urlopen(req_comment, timeout=5) as c_resp:
+            assert c_resp.status == 202
+            c_data = json.loads(c_resp.read().decode("utf-8"))
+            assert c_data["superseded_job_ids"] == [first_job_id]
+        assert store.is_superseded(first_job_id) is True
+
+        # 7. Non-trigger action -> 200 ignored
+        labeled_body = json.dumps(_make_pr_payload(action="labeled", pr_number=78)).encode("utf-8")
+        req_labeled = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=labeled_body,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-labeled-78",
+                "X-Hub-Signature-256": _sign("sec123", labeled_body),
+            },
+        )
+        with urllib.request.urlopen(req_labeled, timeout=5) as l_resp:
+            assert l_resp.status == 200
+            assert json.loads(l_resp.read().decode("utf-8"))["action"] == "ignore"
+        assert store.list_jobs(repo_full_name="org/repo", pr_number=78) == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        store.close()
+
+
+def test_static_case_file_headers_traversal_and_symlink_containment(
+    tmp_path: Path,
+) -> None:
+    cases_root = tmp_path / "cases"
+    case_dir = _make_rendered_case(cases_root, "case-abc")
+    other_case = _make_rendered_case(cases_root, "case-other")
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_text("TOP_SECRET_DATA", encoding="utf-8")
+
+    # Symlink escapes inside case_dir
+    (case_dir / "escape-file.html").symlink_to(outside_secret)
+    (case_dir / "escape-dir").symlink_to(outside_dir)
+    (case_dir / "dangling-escape.html").symlink_to(tmp_path / "nonexistent-outside.txt")
+    (case_dir / "cross-case.html").symlink_to(other_case / "case.html")
+
+    cfg = GitHubAppConfig(
+        app_id="1",
+        webhook_secret="sec123",
+        bind_port=0,
+        cases_dir=cases_root,
+    )
+    servers = create_app_servers(cfg)
+    assert servers.cases_server is None
+    port = servers.webhook_server.server_address[1]
+    thread = threading.Thread(target=servers.webhook_server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # /healthz in combined mode
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as hz:
+            assert hz.status == 200
+            hz_data = json.loads(hz.read().decode("utf-8"))
+            assert hz_data == {"ok": True, "mode": "combined"}
+            assert "sec123" not in json.dumps(hz_data)
+
+        # Static HTML + strict security headers
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/cases/case-abc/case.html", timeout=5
+        ) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "text/html; charset=utf-8"
+            assert (
+                resp.headers["Content-Security-Policy"]
+                == "default-src 'none'; style-src 'self'; img-src 'self'; "
+                "frame-ancestors 'none'; base-uri 'none'"
+            )
+            assert resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert resp.headers["Referrer-Policy"] == "no-referrer"
+            assert resp.headers["Cache-Control"] == "private, no-store"
+            assert resp.headers["X-Frame-Options"] == "DENY"
+            assert b"Hardened Web Test" in resp.read()
+
+        # Trailing slash /cases/<id>/ serves case.html directly
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/cases/case-abc/", timeout=5
+        ) as idx_resp:
+            assert idx_resp.status == 200
+            assert idx_resp.headers["Content-Type"] == "text/html; charset=utf-8"
+            assert b"Hardened Web Test" in idx_resp.read()
+
+        # CSS, MD, JSON Content-Types
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/cases/case-abc/assets/style.css", timeout=5
+        ) as css_resp:
+            assert css_resp.status == 200
+            assert css_resp.headers["Content-Type"] == "text/css; charset=utf-8"
+            assert css_resp.headers["X-Content-Type-Options"] == "nosniff"
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/cases/case-abc/case.md", timeout=5
+        ) as md_resp:
+            assert md_resp.status == 200
+            assert md_resp.headers["Content-Type"] == "text/plain; charset=utf-8"
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/cases/case-abc/case.json", timeout=5
+        ) as js_resp:
+            assert js_resp.status == 200
+            assert js_resp.headers["Content-Type"] == "application/json; charset=utf-8"
+
+        # Path traversal, encoded tricks, dotfiles, and symlink escapes -> 403/404
+        blocked_paths = (
+            "/cases/case-abc/../../outside/secret.txt",
+            "/cases/case-abc/%2e%2e/%2e%2e/outside/secret.txt",
+            "/cases/case-abc/%252e%252e/case-other/case.html",
+            "/cases/case-abc/..\\..\\outside\\secret.txt",
+            "/cases/case-abc/%5c..%5coutside%5csecret.txt",
+            "/cases/case-abc/case.html%00.png",
+            "/cases/case-abc/.case.lock",
+            "/cases/case-abc/%2ecase.lock",
+            "/cases/case-abc/escape-file.html",
+            "/cases/case-abc/escape-dir/secret.txt",
+            "/cases/case-abc/dangling-escape.html",
+            "/cases/case-abc/cross-case.html",
+        )
+        for bad_path in blocked_paths:
+            status, _hdrs, body = _http_get_raw_path("127.0.0.1", port, bad_path)
+            assert status in (403, 404), f"expected 403/404 for {bad_path}, got {status}"
+            assert b"TOP_SECRET_DATA" not in body
+
+        # Non-existent file -> 404
+        miss_status, _, _ = _http_get_raw_path(
+            "127.0.0.1", port, "/cases/case-abc/missing.html"
+        )
+        assert miss_status == 404
+    finally:
+        servers.shutdown_all()
+
+
+def test_split_port_mode_separates_webhook_and_cases_listeners(tmp_path: Path) -> None:
+    cases_root = tmp_path / "cases"
+    _make_rendered_case(cases_root, "case-split")
+    store = QueueStore(tmp_path / "queue.db")
+
+    cfg = GitHubAppConfig(
+        app_id="1",
+        webhook_secret="sec-split",
+        bind_port=0,
+        cases_bind_port=0,
+        cases_dir=cases_root,
+    )
+    servers = create_app_servers(cfg, queue_store=store)
+    assert servers.cases_server is not None
+    wh_port = servers.webhook_server.server_address[1]
+    cases_port = servers.cases_server.server_address[1]
+    assert wh_port != cases_port
+
+    t_wh = threading.Thread(target=servers.webhook_server.serve_forever, daemon=True)
+    t_cs = threading.Thread(target=servers.cases_server.serve_forever, daemon=True)
+    t_wh.start()
+    t_cs.start()
+    try:
+        # Webhook port: /healthz -> mode=webhook, /webhook -> 202, /cases/... -> 404
+        with urllib.request.urlopen(f"http://127.0.0.1:{wh_port}/healthz", timeout=5) as hz:
+            assert json.loads(hz.read().decode("utf-8")) == {"ok": True, "mode": "webhook"}
+
+        with pytest.raises(urllib.error.HTTPError) as exc_wh_case:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{wh_port}/cases/case-split/case.html", timeout=5
+            )
+        assert exc_wh_case.value.code == 404
+
+        pr_body = json.dumps(_make_pr_payload(pr_number=9, head_sha="split999")).encode("utf-8")
+        wh_req = urllib.request.Request(
+            f"http://127.0.0.1:{wh_port}/webhook",
+            data=pr_body,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-split-9",
+                "X-Hub-Signature-256": _sign("sec-split", pr_body),
+            },
+        )
+        with urllib.request.urlopen(wh_req, timeout=5) as wh_resp:
+            assert wh_resp.status == 202
+
+        # Cases port: /healthz -> mode=cases, /cases/... -> 200 with CSP, POST /webhook -> 404
+        with urllib.request.urlopen(f"http://127.0.0.1:{cases_port}/healthz", timeout=5) as chz:
+            assert json.loads(chz.read().decode("utf-8")) == {"ok": True, "mode": "cases"}
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{cases_port}/cases/case-split/case.html", timeout=5
+        ) as cs_resp:
+            assert cs_resp.status == 200
+            assert "default-src 'none'" in cs_resp.headers["Content-Security-Policy"]
+            assert cs_resp.headers["Cache-Control"] == "private, no-store"
+
+        cases_wh_req = urllib.request.Request(
+            f"http://127.0.0.1:{cases_port}/webhook",
+            data=pr_body,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": _sign("sec-split", pr_body),
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_cases_wh:
+            urllib.request.urlopen(cases_wh_req, timeout=5)
+        assert exc_cases_wh.value.code in (404, 405)
+    finally:
+        servers.shutdown_all()
+        store.close()
+
+
+def test_create_cases_server_requires_cases_dir() -> None:
+    cfg = GitHubAppConfig(app_id="1", webhook_secret="sec", bind_port=0, cases_bind_port=0)
+    with pytest.raises(ValueError):
+        create_cases_server(cfg)
+
+
+def test_ipv6_loopback_and_streamed_close_limit(tmp_path: Path) -> None:
+    cases_root = tmp_path / "cases"
+    _make_rendered_case(cases_root, "case-v6")
+    cfg = GitHubAppConfig(
+        app_id="1",
+        webhook_secret="sec-v6",
+        bind_host="::1",
+        bind_port=0,
+        cases_dir=cases_root,
+        max_webhook_body_bytes=128,
+    )
+    try:
+        srv = create_webhook_server(cfg)
+    except OSError:
+        pytest.skip("IPv6 loopback ::1 unavailable in test environment")
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://[::1]:{port}/healthz", timeout=5) as hz:
+            assert hz.status == 200
+            assert json.loads(hz.read().decode("utf-8")) == {"ok": True, "mode": "combined"}
+
+        # Streamed HTTP/1.0 / Connection: close body exceeding max_webhook_body_bytes -> 413
+        with socket.create_connection(("::1", port), timeout=5.0) as sock:
+            body = b"{" + b"x" * 200 + b"}"
+            req = (
+                b"POST /webhook HTTP/1.0\r\n"
+                b"Host: [::1]\r\n"
+                b"Connection: close\r\n"
+                b"X-GitHub-Event: pull_request\r\n"
+                b"\r\n"
+                + body
+            )
+            sock.sendall(req)
+            sock.shutdown(socket.SHUT_WR)
+            resp_raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                resp_raw += chunk
+        status_line = resp_raw.split(b"\r\n", 1)[0].decode("ascii")
+        assert " 413 " in status_line
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _raw_http_request(host: str, port: int, raw_request: bytes) -> tuple[int, dict[str, str], bytes]:
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            buf = sock.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+    raw_resp = b"".join(chunks)
+    head_bytes, _, body = raw_resp.partition(b"\r\n\r\n")
+    lines = head_bytes.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, body
+
+
+def test_review_hardening_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases_root = tmp_path / "cases"
+    case_dir = _make_rendered_case(cases_root, "case-hardened")
+    _make_rendered_case(cases_root, "case with spaces")
+    # Symlink to dotfile .case.lock inside case_dir -> must be blocked with 403
+    (case_dir / "lock-link.txt").symlink_to(case_dir / ".case.lock")
+
+    store = QueueStore(tmp_path / "queue.db")
+    cfg = GitHubAppConfig(
+        app_id="1",
+        webhook_secret="sec-reg",
+        bind_port=0,
+        cases_dir=cases_root,
+    )
+    srv = create_webhook_server(cfg, queue_store=store)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Non-ASCII X-Hub-Signature-256 (sha256=\xff) -> 401 JSON cleanly
+        assert verify_webhook_signature("sec-reg", b"{}", "sha256=\xff") is False
+        raw_non_ascii_req = (
+            b"POST /webhook HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+            + b"Connection: close\r\n"
+            + b"X-GitHub-Event: pull_request\r\n"
+            + b"X-Hub-Signature-256: sha256=\xff\r\n"
+            + b"Content-Length: 2\r\n\r\n{}"
+        )
+        st_sig, hdr_sig, body_sig = _raw_http_request("127.0.0.1", port, raw_non_ascii_req)
+        assert st_sig == 401
+        assert hdr_sig["content-type"].startswith("application/json")
+        assert json.loads(body_sig.decode("utf-8"))["ok"] is False
+
+        # 2. Malformed payload with X-GitHub-Delivery -> 400 and does NOT poison delivery_id
+        incomplete_pr = json.dumps(
+            {
+                "action": "opened",
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {"number": 88, "head": {}},
+            }
+        ).encode("utf-8")
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=incomplete_pr,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-retry-88",
+                "X-Hub-Signature-256": _sign("sec-reg", incomplete_pr),
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_incomplete:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert exc_incomplete.value.code == 400
+
+        valid_pr = json.dumps(_make_pr_payload(pr_number=88, head_sha="retry88")).encode("utf-8")
+        retry_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=valid_pr,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-retry-88",
+                "X-Hub-Signature-256": _sign("sec-reg", valid_pr),
+            },
+        )
+        with urllib.request.urlopen(retry_req, timeout=5) as retry_resp:
+            assert retry_resp.status == 202
+            retry_data = json.loads(retry_resp.read().decode("utf-8"))
+            assert retry_data["duplicate"] is False
+        assert len(store.list_jobs(repo_full_name="org/repo", pr_number=88)) == 1
+
+        # 3. Malformed IPv6 URI -> 400 JSON cleanly
+        st_uri, _, body_uri = _raw_http_request(
+            "127.0.0.1",
+            port,
+            b"GET http://[bad/cases/a HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert st_uri == 400
+        assert json.loads(body_uri.decode("utf-8"))["ok"] is False
+
+        # 4. Strict RFC 9112 hex chunk size (+5, 0x5) & >8KiB trailer rejection
+        for bad_chunk in (b"+5\r\nhello\r\n0\r\n\r\n", b"0x5\r\nhello\r\n0\r\n\r\n"):
+            chunk_req = (
+                b"POST /webhook HTTP/1.1\r\n"
+                + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                + b"Connection: close\r\n"
+                + b"Transfer-Encoding: chunked\r\n"
+                + b"X-GitHub-Event: pull_request\r\n\r\n"
+                + bad_chunk
+            )
+            st_chk, _, _ = _raw_http_request("127.0.0.1", port, chunk_req)
+            assert st_chk == 400
+
+        oversized_trailer = b"0\r\nX-Big: " + (b"a" * 9000) + b"\r\n\r\n"
+        trailer_req = (
+            b"POST /webhook HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+            + b"Connection: close\r\n"
+            + b"Transfer-Encoding: chunked\r\n"
+            + b"X-GitHub-Event: pull_request\r\n\r\n"
+            + oversized_trailer
+        )
+        st_trl, _, _ = _raw_http_request("127.0.0.1", port, trailer_req)
+        assert st_trl == 400
+
+        # 5. PUT/DELETE/PATCH -> 405 + Allow header
+        for method in ("PUT", "DELETE", "PATCH"):
+            req_m = urllib.request.Request(
+                f"http://127.0.0.1:{port}/webhook", data=b"{}", method=method
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_m:
+                urllib.request.urlopen(req_m, timeout=5)
+            assert exc_m.value.code == 405
+            assert exc_m.value.headers.get("Allow") == "POST"
+
+        # 6. /cases/case%20with%20spaces -> 302 to /cases/case%20with%20spaces/case.html
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/cases/case%20with%20spaces")
+            r_redir = conn.getresponse()
+            r_redir.read()
+            assert r_redir.status == 302
+            assert r_redir.getheader("Location") == "/cases/case%20with%20spaces/case.html"
+
+            # 7. HEAD /healthz and HEAD /cases/...
+            conn.request("HEAD", "/healthz")
+            r_h1 = conn.getresponse()
+            assert r_h1.status == 200
+            assert r_h1.read() == b""
+
+            conn.request("HEAD", "/cases/case-hardened/case.html")
+            r_h2 = conn.getresponse()
+            assert r_h2.status == 200
+            assert int(r_h2.getheader("Content-Length") or "0") > 0
+            assert r_h2.read() == b""
+        finally:
+            conn.close()
+
+        # 8. Symlink to .case.lock -> 403
+        st_lock, _, _ = _raw_http_request(
+            "127.0.0.1",
+            port,
+            b"GET /cases/case-hardened/lock-link.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert st_lock == 403
+
+        # 9. "pull_request": null on issue_comment -> ignored cleanly
+        issue_null_pr = {
+            "action": "created",
+            "repository": {"full_name": "org/repo"},
+            "issue": {"number": 5, "pull_request": None},
+            "comment": {"body": "Hey @anvil-review"},
+            "sender": {"login": "alice", "type": "User"},
+        }
+        res_null = route_github_event("issue_comment", issue_null_pr)
+        assert res_null.action == "ignore"
+        assert "not a pull request" in res_null.reason
+
+        # 10. Unhandled queue_store error -> clean 500 JSON without stderr traceback
+        store.close()
+        err_pr = json.dumps(_make_pr_payload(pr_number=90, head_sha="err90")).encode("utf-8")
+        err_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=err_pr,
+            method="POST",
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-err-90",
+                "X-Hub-Signature-256": _sign("sec-reg", err_pr),
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_500:
+            urllib.request.urlopen(err_req, timeout=5)
+        assert exc_500.value.code == 500
+        err_payload = json.loads(exc_500.value.read().decode("utf-8"))
+        assert err_payload == {"ok": False, "error": "Internal server error"}
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        store.close()
