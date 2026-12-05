@@ -58,11 +58,12 @@ def test_build_sanitized_env_strips_ambient_secrets(monkeypatch: pytest.MonkeyPa
         assert secret_key not in env
 
 
-def test_claude_command_restricted_and_fallback_and_schema() -> None:
+def test_claude_command_confinement_stdin_and_json_output(tmp_path: Path) -> None:
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
-    cmd = ClaudeHarness(supports_restricted=True).build_command(
+    harness = ClaudeHarness(supports_restricted=True, supports_safe_mode=True)
+    cmd = harness.build_command(
         prompt="HUGE_DIFF_PAYLOAD",
-        system_prompt="role text",
+        system_prompt="SYS_ROLE_SECRET",
         cwd="/tmp/repo",
         model="sonnet",
         effort="high",
@@ -70,69 +71,144 @@ def test_claude_command_restricted_and_fallback_and_schema() -> None:
     )
     assert cmd[0] == "claude"
     assert "--bare" not in cmd
+    assert "--safe-mode" in cmd
     assert "--restricted" in cmd
     assert "--setting-sources" not in cmd
+    assert cmd[cmd.index("--output-format") + 1] == "json"
     assert cmd[cmd.index("--permission-mode") + 1] == "plan"
     assert cmd[cmd.index("--tools") + 1] == "Read,Glob,Grep"
     assert "--strict-mcp-config" in cmd
     assert cmd[cmd.index("--mcp-config") + 1] == '{"mcpServers":{}}'
     assert "--no-session-persistence" in cmd
     assert "--disable-slash-commands" in cmd
+    assert "--append-system-prompt" not in cmd
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == schema
-    assert cmd[cmd.index("--append-system-prompt") + 1] == "role text"
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert cmd[cmd.index("--effort") + 1] == "high"
     assert all("HUGE_DIFF_PAYLOAD" not in arg for arg in cmd)
+    assert all("SYS_ROLE_SECRET" not in arg for arg in cmd)
 
-    fallback_cmd = ClaudeHarness(supports_restricted=False).build_command(
+    seen_stdin: list[str | None] = []
+
+    def exec_structured(
+        exec_cmd: list[str],
+        stdin_text: str | None,
+        cwd: Path,
+        timeout_s: int,
+        env: dict[str, str],
+    ) -> tuple[int, str, str]:
+        seen_stdin.append(stdin_text)
+        return (
+            0,
+            json.dumps(
+                {
+                    "type": "result",
+                    "result": "preamble ignored",
+                    "structured_output": {"ok": True},
+                }
+            ),
+            "",
+        )
+
+    res = harness.run(
+        prompt="HUGE_DIFF_PAYLOAD",
+        system_prompt="SYS_ROLE_SECRET",
+        cwd=tmp_path,
+        json_schema=schema,
+        executor=exec_structured,
+    )
+    assert res.exit_code == 0
+    assert json.loads(res.stdout) == {"ok": True}
+    assert seen_stdin[0] is not None
+    assert "## System Role\n\nSYS_ROLE_SECRET" in seen_stdin[0]
+    assert "HUGE_DIFF_PAYLOAD" in seen_stdin[0]
+
+    # Fallback to "result" field when structured_output is absent
+    res_fallback = harness.run(
+        prompt="diff",
+        system_prompt="role",
+        cwd=tmp_path,
+        json_schema=schema,
+        executor=lambda *_: (0, json.dumps({"type": "result", "result": "plain body"}), ""),
+    )
+    assert res_fallback.stdout == "plain body"
+
+    fallback_cmd = ClaudeHarness(
+        supports_restricted=False, supports_safe_mode=False
+    ).build_command(
         prompt="check diff",
         system_prompt="role text",
         cwd="/tmp/repo",
     )
+    assert fallback_cmd[fallback_cmd.index("--output-format") + 1] == "text"
+    assert "--safe-mode" not in fallback_cmd
     assert "--restricted" not in fallback_cmd
     assert fallback_cmd[fallback_cmd.index("--setting-sources") + 1] == "user"
 
 
-def test_claude_probes_restricted_from_help(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_claude_probes_flags_and_does_not_cache_transient_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr("anvil_review.harnesses.shutil.which", lambda b: f"/usr/bin/{b}")
+    calls = {"n": 0}
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
         if "--help" in cmd:
             return subprocess.CompletedProcess(
-                cmd, 0, stdout="Usage: claude --setting-sources user --json-schema", stderr=""
+                cmd,
+                0,
+                stdout="Usage: claude --safe-mode --setting-sources user --json-schema",
+                stderr="",
             )
         return subprocess.CompletedProcess(cmd, 0, stdout="2.0.0", stderr="")
 
     monkeypatch.setattr("anvil_review.harnesses.subprocess.run", fake_run)
-    cmd = ClaudeHarness().build_command(
-        prompt="diff", system_prompt="role", cwd="/tmp/repo"
-    )
-    assert "--restricted" not in cmd
-    assert cmd[cmd.index("--setting-sources") + 1] == "user"
+    harness = ClaudeHarness()
+    # Transient timeout falls back safely without poisoning instance cache
+    cmd1 = harness.build_command(prompt="diff", system_prompt="role", cwd="/tmp/repo")
+    assert "--restricted" not in cmd1
+    assert "--safe-mode" not in cmd1
+    assert cmd1[cmd1.index("--setting-sources") + 1] == "user"
+
+    # Next call probes again and caches successful help output
+    cmd2 = harness.build_command(prompt="diff", system_prompt="role", cwd="/tmp/repo")
+    assert "--safe-mode" in cmd2
+    assert "--restricted" not in cmd2
+    assert cmd2[cmd2.index("--setting-sources") + 1] == "user"
 
 
-def test_codex_command_read_only_untrusted_and_schema(tmp_path: Path) -> None:
+def test_codex_command_hardened_and_run_tempfiles_and_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cmd = CodexHarness().build_command(
         prompt="HUGE_DIFF_PAYLOAD",
-        system_prompt="role text",
+        system_prompt="SYS_ROLE",
         cwd="/tmp/repo",
         model="gpt-5.4",
-        effort="medium",
+        effort='high"quote',
         output_file="/tmp/out.md",
         schema_file="/tmp/schema.json",
     )
     assert cmd[:4] == ["codex", "exec", "--sandbox", "read-only"]
     assert "--ephemeral" in cmd
+    assert "--ignore-rules" in cmd
     assert "project_doc_max_bytes=0" in cmd
+    assert "features.hooks=false" in cmd
+    assert "features.plugins=false" in cmd
     assert cmd[cmd.index("-o") + 1] == "/tmp/out.md"
     assert cmd[cmd.index("--output-schema") + 1] == "/tmp/schema.json"
     assert cmd[cmd.index("-C") + 1] == "/tmp/repo"
     assert cmd[cmd.index("-m") + 1] == "gpt-5.4"
-    assert 'model_reasoning_effort="medium"' in cmd
+    assert 'model_reasoning_effort="high\\"quote"' in cmd
     assert cmd[-1] == "-"
     assert all("HUGE_DIFF_PAYLOAD" not in arg for arg in cmd)
+    assert all("SYS_ROLE" not in arg for arg in cmd)
 
-    captured: dict[str, object] = {}
+    # Custom executor skips host -o temp file and reads stdout cleanly
+    seen_exec: dict[str, object] = {}
 
     def fake_exec(
         exec_cmd: list[str],
@@ -142,14 +218,11 @@ def test_codex_command_read_only_untrusted_and_schema(tmp_path: Path) -> None:
         env: dict[str, str],
     ) -> tuple[int, str, str]:
         schema_path = Path(exec_cmd[exec_cmd.index("--output-schema") + 1])
-        captured["cmd"] = exec_cmd
-        captured["schema_path"] = schema_path
-        captured["schema_content"] = json.loads(schema_path.read_text(encoding="utf-8"))
-        captured["stdin"] = stdin_text
-        captured["env"] = env
-        out_path = Path(exec_cmd[exec_cmd.index("-o") + 1])
-        out_path.write_text('{"verdict": "Approve"}', encoding="utf-8")
-        return 0, "", ""
+        seen_exec["cmd"] = exec_cmd
+        seen_exec["schema_path"] = schema_path
+        seen_exec["schema_content"] = json.loads(schema_path.read_text(encoding="utf-8"))
+        seen_exec["stdin"] = stdin_text
+        return 0, '{"verdict": "Approve"}', ""
 
     res = CodexHarness().run(
         prompt="BIG_DIFF",
@@ -160,13 +233,38 @@ def test_codex_command_read_only_untrusted_and_schema(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0
     assert res.stdout == '{"verdict": "Approve"}'
-    assert captured["schema_content"] == {"type": "object"}
-    assert not Path(captured["schema_path"]).exists()
-    assert "SYS_ROLE" in str(captured["stdin"])
-    assert "BIG_DIFF" in str(captured["stdin"])
+    assert "-o" not in list(seen_exec["cmd"])  # type: ignore[arg-type]
+    assert seen_exec["schema_content"] == {"type": "object"}
+    assert not Path(seen_exec["schema_path"]).exists()  # type: ignore[arg-type]
+    assert "SYS_ROLE" in str(seen_exec["stdin"])
+    assert "BIG_DIFF" in str(seen_exec["stdin"])
+
+    # Existing schema file path is preserved and NOT deleted in finally
+    existing_schema = tmp_path / "existing-schema.json"
+    existing_schema.write_text('{"type": "object"}', encoding="utf-8")
+    seen_local: dict[str, Path] = {}
+
+    def fake_subproc(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_p = Path(cmd[cmd.index("-o") + 1])
+        seen_local["out"] = out_p
+        seen_local["schema"] = Path(cmd[cmd.index("--output-schema") + 1])
+        out_p.write_text("from-output-file", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("anvil_review.harnesses.subprocess.run", fake_subproc)
+    local_res = CodexHarness().run(
+        prompt="diff",
+        system_prompt="role",
+        cwd=tmp_path,
+        json_schema=str(existing_schema),
+    )
+    assert local_res.stdout == "from-output-file"
+    assert not seen_local["out"].exists()
+    assert seen_local["schema"] == existing_schema
+    assert existing_schema.exists()
 
 
-def test_agy_uses_stdin_ndjson_and_extracts_stream_result(
+def test_agy_uses_real_stream_json_wire_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "secret-gh-token")
@@ -188,10 +286,12 @@ def test_agy_uses_stdin_ndjson_and_extracts_stream_result(
     assert cmd[cmd.index("--input-format") + 1] == "stream-json"
     assert cmd[cmd.index("--output-format") + 1] == "stream-json"
     assert "--disable-slash-commands" in cmd
+    assert cmd[cmd.index("--settings") + 1] == '{"mcpServers":{}}'
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == schema
     assert all("LARGE_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
     assert all("SYS_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
     assert not any(arg.startswith("-p=") for arg in cmd)
+    assert "-p" not in cmd
 
     seen: dict[str, object] = {}
 
@@ -207,13 +307,15 @@ def test_agy_uses_stdin_ndjson_and_extracts_stream_result(
         seen["env"] = env
         ndjson = "\n".join(
             [
-                json.dumps({"type": "init"}),
-                json.dumps({"type": "step_update", "step_type": "thinking"}),
+                json.dumps({"event": "init"}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "thinking"}}),
                 json.dumps(
                     {
-                        "type": "result",
-                        "status": "SUCCESS",
-                        "structured_output": {"summary": "clean"},
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "structured_output": {"summary": "clean"},
+                        },
                     }
                 ),
             ]
@@ -231,21 +333,33 @@ def test_agy_uses_stdin_ndjson_and_extracts_stream_result(
     assert json.loads(res.stdout) == {"summary": "clean"}
     payload = json.loads(str(seen["stdin"]))
     assert payload == {
-        "type": "user",
+        "event": "user",
         "message": {
-            "role": "user",
-            "content": "SYS_PROMPT_NEVER_IN_ARGV\n\nLARGE_PROMPT_NEVER_IN_ARGV",
+            "content": "## System Role\n\nSYS_PROMPT_NEVER_IN_ARGV\n\n---\n\nLARGE_PROMPT_NEVER_IN_ARGV",
         },
     }
     env = dict(seen["env"])  # type: ignore[arg-type]
     assert "GITHUB_TOKEN" not in env
     assert "AWS_SECRET_ACCESS_KEY" not in env
 
+    # Verify fallback to nested "response" and legacy "type": "result"
+    resp_only = harness.run(
+        prompt="p",
+        system_prompt="",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok text"}}),
+            "",
+        ),
+    )
+    assert resp_only.stdout == "ok text"
 
-def test_pi_command_hardened_and_schema_prompt_fallback(tmp_path: Path) -> None:
+
+def test_pi_command_hardened_stdin_and_schema_prompt_fallback(tmp_path: Path) -> None:
     cmd = PiHarness().build_command(
         prompt="HUGE_DIFF",
-        system_prompt="role",
+        system_prompt="SYS_ROLE_SECRET",
         cwd=tmp_path,
         model="provider/id",
         effort="high",
@@ -258,10 +372,14 @@ def test_pi_command_hardened_and_schema_prompt_fallback(tmp_path: Path) -> None:
     assert cmd[cmd.index("--tools") + 1] == "read,grep,find,ls"
     assert "--no-extensions" in cmd
     assert "--no-skills" in cmd
-    assert cmd[cmd.index("--append-system-prompt") + 1] == "role"
+    assert "--no-context-files" in cmd
+    assert "--no-prompt-templates" in cmd
+    assert "--no-approve" in cmd
+    assert "--append-system-prompt" not in cmd
     assert cmd[cmd.index("--model") + 1] == "provider/id"
     assert cmd[cmd.index("--thinking") + 1] == "high"
     assert all("HUGE_DIFF" not in arg for arg in cmd)
+    assert all("SYS_ROLE_SECRET" not in arg for arg in cmd)
     assert "--json-schema" not in cmd
 
     seen_stdin: list[str | None] = []
@@ -278,13 +396,14 @@ def test_pi_command_hardened_and_schema_prompt_fallback(tmp_path: Path) -> None:
 
     res = PiHarness().run(
         prompt="HUGE_DIFF",
-        system_prompt="role",
+        system_prompt="SYS_ROLE_SECRET",
         cwd=tmp_path,
         json_schema={"type": "object", "required": ["ok"]},
         executor=fake_exec,
     )
     assert res.exit_code == 0
     assert seen_stdin[0] is not None
+    assert "## System Role\n\nSYS_ROLE_SECRET" in seen_stdin[0]
     assert "HUGE_DIFF" in seen_stdin[0]
     assert "```json" in seen_stdin[0]
     assert '"required":["ok"]' in seen_stdin[0]
@@ -324,13 +443,13 @@ def test_mock_harness_schema_and_custom_executor(tmp_path: Path) -> None:
         stderr="",
         duration_s=0.1,
     )
-    injected = ClaudeHarness(supports_restricted=True, executor=lambda *_: custom_res).run(
-        prompt="p", system_prompt="s", cwd=tmp_path
-    )
+    injected = ClaudeHarness(
+        supports_restricted=True, supports_safe_mode=True, executor=lambda *_: custom_res
+    ).run(prompt="p", system_prompt="s", cwd=tmp_path)
     assert injected is custom_res
 
 
-def test_default_subprocess_runner_strips_secrets(
+def test_default_subprocess_runner_strips_secrets_and_handles_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_should_not_leak")
@@ -342,13 +461,52 @@ def test_default_subprocess_runner_strips_secrets(
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr("anvil_review.harnesses.subprocess.run", fake_subproc_run)
-    res = ClaudeHarness(supports_restricted=True).run(
+    res = ClaudeHarness(supports_restricted=True, supports_safe_mode=True).run(
         prompt="diff text", system_prompt="sys", cwd=tmp_path
     )
     assert res.exit_code == 0
     assert res.stdout == "ok"
     assert "GITHUB_TOKEN" not in captured_env
     assert "AWS_SECRET_ACCESS_KEY" not in captured_env
+
+    def raise_timeout(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5, output=b"partial", stderr=b"err")
+
+    monkeypatch.setattr("anvil_review.harnesses.subprocess.run", raise_timeout)
+    timed_out = PiHarness().run(prompt="p", system_prompt="s", cwd=tmp_path, timeout_s=5)
+    assert timed_out.exit_code == 124
+    assert timed_out.stdout == "partial"
+    assert "[timed out after 5s]" in timed_out.stderr
+
+    def raise_missing(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("not found")
+
+    monkeypatch.setattr("anvil_review.harnesses.subprocess.run", raise_missing)
+    missing = PiHarness().run(prompt="p", system_prompt="s", cwd=tmp_path)
+    assert missing.exit_code == 127
+    assert "not found" in missing.stderr
+
+
+def test_probe_ignores_nonzero_exit_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("anvil_review.harnesses.shutil.which", lambda b: f"/usr/bin/{b}")
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        exe = Path(cmd[0]).name
+        if exe == "claude":
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="unknown option --restricted"
+            )
+        if exe == "codex":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("anvil_review.harnesses.subprocess.run", fake_run)
+    probe = probe_harnesses()
+    assert probe["claude"]["version"] is None
+    assert probe["claude"]["supports_json_schema"] is False
+    assert probe["claude"]["confinement_mode"] == "setting-sources"
+    assert probe["codex"]["version"] is None
+    assert probe["codex"]["supports_json_schema"] is False
 
 
 def test_registry_lookup_and_probe_fields(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,7 +523,9 @@ def test_registry_lookup_and_probe_fields(monkeypatch: pytest.MonkeyPatch) -> No
             versions = {"claude": "2.1.325 (Claude Code)", "codex": "codex-cli 0.153.4", "pi": "0.85.1"}
             return subprocess.CompletedProcess(cmd, 0, stdout=versions[exe], stderr="")
         if exe == "claude" and "--help" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="--restricted --json-schema", stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="--safe-mode --restricted --json-schema", stderr=""
+            )
         if exe == "codex" and cmd[1:3] == ["exec", "--help"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="--sandbox --output-schema", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
