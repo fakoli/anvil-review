@@ -709,10 +709,13 @@ def test_post_render_command_failure_marks_job_failed(tmp_path: Path) -> None:
 
 
 def test_explicit_supersede_in_flight_and_default_checkout_cleanup_on_bad_sha(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo_dir = tmp_path / "repos" / "org" / "badsha"
     _init_sample_git_repo(repo_dir)
+    checkout_tmp = tmp_path / "isolated_tmp"
+    checkout_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(checkout_tmp))
     checkout_mgr = DefaultGitCheckoutManager(repos_dir=tmp_path / "repos")
 
     store = QueueStore(tmp_path / "queue.db")
@@ -720,8 +723,7 @@ def test_explicit_supersede_in_flight_and_default_checkout_cleanup_on_bad_sha(
         bad_job, _ = store.enqueue_job("org/badsha", 1, "deadbeef" * 5, base_ref="main")
         with pytest.raises(Exception):
             checkout_mgr.prepare(bad_job)
-        # Ensure no leftover anvil-review-checkout-* directories remain if prepare fails midway
-        # (DefaultGitCheckoutManager cleans up its TemporaryDirectory in except BaseException)
+        assert list(checkout_tmp.glob("anvil-review-checkout-*")) == []
     finally:
         store.close()
 
@@ -977,4 +979,406 @@ def test_bounded_concurrent_workers_run_distinct_prs_in_parallel(tmp_path: Path)
         assert stats.failed == 0
     finally:
         coord.stop(timeout=2.0)
+        store.close()
+
+
+def test_credential_redaction_git_config_symlinks_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anvil_review.coordinator import CoordinatorError
+
+    secret_token = "SECRET_TOKEN_XYZ_987654"
+    secret_url_template = f"https://x-access-token:{secret_token}@github.com/{{repo_full_name}}.git"
+
+    # 1. Successful clone from local repo while injecting HTTPS credentials template via resolver/clone check:
+    # Intercept subprocess.run to verify git flags (-c core.symlinks=false, -c core.hooksPath=/dev/null),
+    # clean argv (token stripped into GIT_CONFIG_* env), and clean .git/config after clone.
+    repo_dir = tmp_path / "upstream"
+    _, head_sha = _init_sample_git_repo(repo_dir)
+    recorded_cmds: list[tuple[list[str], dict[str, str]]] = []
+    real_run = subprocess.run
+
+    def _intercept_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and cmd and cmd[0] == "git":
+            env_dict = dict(kwargs.get("env") or {})
+            recorded_cmds.append((list(cmd), env_dict))
+            # Rewrite clean https://github.com/org/repo.git to local repo_dir for real git execution
+            rewritten = [
+                str(repo_dir) if arg == "https://github.com/org/repo.git" else arg
+                for arg in cmd
+            ]
+            return real_run(rewritten, *args, **kwargs)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _intercept_run)
+
+    checkout_mgr = DefaultGitCheckoutManager(repo_url_template=secret_url_template)
+    store = QueueStore(tmp_path / "queue.db")
+    try:
+        job, _ = store.enqueue_job("org/repo", 1, head_sha, base_ref="main")
+        prepared = checkout_mgr.prepare(job)
+        try:
+            git_config_text = (prepared.checkout_dir / ".git" / "config").read_text(encoding="utf-8")
+            assert secret_token not in git_config_text
+            assert "x-access-token" not in git_config_text
+            assert any(
+                "-c" in cmd and "core.symlinks=false" in cmd and "core.hooksPath=/dev/null" in cmd
+                for cmd, _ in recorded_cmds
+            )
+            clone_cmds = [(cmd, env) for cmd, env in recorded_cmds if "clone" in cmd]
+            assert clone_cmds
+            clone_argv, clone_env = clone_cmds[0]
+            assert all(secret_token not in part for part in clone_argv)
+            assert clone_env.get("GIT_CONFIG_COUNT") == "1"
+            assert "AUTHORIZATION" in clone_env.get("GIT_CONFIG_VALUE_0", "").upper()
+        finally:
+            if prepared.cleanup:
+                prepared.cleanup()
+
+        # 2. Clone failure redacts token in QueueStore.error, outcome["error"], and on_failed
+        store2 = QueueStore(tmp_path / "queue_fail.db")
+        try:
+            def _fail_clone(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+                if isinstance(cmd, list) and "clone" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        128,
+                        stdout="",
+                        stderr=f"fatal: unable to access 'https://x-access-token:{secret_token}@github.com/org/repo.git/': 403",
+                    )
+                return real_run(cmd, *args, **kwargs)
+
+            monkeypatch.setattr(subprocess, "run", _fail_clone)
+            publisher = RecordingPublisher()
+            coord = ReviewCoordinator(
+                store2,
+                CoordinatorConfig(cases_dir=tmp_path / "cases", repo_url_template=secret_url_template),
+                publisher=publisher,
+            )
+            j_fail, _ = coord.enqueue_pr_event("org/repo", 2, head_sha, base_ref="main")
+            out_fail = coord.run_once()
+            assert out_fail is not None and out_fail["status"] == "failed"
+            assert secret_token not in str(out_fail["error"])
+            j_fail_row = store2.get_job(j_fail.job_id)
+            assert j_fail_row is not None and j_fail_row.error is not None
+            assert secret_token not in j_fail_row.error
+            failed_ev = publisher.events_of("failed")[-1]
+            assert secret_token not in str(failed_ev[3])
+
+            # 3. TimeoutExpired inside _run_git_cmd raises CoordinatorError with redacted stderr and no __cause__
+            def _timeout_clone(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+                if isinstance(cmd, list) and "clone" in cmd:
+                    raise subprocess.TimeoutExpired(
+                        cmd=["git", "clone", f"https://x-access-token:{secret_token}@github.com/org/repo.git"],
+                        timeout=5,
+                        stderr=f"timed out fetching https://x-access-token:{secret_token}@github.com/org/repo.git".encode("utf-8"),
+                    )
+                return real_run(cmd, *args, **kwargs)
+
+            monkeypatch.setattr(subprocess, "run", _timeout_clone)
+            with pytest.raises(CoordinatorError) as exc_info:
+                checkout_mgr.prepare(job)
+            assert secret_token not in str(exc_info.value)
+            assert exc_info.value.__cause__ is None
+
+            j_to, _ = coord.enqueue_pr_event("org/repo", 3, head_sha, base_ref="main")
+            out_to = coord.run_once()
+            assert out_to is not None and out_to["status"] == "failed"
+            assert secret_token not in str(out_to["error"])
+            assert secret_token not in str(store2.get_job(j_to.job_id).error)  # type: ignore[union-attr]
+        finally:
+            store2.close()
+    finally:
+        store.close()
+
+
+def test_payload_fork_detection_and_sandbox_backend_mutation_guard(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    runner_calls = 0
+
+    def _runner(**kwargs: Any) -> dict[str, Any]:
+        nonlocal runner_calls
+        runner_calls += 1
+        return {"ok": True, "status": "completed"}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(cases_dir=tmp_path / "cases", sandbox_backend="local"),
+        publisher=publisher,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_runner,
+    )
+    try:
+        # 1. head.repo.fork=True in payload even with is_fork=False
+        j1, _ = coord.enqueue_pr_event(
+            "org/repo",
+            1,
+            "sha-p1",
+            is_fork=False,
+            payload={"pull_request": {"head": {"repo": {"fork": True, "full_name": "attacker/repo"}}}},
+        )
+        assert j1.is_fork is True
+        r1 = coord.run_once()
+        assert r1 is not None and r1["status"] == "failed"
+        assert "external_fork_requires_openshell" in str(r1["error"])
+
+        # 2. Direct QueueStore insert with is_fork=False and deleted fork head.repo=None -> _execute_job catches it
+        j2, _ = store.enqueue_job(
+            "org/repo",
+            2,
+            "sha-p2",
+            is_fork=False,
+            payload={"pull_request": {"head": {"sha": "sha-p2", "repo": None}}},
+        )
+        r2 = coord.run_once()
+        assert r2 is not None and r2["status"] == "failed"
+        assert "external_fork_requires_openshell" in str(r2["error"])
+        assert store.get_job(j2.job_id).status == "failed"  # type: ignore[union-attr]
+
+        # 3. Cross-repo head.repo.full_name != base.repo.full_name
+        j3, _ = store.enqueue_job(
+            "org/repo",
+            3,
+            "sha-p3",
+            is_fork=False,
+            payload={
+                "pull_request": {
+                    "base": {"repo": {"full_name": "org/repo"}},
+                    "head": {"repo": {"fork": False, "full_name": "external/repo"}},
+                }
+            },
+        )
+        r3 = coord.run_once()
+        assert r3 is not None and r3["status"] == "failed"
+        assert "external_fork_requires_openshell" in str(r3["error"])
+        assert store.get_job(j3.job_id).status == "failed"  # type: ignore[union-attr]
+        assert runner_calls == 0
+    finally:
+        store.close()
+
+    # 4. Post-init mutation of sandbox_config.backend cannot downgrade openshell
+    store2 = QueueStore(tmp_path / "queue2.db")
+    pub2 = RecordingPublisher()
+    cfg_os = CoordinatorConfig(
+        cases_dir=tmp_path / "cases2",
+        sandbox_backend="openshell",
+        sandbox_config=SandboxConfig(backend="openshell"),
+    )
+    cfg_os.sandbox_config = SandboxConfig(backend="local")  # type: ignore[assignment]
+    coord2 = ReviewCoordinator(
+        store2,
+        cfg_os,
+        publisher=pub2,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_runner,
+    )
+    try:
+        j_mut, _ = coord2.enqueue_pr_event("org/repo", 4, "sha-mut", is_fork=True)
+        res_mut = coord2.run_once()
+        assert res_mut is not None and res_mut["status"] == "failed"
+        assert "CoordinatorError" in str(res_mut["error"])
+        assert store2.get_job(j_mut.job_id).status == "failed"  # type: ignore[union-attr]
+        assert runner_calls == 0
+    finally:
+        store2.close()
+
+
+def test_repo_and_ref_validation_and_head_base_ref_resolution(tmp_path: Path) -> None:
+    from anvil_review.coordinator import CoordinatorError
+    from anvil_review.git_context import collect_diff_context
+
+    repos_dir = tmp_path / "repos"
+    repos_dir.mkdir()
+    outside_repo = tmp_path / "outside"
+    _init_sample_git_repo(outside_repo)
+
+    # Symlink inside repos_dir escaping outside_repo must be rejected
+    (repos_dir / "org").mkdir()
+    (repos_dir / "org" / "escape.git").symlink_to(outside_repo)
+
+    # Valid repo inside repos_dir
+    valid_repo = repos_dir / "org" / "valid"
+    base_sha, head_sha = _init_sample_git_repo(valid_repo)
+
+    store = QueueStore(tmp_path / "queue.db")
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(cases_dir=tmp_path / "cases", repos_dir=repos_dir),
+    )
+    checkout_mgr = DefaultGitCheckoutManager(repos_dir=repos_dir)
+    try:
+        with pytest.raises(CoordinatorError):
+            coord.enqueue_pr_event("../../escape", 1, head_sha)
+
+        bad_escape_job, _ = store.enqueue_job("org/escape", 1, head_sha, base_ref="main")
+        with pytest.raises(CoordinatorError):
+            checkout_mgr.prepare(bad_escape_job)
+
+        for bad_ref in ("main..other", "HEAD:refs/heads/main", "main@{1}"):
+            bad_ref_job, _ = store.enqueue_job("org/valid", 1, head_sha, base_ref=bad_ref)
+            with pytest.raises(CoordinatorError):
+                checkout_mgr.prepare(bad_ref_job)
+
+        # base_ref="HEAD" must resolve to base_sha BEFORE detaching HEAD to head_sha
+        head_base_job, _ = store.enqueue_job("org/valid", 2, head_sha, base_ref="HEAD")
+        prepared = checkout_mgr.prepare(head_base_job)
+        try:
+            assert prepared.base_ref == base_sha
+            assert prepared.base_ref != head_sha
+            diff_ctx = collect_diff_context(
+                prepared.checkout_dir, prepared.base_ref, prepared.head_ref
+            )
+            assert diff_ctx.changed_files == ["app.py"]
+        finally:
+            if prepared.cleanup:
+                prepared.cleanup()
+    finally:
+        store.close()
+
+
+def test_stop_timeout_escalation_cancels_and_joins_workers(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    started = threading.Event()
+    cleanup_done = threading.Event()
+
+    def _blocking_runner(**kwargs: Any) -> dict[str, Any]:
+        started.set()
+        try:
+            kwargs["cancel_event"].wait(timeout=10.0)
+            return {"ok": False, "status": "failed", "status_reason": "cancelled"}
+        finally:
+            time.sleep(0.05)
+            cleanup_done.set()
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(cases_dir=tmp_path / "cases", poll_interval_s=0.02),
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_blocking_runner,
+    )
+    try:
+        j, _ = coord.enqueue_pr_event("org/repo", 60, "sha-esc")
+        coord.start()
+        assert started.wait(timeout=5.0)
+
+        t0 = time.monotonic()
+        coord.stop(timeout=0.25, cancel_in_flight=False)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+        assert cleanup_done.is_set()
+        assert coord.active_jobs() == []
+        assert store.get_job(j.job_id).status == "failed"  # type: ignore[union-attr]
+    finally:
+        coord.stop(timeout=1.0)
+        store.close()
+
+
+def test_supersede_race_right_before_complete_and_queued_ordering(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    publisher = RecordingPublisher()
+    coord_holder: list[ReviewCoordinator] = []
+    sha1_returned = threading.Event()
+
+    def _racy_runner(**kwargs: Any) -> dict[str, Any]:
+        head_ref = str(kwargs["head_ref"])
+        if head_ref == "sha-race-1":
+            # Enqueue SHA-2 right as SHA-1 is about to return a successful result
+            coord_holder[0].enqueue_pr_event("org/repo", 88, "sha-race-2")
+            sha1_returned.set()
+            return {"ok": True, "status": "completed"}
+        return {"ok": True, "status": "completed"}
+
+    coord = ReviewCoordinator(
+        store,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            debounce_seconds=0.0,
+            max_workers=2,
+            poll_interval_s=0.02,
+        ),
+        publisher=publisher,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=_racy_runner,
+    )
+    coord_holder.append(coord)
+
+    try:
+        coord.start()
+        j1, _ = coord.enqueue_pr_event("org/repo", 88, "sha-race-1")
+        assert sha1_returned.wait(timeout=5.0)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            completed = publisher.events_of("completed")
+            if completed:
+                break
+            time.sleep(0.02)
+
+        coord.stop(timeout=5.0)
+        assert store.get_job(j1.job_id).status == "superseded"  # type: ignore[union-attr]
+        completed = publisher.events_of("completed")
+        assert [ev[2] for ev in completed] == ["sha-race-2"]
+
+        # Verify on_queued precedes on_in_progress and on_completed for sha-race-2
+        sha2_events = [ev[0] for ev in publisher.events if ev[2] == "sha-race-2"]
+        assert sha2_events == ["queued", "in_progress", "completed"]
+    finally:
+        coord.stop(timeout=2.0)
+        store.close()
+
+
+def test_default_checkout_refs_pull_and_non_default_origin_base(tmp_path: Path) -> None:
+    from anvil_review.git_context import collect_diff_context
+
+    work_dir = tmp_path / "work"
+    _init_sample_git_repo(work_dir)
+    # Create non-default 'release' branch
+    _git(work_dir, "checkout", "-b", "release", "main")
+    release_sha = _git(work_dir, "rev-parse", "HEAD")
+    # Create a commit on a separate branch, then push ONLY to refs/pull/42/head in bare origin
+    _git(work_dir, "checkout", "-b", "pr-branch")
+    (work_dir / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+    _git(work_dir, "add", "feature.py")
+    _git(work_dir, "commit", "-m", "pr feature")
+    pr_head_sha = _git(work_dir, "rev-parse", "HEAD")
+
+    bare_origin = tmp_path / "repos" / "org" / "pullrepo.git"
+    bare_origin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(bare_origin)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    _git(work_dir, "remote", "add", "origin", str(bare_origin))
+    _git(work_dir, "push", "origin", "main:main")
+    _git(work_dir, "push", "origin", "release:release")
+    _git(work_dir, "push", "origin", f"{pr_head_sha}:refs/pull/42/head")
+
+    checkout_mgr = DefaultGitCheckoutManager(repos_dir=tmp_path / "repos")
+    store = QueueStore(tmp_path / "queue.db")
+    try:
+        job, _ = store.enqueue_job("org/pullrepo", 42, pr_head_sha, base_ref="release")
+        prepared = checkout_mgr.prepare(job)
+        try:
+            assert prepared.base_ref == "origin/release"
+            assert prepared.head_ref == pr_head_sha
+            diff_ctx = collect_diff_context(
+                prepared.checkout_dir, prepared.base_ref, prepared.head_ref
+            )
+            assert diff_ctx.merge_base_sha == release_sha
+            assert diff_ctx.changed_files == ["feature.py"]
+        finally:
+            if prepared.cleanup:
+                prepared.cleanup()
+    finally:
         store.close()
