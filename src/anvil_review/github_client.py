@@ -5,13 +5,16 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import http.client
 import json
 import logging
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -22,10 +25,17 @@ _USER_AGENT = "anvil-review/0.1.0"
 _TOKEN_REFRESH_MARGIN_S = 60.0
 _MAX_JWT_TTL_S = 600
 _JWT_CLOCK_SKEW_S = 60
-_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH"})
+_RETRYABLE_5XX_CODES = frozenset({500, 502, 503, 504})
+_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_METHOD_RE = re.compile(r"^[A-Z]+$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
 _GH_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.DOTALL,
@@ -68,6 +78,27 @@ TransportFn = Callable[
 ]
 
 
+class _RejectRedirectsHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that refuses to follow redirects with auth headers."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP {code} redirect rejected by GitHubAppClient",
+            headers,
+            fp,
+        )
+
+
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -76,10 +107,89 @@ def _sanitize_error_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> s
     sanitized = _PEM_RE.sub("[REDACTED_PEM]", text)
     sanitized = _BEARER_RE.sub(r"\1[REDACTED]", sanitized)
     sanitized = _GH_TOKEN_RE.sub("[REDACTED_TOKEN]", sanitized)
+    sanitized = _JWT_RE.sub("[REDACTED_JWT]", sanitized)
     for secret in extra_secrets:
         if secret:
             sanitized = sanitized.replace(secret, "[REDACTED]")
     return sanitized
+
+
+def _has_control_or_whitespace(value: str, *, allow_space: bool = False) -> bool:
+    if _CONTROL_CHAR_RE.search(value):
+        return True
+    if allow_space:
+        return any(ch.isspace() and ch != " " for ch in value)
+    return any(ch.isspace() for ch in value)
+
+
+def _validate_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _validate_api_base_url(api_base_url: str) -> str:
+    if not isinstance(api_base_url, str) or not api_base_url:
+        raise ValueError("api_base_url must be a non-empty URL")
+    if _has_control_or_whitespace(api_base_url):
+        raise ValueError("api_base_url must not contain whitespace or control characters")
+    if "?" in api_base_url or "#" in api_base_url:
+        raise ValueError("api_base_url must not contain query or fragment components")
+
+    parts = urllib.parse.urlsplit(api_base_url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported api_base_url scheme {parts.scheme!r}; expected https")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("api_base_url must not contain userinfo credentials")
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError("api_base_url must include a valid hostname")
+    if scheme == "http" and hostname not in _ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(
+            "api_base_url with http scheme is permitted only for loopback 127.0.0.1 or ::1"
+        )
+    if parts.query or parts.fragment:
+        raise ValueError("api_base_url must not contain query or fragment components")
+    return api_base_url.rstrip("/")
+
+
+def _validate_repo_full_name(repo_full_name: str) -> str:
+    if not isinstance(repo_full_name, str) or not repo_full_name:
+        raise ValueError("repo_full_name must be a non-empty 'owner/repo' string")
+    if _has_control_or_whitespace(repo_full_name) or any(ch in repo_full_name for ch in "?#%"):
+        raise ValueError(f"Invalid characters in repo_full_name: {repo_full_name!r}")
+    parts = repo_full_name.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Expected 'owner/repo' repository name, got {repo_full_name!r}")
+    for seg in parts:
+        if not seg or seg in (".", "..") or not _REPO_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"Invalid repository path segment in {repo_full_name!r}")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def _validate_request_path(path: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise ValueError("Request path must be a non-empty string")
+    if _has_control_or_whitespace(path) or "#" in path:
+        raise ValueError("Request path must not contain control chars, whitespace, or fragments")
+    normalized = path if path.startswith("/") else f"/{path}"
+    if normalized.startswith("//"):
+        raise ValueError("Request path must not start with '//'")
+    parsed = urllib.parse.urlsplit(normalized)
+    if parsed.scheme or parsed.netloc or parsed.fragment:
+        raise ValueError("Request path must be relative without scheme, authority, or fragment")
+    for seg in parsed.path.split("/"):
+        decoded = urllib.parse.unquote(seg)
+        if seg == ".." or decoded == "..":
+            raise ValueError("Request path must not contain '..' traversal segments")
+    return normalized
+
+
+def _validate_token_value(token: str) -> str:
+    if not token or _has_control_or_whitespace(token):
+        raise GitHubAuthError("GitHub installation token is empty or contains invalid characters")
+    return token
 
 
 def _sign_rs256(signing_input: bytes, private_key_pem: str) -> bytes:
@@ -123,14 +233,16 @@ def generate_app_jwt(
         raise GitHubAuthError("GitHub App app_id must not be empty")
     if not private_key_pem or not private_key_pem.strip():
         raise GitHubAuthError("GitHub App private_key_pem must not be empty")
-    if ttl_s <= 0:
+    if isinstance(ttl_s, bool) or ttl_s <= 0:
         raise GitHubAuthError("GitHub App JWT ttl_s must be positive")
 
     current_ts = int(time.time()) if now is None else int(now)
+    iat = current_ts - _JWT_CLOCK_SKEW_S
+    exp = min(current_ts + int(ttl_s), iat + _MAX_JWT_TTL_S)
     header = {"alg": "RS256", "typ": "JWT"}
     claims = {
-        "iat": current_ts - _JWT_CLOCK_SKEW_S,
-        "exp": current_ts + min(int(ttl_s), _MAX_JWT_TTL_S),
+        "iat": iat,
+        "exp": exp,
         "iss": app_id_str,
     }
     header_b64 = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
@@ -145,7 +257,7 @@ def load_private_key_pem(path: str | Path) -> str:
     pem_path = Path(path)
     try:
         content = pem_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise GitHubAuthError(f"Unable to read GitHub App private key file: {pem_path}") from exc
     if not content.strip():
         raise GitHubAuthError(f"GitHub App private key file is empty: {pem_path}")
@@ -153,7 +265,7 @@ def load_private_key_pem(path: str | Path) -> str:
 
 
 def _parse_expires_at(value: Any, *, fallback_now: float) -> float:
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     if isinstance(value, str) and value.strip():
         normalized = value.strip()
@@ -174,15 +286,8 @@ def _header_get(headers: dict[str, str], name: str) -> str | None:
     return None
 
 
-def _validate_repo_full_name(repo_full_name: str) -> str:
-    parts = repo_full_name.strip().split("/")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise ValueError(f"Expected 'owner/repo' repository name, got {repo_full_name!r}")
-    return f"{parts[0]}/{parts[1]}"
-
-
 class GitHubAppClient:
-    """Stdlib REST client for GitHub App authentication and PR publishing."""
+    """Thread-safe stdlib REST client for GitHub App authentication and PR publishing."""
 
     def __init__(
         self,
@@ -200,22 +305,35 @@ class GitHubAppClient:
     ) -> None:
         self.app_id = str(app_id).strip()
         self._private_key_pem = private_key_pem
-        self.api_base_url = api_base_url.rstrip("/")
+        self.api_base_url = _validate_api_base_url(api_base_url)
         self._transport = transport if transport is not None else self._default_transport
+        self._opener = urllib.request.build_opener(_RejectRedirectsHandler())
         self._time_fn = time_fn if time_fn is not None else time.time
         self._sleep_fn = sleep_fn if sleep_fn is not None else time.sleep
         self._max_retries = max(0, int(max_retries))
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._max_retry_after_s = max(0.0, float(max_retry_after_s))
         self._timeout_s = max(1.0, float(timeout_s))
+        self._lock = threading.Lock()
+        self._refresh_locks: dict[int, threading.Lock] = {}
         self._tokens: dict[int, _CachedToken] = {}
 
     def __repr__(self) -> str:
+        with self._lock:
+            cached_count = len(self._tokens)
         return (
             f"GitHubAppClient(app_id={self.app_id!r}, "
             f"api_base_url={self.api_base_url!r}, "
-            f"cached_installations={len(self._tokens)})"
+            f"cached_installations={cached_count})"
         )
+
+    def _get_refresh_lock(self, installation_id: int) -> threading.Lock:
+        with self._lock:
+            lock = self._refresh_locks.get(installation_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._refresh_locks[installation_id] = lock
+            return lock
 
     def _default_transport(
         self,
@@ -226,7 +344,7 @@ class GitHubAppClient:
     ) -> HTTPResponse:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+            with self._opener.open(req, timeout=self._timeout_s) as resp:
                 return HTTPResponse(
                     status=int(resp.status),
                     headers={k: v for k, v in resp.headers.items()},
@@ -238,9 +356,12 @@ class GitHubAppClient:
             finally:
                 err.close()
             err_headers = {k: v for k, v in err.headers.items()} if err.headers else {}
+            if not err_body and err.reason:
+                err_body = json.dumps({"message": str(err.reason)}).encode("utf-8")
             return HTTPResponse(status=int(err.code), headers=err_headers, body=err_body)
-        except urllib.error.URLError as err:
-            raise GitHubAPIError(0, f"Network error contacting GitHub API: {err.reason}") from err
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
+            reason = getattr(err, "reason", str(err))
+            raise GitHubAPIError(0, f"Network error contacting GitHub API: {reason}") from None
 
     def _invoke_transport(
         self,
@@ -258,9 +379,10 @@ class GitHubAppClient:
         raise TypeError("transport must return HTTPResponse or (status, headers, body)")
 
     def _active_secrets(self) -> tuple[str, ...]:
-        secrets = [self._private_key_pem]
-        secrets.extend(cached.token for cached in self._tokens.values())
-        return tuple(secrets)
+        with self._lock:
+            secrets = [self._private_key_pem]
+            secrets.extend(cached.token for cached in self._tokens.values())
+            return tuple(secrets)
 
     def _extract_error_message(self, resp: HTTPResponse, extra_secrets: tuple[str, ...]) -> str:
         raw_msg = f"HTTP {resp.status}"
@@ -289,28 +411,44 @@ class GitHubAppClient:
         force_refresh: bool = False,
     ) -> str:
         """Return a valid installation access token, refreshing near expiry."""
+        inst_id = _validate_positive_int(installation_id, "installation_id")
         now = float(self._time_fn())
-        cached = self._tokens.get(installation_id)
-        if (
-            not force_refresh
-            and cached is not None
-            and now < (cached.expires_at - _TOKEN_REFRESH_MARGIN_S)
-        ):
-            return cached.token
+        with self._lock:
+            cached = self._tokens.get(inst_id)
+            if (
+                not force_refresh
+                and cached is not None
+                and now < (cached.expires_at - _TOKEN_REFRESH_MARGIN_S)
+            ):
+                return cached.token
 
-        data = self.request(
-            "POST",
-            f"/app/installations/{int(installation_id)}/access_tokens",
-            use_jwt=True,
-        )
-        if not isinstance(data, dict) or not data.get("token"):
-            raise GitHubAuthError(
-                f"GitHub installation token response missing 'token' for installation {installation_id}"
+        refresh_lock = self._get_refresh_lock(inst_id)
+        with refresh_lock:
+            now = float(self._time_fn())
+            with self._lock:
+                cached = self._tokens.get(inst_id)
+                if (
+                    not force_refresh
+                    and cached is not None
+                    and now < (cached.expires_at - _TOKEN_REFRESH_MARGIN_S)
+                ):
+                    return cached.token
+
+            data = self.request(
+                "POST",
+                f"/app/installations/{inst_id}/access_tokens",
+                use_jwt=True,
+                idempotent=True,
             )
-        token = str(data["token"])
-        expires_at = _parse_expires_at(data.get("expires_at"), fallback_now=now)
-        self._tokens[installation_id] = _CachedToken(token=token, expires_at=expires_at)
-        return token
+            if not isinstance(data, dict) or not data.get("token"):
+                raise GitHubAuthError(
+                    f"GitHub installation token response missing 'token' for installation {inst_id}"
+                )
+            token = _validate_token_value(str(data["token"]))
+            expires_at = _parse_expires_at(data.get("expires_at"), fallback_now=now)
+            with self._lock:
+                self._tokens[inst_id] = _CachedToken(token=token, expires_at=expires_at)
+            return token
 
     def request(
         self,
@@ -320,25 +458,41 @@ class GitHubAppClient:
         installation_id: int | None = None,
         json_body: dict[str, Any] | None = None,
         use_jwt: bool = False,
+        idempotent: bool | None = None,
     ) -> Any:
         """Send an authenticated GitHub REST API request with 401 refresh and retry."""
         if not use_jwt and installation_id is None:
             raise GitHubAuthError("Either installation_id or use_jwt=True must be provided")
 
+        inst_id: int | None = None
+        if installation_id is not None:
+            inst_id = _validate_positive_int(installation_id, "installation_id")
+
+        if not isinstance(method, str) or _has_control_or_whitespace(method):
+            raise ValueError("HTTP method must not contain whitespace or control characters")
         normalized_method = method.upper()
-        normalized_path = path if path.startswith("/") else f"/{path}"
+        if not _METHOD_RE.fullmatch(normalized_method):
+            raise ValueError(f"Invalid HTTP method: {method!r}")
+
+        normalized_path = _validate_request_path(path)
         url = f"{self.api_base_url}{normalized_path}"
         body_bytes = (
             json.dumps(json_body, separators=(",", ":")).encode("utf-8")
             if json_body is not None
             else None
         )
+        is_idempotent = (
+            bool(idempotent)
+            if idempotent is not None
+            else normalized_method in _IDEMPOTENT_METHODS
+        )
 
         auth_retried = False
         transient_attempt = 0
+        seen_secrets: set[str] = set()
 
         while True:
-            secrets_snapshot = self._active_secrets()
+            seen_secrets.update(self._active_secrets())
             if use_jwt:
                 bearer = generate_app_jwt(
                     self.app_id,
@@ -346,13 +500,10 @@ class GitHubAppClient:
                     now=int(self._time_fn()),
                 )
             else:
-                assert installation_id is not None
-                bearer = self.get_installation_token(
-                    installation_id,
-                    force_refresh=auth_retried,
-                )
+                assert inst_id is not None
+                bearer = self.get_installation_token(inst_id)
 
-            secrets_snapshot = secrets_snapshot + (bearer,)
+            seen_secrets.add(bearer)
             headers: dict[str, str] = {
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {bearer}",
@@ -370,26 +521,32 @@ class GitHubAppClient:
                     return None
                 try:
                     return json.loads(resp.body.decode("utf-8"))
-                except Exception as exc:
+                except Exception:
                     raise GitHubAPIError(
                         resp.status,
                         "Invalid JSON response returned by GitHub API",
-                    ) from exc
+                    ) from None
 
-            if resp.status == 401 and not use_jwt and installation_id is not None:
-                self._tokens.pop(installation_id, None)
+            if resp.status == 401 and not use_jwt and inst_id is not None:
+                with self._lock:
+                    cached = self._tokens.get(inst_id)
+                    if cached is not None and cached.token == bearer:
+                        self._tokens.pop(inst_id, None)
                 if not auth_retried:
                     auth_retried = True
                     continue
 
-            if resp.status in _TRANSIENT_STATUS_CODES and transient_attempt < self._max_retries:
+            can_retry_transient = resp.status == 429 or (
+                is_idempotent and resp.status in _RETRYABLE_5XX_CODES
+            )
+            if can_retry_transient and transient_attempt < self._max_retries:
                 delay = self._retry_delay_s(resp, transient_attempt)
                 transient_attempt += 1
                 if delay > 0:
                     self._sleep_fn(delay)
                 continue
 
-            msg = self._extract_error_message(resp, secrets_snapshot)
+            msg = self._extract_error_message(resp, tuple(seen_secrets))
             raise GitHubAPIError(resp.status, msg)
 
     def create_check_run(
@@ -447,6 +604,7 @@ class GitHubAppClient:
     ) -> dict[str, Any]:
         """Update an existing GitHub Check Run."""
         repo = _validate_repo_full_name(repo_full_name)
+        run_id = _validate_positive_int(check_run_id, "check_run_id")
         payload: dict[str, Any] = {}
         optional_fields = {
             "status": status,
@@ -461,7 +619,7 @@ class GitHubAppClient:
                 payload[key] = value
         return self.request(
             "PATCH",
-            f"/repos/{repo}/check-runs/{int(check_run_id)}",
+            f"/repos/{repo}/check-runs/{run_id}",
             installation_id=installation_id,
             json_body=payload,
         )
@@ -476,9 +634,10 @@ class GitHubAppClient:
     ) -> dict[str, Any]:
         """Create a PR/issue comment."""
         repo = _validate_repo_full_name(repo_full_name)
+        issue_num = _validate_positive_int(issue_number, "issue_number")
         return self.request(
             "POST",
-            f"/repos/{repo}/issues/{int(issue_number)}/comments",
+            f"/repos/{repo}/issues/{issue_num}/comments",
             installation_id=installation_id,
             json_body={"body": body},
         )
@@ -493,9 +652,10 @@ class GitHubAppClient:
     ) -> dict[str, Any]:
         """Update an existing PR/issue comment."""
         repo = _validate_repo_full_name(repo_full_name)
+        cid = _validate_positive_int(comment_id, "comment_id")
         return self.request(
             "PATCH",
-            f"/repos/{repo}/issues/comments/{int(comment_id)}",
+            f"/repos/{repo}/issues/comments/{cid}",
             installation_id=installation_id,
             json_body={"body": body},
         )
@@ -511,9 +671,12 @@ class GitHubAppClient:
     ) -> list[dict[str, Any]]:
         """List comments on a PR/issue."""
         repo = _validate_repo_full_name(repo_full_name)
+        issue_num = _validate_positive_int(issue_number, "issue_number")
+        pp = _validate_positive_int(per_page, "per_page")
+        pg = _validate_positive_int(page, "page")
         return self.request(
             "GET",
-            f"/repos/{repo}/issues/{int(issue_number)}/comments?per_page={int(per_page)}&page={int(page)}",
+            f"/repos/{repo}/issues/{issue_num}/comments?per_page={pp}&page={pg}",
             installation_id=installation_id,
         )
 
@@ -530,6 +693,7 @@ class GitHubAppClient:
     ) -> dict[str, Any]:
         """Submit a pull request review with optional inline comments."""
         repo = _validate_repo_full_name(repo_full_name)
+        pr_num = _validate_positive_int(pull_number, "pull_number")
         payload: dict[str, Any] = {"event": event}
         if commit_id is not None:
             payload["commit_id"] = commit_id
@@ -539,7 +703,7 @@ class GitHubAppClient:
             payload["comments"] = comments
         return self.request(
             "POST",
-            f"/repos/{repo}/pulls/{int(pull_number)}/reviews",
+            f"/repos/{repo}/pulls/{pr_num}/reviews",
             installation_id=installation_id,
             json_body=payload,
         )

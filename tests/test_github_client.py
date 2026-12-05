@@ -5,14 +5,15 @@ from __future__ import annotations
 import base64
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import importlib
 import importlib.abc
 import json
 import logging
+import os
+from pathlib import Path
+import subprocess
 import sys
 import threading
 import tomllib
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -48,31 +49,46 @@ def test_pyproject_keeps_core_dependencies_empty_and_declares_github_extra() -> 
     assert project["optional-dependencies"]["github"] == ["cryptography>=42"]
 
 
-def test_core_modules_import_cleanly_without_cryptography(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    for mod_name in list(sys.modules):
-        if mod_name == "cryptography" or mod_name.startswith("cryptography."):
-            monkeypatch.delitem(sys.modules, mod_name, raising=False)
-    monkeypatch.setitem(sys.modules, "cryptography", None)
-    monkeypatch.setattr(sys, "meta_path", [_BlockCryptographyFinder(), *sys.meta_path])
+def test_core_modules_import_cleanly_without_cryptography() -> None:
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    script = """
+import importlib
+import importlib.abc
+import sys
 
-    core_modules = (
-        "anvil_review.models",
-        "anvil_review.git_context",
-        "anvil_review.harnesses",
-        "anvil_review.prompts",
-        "anvil_review.case_store",
-        "anvil_review.render",
-        "anvil_review.pipeline",
-        "anvil_review.github_app",
-        "anvil_review.github_client",
-        "anvil_review.cli",
+class BlockCrypto(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "cryptography" or fullname.startswith("cryptography."):
+            raise ModuleNotFoundError("blocked")
+        return None
+
+sys.modules["cryptography"] = None
+sys.meta_path.insert(0, BlockCrypto())
+
+for mod in (
+    "anvil_review.models",
+    "anvil_review.git_context",
+    "anvil_review.harnesses",
+    "anvil_review.prompts",
+    "anvil_review.case_store",
+    "anvil_review.render",
+    "anvil_review.pipeline",
+    "anvil_review.github_app",
+    "anvil_review.github_client",
+    "anvil_review.cli",
+):
+    importlib.import_module(mod)
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_root
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    for mod_name in core_modules:
-        sys.modules.pop(mod_name, None)
-        imported = importlib.import_module(mod_name)
-        assert imported is not None
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_missing_cryptography_raises_actionable_error(
@@ -113,11 +129,17 @@ def test_generate_app_jwt_claims_and_ttl_clamping_with_stub_signer(
     assert header == {"alg": "RS256", "typ": "JWT"}
     assert claims == {
         "iat": 1_700_000_000 - 60,
-        "exp": 1_700_000_000 + 600,
+        "exp": 1_700_000_000 + 540,
         "iss": "98765",
     }
+    assert claims["exp"] - claims["iat"] <= 600
     assert _b64url_decode(parts[2]) == b"stub-signature"
     assert seen_inputs == [f"{parts[0]}.{parts[1]}".encode("ascii")]
+
+    short_token = generate_app_jwt("98765", "FAKE_PEM", now=1_700_000_000, ttl_s=120)
+    short_claims = json.loads(_b64url_decode(short_token.split(".")[1]).decode("utf-8"))
+    assert short_claims["exp"] == 1_700_000_000 + 120
+    assert short_claims["exp"] - short_claims["iat"] == 180
 
     with pytest.raises(GitHubAuthError):
         generate_app_jwt("", "FAKE_PEM")
@@ -125,6 +147,8 @@ def test_generate_app_jwt_claims_and_ttl_clamping_with_stub_signer(
         generate_app_jwt("98765", "   ")
     with pytest.raises(GitHubAuthError):
         generate_app_jwt("98765", "FAKE_PEM", ttl_s=0)
+    with pytest.raises(GitHubAuthError):
+        generate_app_jwt("98765", "FAKE_PEM", ttl_s=True)  # type: ignore[arg-type]
 
 
 def test_generate_app_jwt_real_cryptography_rs256_roundtrip(tmp_path: Path) -> None:
@@ -155,11 +179,74 @@ def test_generate_app_jwt_real_cryptography_rs256_roundtrip(tmp_path: Path) -> N
 
     claims = json.loads(_b64url_decode(claims_b64).decode("utf-8"))
     assert claims == {"iat": 1_700_000_440, "exp": 1_700_000_800, "iss": "4242"}
+    assert claims["exp"] - claims["iat"] <= 600
 
     bad_pem = "-----BEGIN PRIVATE KEY-----\nCORRUPT_KEY_BYTES\n-----END PRIVATE KEY-----"
     with pytest.raises(GitHubAuthError) as exc_info:
         generate_app_jwt("4242", bad_pem)
     assert "CORRUPT_KEY_BYTES" not in str(exc_info.value)
+
+
+def test_load_private_key_pem_handles_non_utf8(tmp_path: Path) -> None:
+    bad_file = tmp_path / "binary.pem"
+    bad_file.write_bytes(b"\xff\xfe\x00\x80")
+    with pytest.raises(GitHubAuthError):
+        load_private_key_pem(bad_file)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "ftp://api.github.com",
+        "http://api.github.com",
+        "http://localhost:8080",
+        "https://user:pass@api.github.com",
+        "https://api.github.com?foo=bar",
+        "https://api.github.com#frag",
+        "https://api.github.com\n",
+        "https:///missing-host",
+    ],
+)
+def test_api_base_url_validation_rejects_unsafe_urls(bad_url: str) -> None:
+    with pytest.raises(ValueError):
+        GitHubAppClient("1", "PEM", api_base_url=bad_url)
+
+
+def test_api_base_url_permits_https_and_explicit_loopback_http() -> None:
+    assert GitHubAppClient("1", "PEM", api_base_url="https://api.github.com/").api_base_url == "https://api.github.com"
+    assert GitHubAppClient("1", "PEM", api_base_url="http://127.0.0.1:8080/").api_base_url == "http://127.0.0.1:8080"
+    assert GitHubAppClient("1", "PEM", api_base_url="http://[::1]:8080").api_base_url == "http://[::1]:8080"
+
+
+def test_repo_path_and_integer_validation_rejects_injection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(github_client, "_sign_rs256", lambda _in, _pem: b"sig")
+    client = GitHubAppClient("1", "PEM", transport=lambda *_a: HTTPResponse(200, {}, b"{}"))
+
+    for bad_repo in (".", "..", "../evil", "org/..", "org/repo?x=1", "org/repo#f", "org/repo%20", "org/repo/extra", "org/repo\n"):
+        with pytest.raises(ValueError):
+            client.list_issue_comments(1, bad_repo, 1)
+
+    for bad_path in ("//evil.example/a", "/repos/org/../secret", "/repos/org/%2e%2e/secret", "/a\r\nb", "/a#frag", ""):
+        with pytest.raises(ValueError):
+            client.request("GET", bad_path, installation_id=1)
+
+    with pytest.raises(ValueError):
+        client.request("GET\r\nX: 1", "/repos/org/repo", installation_id=1)
+
+    for bad_id in (0, -1, True, False):
+        with pytest.raises(ValueError):
+            client.get_installation_token(bad_id)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            client.list_issue_comments(1, "org/repo", bad_id)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            client.update_check_run(1, "org/repo", bad_id, status="completed")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            client.update_issue_comment(1, "org/repo", bad_id, body="x")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            client.create_pull_request_review(1, "org/repo", bad_id, body="x")  # type: ignore[arg-type]
 
 
 def test_installation_token_caching_and_proactive_expiry_refresh(
@@ -201,18 +288,111 @@ def test_installation_token_caching_and_proactive_expiry_refresh(
     assert t2 == "ghs_tok_2"
     assert len(token_mint_calls) == 2
 
-    # ISO-8601 string parsing path
     assert github_client._parse_expires_at("2026-12-05T12:00:00Z", fallback_now=0.0) > 0
+    assert github_client._parse_expires_at(True, fallback_now=42.0) == 3642.0
 
 
-def test_automatic_401_single_retry_and_invalidation(
+def test_concurrent_token_refresh_and_compare_and_evict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(github_client, "_sign_rs256", lambda _in, _pem: b"sig")
+
+    mint_calls = [0]
+    mint_lock = threading.Lock()
+
+    def transport(
+        method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> HTTPResponse:
+        if url.endswith("/app/installations/88/access_tokens"):
+            with mint_lock:
+                mint_calls[0] += 1
+                idx = mint_calls[0]
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"token": f"ghs_conc_{idx}", "expires_at": 2_000_000_000.0}).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected {method} {url}")
+
+    client = GitHubAppClient("101", "PEM", transport=transport, time_fn=lambda: 1000.0)
+    barrier = threading.Barrier(6)
+    results: list[str] = []
+    res_lock = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait()
+        tok = client.get_installation_token(88)
+        with res_lock:
+            results.append(tok)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert mint_calls[0] == 1
+    assert results == ["ghs_conc_1"] * 6
+
+    # Compare-and-evict: stale 401 from Thread B must not evict fresh token from Thread A
+    thread_a_entered_get = threading.Event()
+    allow_thread_b_401 = threading.Event()
+    api_calls: list[str] = []
+
+    def race_transport(
+        method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> HTTPResponse:
+        if url.endswith("/app/installations/88/access_tokens"):
+            with mint_lock:
+                mint_calls[0] += 1
+                idx = mint_calls[0]
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"token": f"ghs_conc_{idx}", "expires_at": 2_000_000_000.0}).encode("utf-8"),
+            )
+        auth = headers["Authorization"]
+        api_calls.append(auth)
+        if auth == "Bearer ghs_conc_1":
+            if len(api_calls) == 1:
+                thread_a_entered_get.set()
+                return HTTPResponse(401, {}, b'{"message":"expired"}')
+            allow_thread_b_401.wait(timeout=2.0)
+            return HTTPResponse(401, {}, b'{"message":"expired"}')
+        return HTTPResponse(200, {}, b'{"ok":true}')
+
+    client._transport = race_transport
+    out: list[Any] = []
+
+    def run_a() -> None:
+        out.append(client.request("GET", "/repos/org/repo/issues/1/comments", installation_id=88))
+
+    def run_b() -> None:
+        thread_a_entered_get.wait(timeout=2.0)
+        out.append(client.request("GET", "/repos/org/repo/issues/1/comments", installation_id=88))
+
+    ta = threading.Thread(target=run_a)
+    tb = threading.Thread(target=run_b)
+    ta.start()
+    tb.start()
+    # Let Thread A finish refreshing to ghs_conc_2 before Thread B observes 401
+    ta.join(timeout=2.0)
+    allow_thread_b_401.set()
+    tb.join(timeout=2.0)
+
+    assert out == [{"ok": True}, {"ok": True}]
+    assert mint_calls[0] == 2
+
+
+def test_automatic_401_single_retry_and_401_then_429_no_redundant_mint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(github_client, "_sign_rs256", lambda _in, _pem: b"sig")
 
     mint_count = [0]
     seen_auth_headers: list[str] = []
-    always_401 = [False]
+    sleeps: list[float] = []
+    mode = ["401_then_429"]
 
     def transport(
         method: str, url: str, headers: dict[str, str], body: bytes | None
@@ -225,18 +405,28 @@ def test_automatic_401_single_retry_and_invalidation(
                 json.dumps({"token": f"ghs_refresh_{mint_count[0]}"}).encode("utf-8"),
             )
         seen_auth_headers.append(headers["Authorization"])
-        if always_401[0] or headers["Authorization"] == "Bearer ghs_refresh_1":
-            return HTTPResponse(401, {}, b'{"message":"Bad credentials"}')
-        return HTTPResponse(200, {}, b'{"ok":true}')
+        if mode[0] == "401_then_429":
+            if len(seen_auth_headers) == 1:
+                return HTTPResponse(401, {}, b'{"message":"Bad credentials"}')
+            if len(seen_auth_headers) == 2:
+                return HTTPResponse(429, {"Retry-After": "1"}, b'{"message":"slow down"}')
+            return HTTPResponse(200, {}, b'{"ok":true}')
+        return HTTPResponse(401, {}, b'{"message":"Bad credentials"}')
 
-    client = GitHubAppClient("101", "PEM", transport=transport, time_fn=lambda: 1000.0)
+    client = GitHubAppClient(
+        "101",
+        "PEM",
+        transport=transport,
+        time_fn=lambda: 1000.0,
+        sleep_fn=sleeps.append,
+    )
     res = client.request("GET", "/repos/org/repo/issues/1/comments", installation_id=9)
     assert res == {"ok": True}
     assert mint_count[0] == 2
-    assert seen_auth_headers == ["Bearer ghs_refresh_1", "Bearer ghs_refresh_2"]
+    assert seen_auth_headers == ["Bearer ghs_refresh_1", "Bearer ghs_refresh_2", "Bearer ghs_refresh_2"]
+    assert sleeps == [1.0]
 
-    # Second scenario: persistent 401 should stop after single refresh retry
-    always_401[0] = True
+    mode[0] = "always_401"
     seen_auth_headers.clear()
     with pytest.raises(GitHubAPIError) as exc_info:
         client.request("GET", "/repos/org/repo/issues/1/comments", installation_id=9)
@@ -245,44 +435,72 @@ def test_automatic_401_single_retry_and_invalidation(
     assert 9 not in client._tokens
 
 
-def test_transient_429_and_5xx_retry_backoff_and_secret_redaction(
+def test_non_idempotent_post_retries_429_only_and_fails_closed_on_5xx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(github_client, "_sign_rs256", lambda _in, _pem: b"sig")
+
+    sleeps: list[float] = []
+    calls = [0]
+
+    def transport_502(
+        method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> HTTPResponse:
+        if url.endswith("/app/installations/5/access_tokens"):
+            return HTTPResponse(201, {}, b'{"token":"ghs_post_tok"}')
+        calls[0] += 1
+        return HTTPResponse(502, {}, b'{"message":"bad gateway"}')
+
+    client = GitHubAppClient(
+        "101",
+        "PEM",
+        transport=transport_502,
+        time_fn=lambda: 1000.0,
+        sleep_fn=sleeps.append,
+        max_retries=3,
+    )
+    with pytest.raises(GitHubAPIError) as exc_info:
+        client.create_issue_comment(5, "org/repo", 1, body="hello")
+    assert exc_info.value.status_code == 502
+    assert calls[0] == 1
+    assert sleeps == []
+
+    # Idempotent PATCH retries 502
+    calls[0] = 0
+    with pytest.raises(GitHubAPIError):
+        client.update_issue_comment(5, "org/repo", 10, body="edit")
+    assert calls[0] == 4
+    assert len(sleeps) == 3
+
+    # Non-idempotent POST retries 429
+    calls[0] = 0
+    sleeps.clear()
+
+    def transport_429(
+        method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> HTTPResponse:
+        if url.endswith("/app/installations/5/access_tokens"):
+            return HTTPResponse(201, {}, b'{"token":"ghs_post_tok"}')
+        calls[0] += 1
+        if calls[0] == 1:
+            return HTTPResponse(429, {"Retry-After": "1"}, b'{"message":"rate limit"}')
+        return HTTPResponse(201, {}, b'{"id":42}')
+
+    client._transport = transport_429
+    assert client.create_check_run(5, "org/repo", name="AR", head_sha="abc") == {"id": 42}
+    assert calls[0] == 2
+    assert sleeps == [1.0]
+
+
+def test_secret_redaction_and_invalid_json_drops_cause(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr(github_client, "_sign_rs256", lambda _in, _pem: b"sig")
 
-    sleeps: list[float] = []
-    attempts = [0]
     secret_pem = "-----BEGIN PRIVATE KEY-----\nTOP_SECRET_PEM_BODY\n-----END PRIVATE KEY-----"
+    raw_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxIn0.c2lnbmF0dXJl"
 
-    def transport(
-        method: str, url: str, headers: dict[str, str], body: bytes | None
-    ) -> HTTPResponse:
-        if url.endswith("/app/installations/5/access_tokens"):
-            return HTTPResponse(201, {}, b'{"token":"ghs_live_secret_token"}')
-        attempts[0] += 1
-        if attempts[0] == 1:
-            return HTTPResponse(429, {"Retry-After": "120"}, b'{"message":"rate limited"}')
-        if attempts[0] == 2:
-            return HTTPResponse(503, {}, b'{"message":"upstream unavailable"}')
-        return HTTPResponse(200, {}, b'{"id":99}')
-
-    client = GitHubAppClient(
-        "101",
-        secret_pem,
-        transport=transport,
-        time_fn=lambda: 1000.0,
-        sleep_fn=sleeps.append,
-        max_retries=3,
-        backoff_base_s=0.5,
-        max_retry_after_s=4.0,
-    )
-    with caplog.at_level(logging.DEBUG, logger="anvil_review.github_client"):
-        data = client.request("POST", "/repos/org/repo/check-runs", installation_id=5, json_body={"a": 1})
-    assert data == {"id": 99}
-    assert sleeps == [4.0, 1.0]
-
-    # Exhausted retries + verify zero token/PEM leakage in error or logs or repr
     def failing_transport(
         method: str, url: str, headers: dict[str, str], body: bytes | None
     ) -> HTTPResponse:
@@ -292,32 +510,37 @@ def test_transient_429_and_5xx_retry_backoff_and_secret_redaction(
             {
                 "message": (
                     f"failed with {headers['Authorization']} and ghs_live_secret_token "
-                    f"and {secret_pem}"
+                    f"and {raw_jwt} and {secret_pem}"
                 )
             }
         ).encode("utf-8")
         return HTTPResponse(502, {}, leak_body)
 
-    sleeps.clear()
-    failing_client = GitHubAppClient(
+    client = GitHubAppClient(
         "101",
         secret_pem,
         transport=failing_transport,
         time_fn=lambda: 1000.0,
-        sleep_fn=sleeps.append,
-        max_retries=2,
-        backoff_base_s=0.25,
+        max_retries=0,
     )
     with caplog.at_level(logging.DEBUG, logger="anvil_review.github_client"):
         with pytest.raises(GitHubAPIError) as exc_info:
-            failing_client.request("GET", "/repos/org/repo/issues/1/comments", installation_id=5)
+            client.request("GET", "/repos/org/repo/issues/1/comments", installation_id=5)
 
-    assert exc_info.value.status_code == 502
-    assert len(sleeps) == 2
-    combined = f"{exc_info.value} | {repr(failing_client)} | {caplog.text}"
+    combined = f"{exc_info.value} | {repr(client)} | {caplog.text}"
     assert "ghs_live_secret_token" not in combined
     assert "TOP_SECRET_PEM_BODY" not in combined
-    assert "Bearer ghs_" not in combined
+    assert raw_jwt not in combined
+
+    # Invalid JSON 2xx response must not leak raw body via __cause__
+    client._transport = lambda m, u, h, b: (
+        HTTPResponse(201, {}, b'{"token":"ghs_ok"}')
+        if u.endswith("/access_tokens")
+        else HTTPResponse(200, {}, b"not-json-ghs_secret")
+    )
+    with pytest.raises(GitHubAPIError) as json_exc:
+        client.request("GET", "/repos/org/repo/issues/1/comments", installation_id=5)
+    assert json_exc.value.__cause__ is None
 
 
 def test_rest_endpoint_methods_build_expected_requests(
@@ -427,10 +650,12 @@ def test_rest_endpoint_methods_build_expected_requests(
     ]
 
 
-def test_default_urllib_transport_against_loopback_server(
+def test_default_urllib_transport_loopback_and_redirect_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(github_client, "_sign_rs256", lambda _in, _pem: b"sig")
+
+    redirect_target_hits: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
@@ -452,6 +677,19 @@ def test_default_urllib_transport_against_loopback_server(
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+                return
+            if self.path == "/redirect":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/leak-target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/leak-target":
+                redirect_target_hits.append(self.headers.get("Authorization", ""))
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
                 return
             err = b'{"message":"Not Found"}'
             self.send_response(HTTPStatus.NOT_FOUND)
@@ -475,6 +713,12 @@ def test_default_urllib_transport_against_loopback_server(
             max_retries=0,
         )
         assert client.list_issue_comments(3, "org/repo", 5) == []
+
+        with pytest.raises(GitHubAPIError) as redir_exc:
+            client.request("GET", "/redirect", installation_id=3)
+        assert redir_exc.value.status_code == 302
+        assert redirect_target_hits == []
+
         with pytest.raises(GitHubAPIError) as exc_info:
             client.request("GET", "/repos/org/repo/missing", installation_id=3)
         assert exc_info.value.status_code == 404
