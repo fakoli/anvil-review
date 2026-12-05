@@ -401,7 +401,9 @@ class ClaudeHarness(ReviewHarness):
                 obj = json.loads(text)
             except json.JSONDecodeError:
                 return text
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and (
+                obj.get("type") == "result" or "structured_output" in obj
+            ):
                 structured = obj.get("structured_output")
                 if structured is not None:
                     return (
@@ -605,7 +607,7 @@ class AgyHarness(ReviewHarness):
             "stream-json",
             "--disable-slash-commands",
             "--settings",
-            '{"mcpServers":{}}',
+            '{"enableTerminalSandbox":true}',
         ]
         schema_str = _normalize_json_schema(json_schema)
         if schema_str:

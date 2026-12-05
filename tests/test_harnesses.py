@@ -133,6 +133,16 @@ def test_claude_command_confinement_stdin_and_json_output(tmp_path: Path) -> Non
     )
     assert res_fallback.stdout == "plain body"
 
+    # Plain-text JSON without Claude result envelope must not be unwrapped
+    raw_json_text = '{"result": "not-an-envelope"}'
+    res_plain_json = harness.run(
+        prompt="diff",
+        system_prompt="role",
+        cwd=tmp_path,
+        executor=lambda *_: (0, raw_json_text, ""),
+    )
+    assert res_plain_json.stdout == raw_json_text
+
     fallback_cmd = ClaudeHarness(
         supports_restricted=False, supports_safe_mode=False
     ).build_command(
@@ -286,7 +296,7 @@ def test_agy_uses_real_stream_json_wire_format(
     assert cmd[cmd.index("--input-format") + 1] == "stream-json"
     assert cmd[cmd.index("--output-format") + 1] == "stream-json"
     assert "--disable-slash-commands" in cmd
-    assert cmd[cmd.index("--settings") + 1] == '{"mcpServers":{}}'
+    assert cmd[cmd.index("--settings") + 1] == '{"enableTerminalSandbox":true}'
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == schema
     assert all("LARGE_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
     assert all("SYS_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
