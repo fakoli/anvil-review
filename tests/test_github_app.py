@@ -249,7 +249,10 @@ def test_webhook_http_server_loopback() -> None:
             urllib.request.urlopen(bad_req, timeout=5)
             raise AssertionError("expected 401")
         except urllib.error.HTTPError as err:
-            assert err.code == 401
+            try:
+                assert err.code == 401
+            finally:
+                err.close()
     finally:
         srv.shutdown()
         srv.server_close()
@@ -401,7 +404,10 @@ def test_webhook_limits_malformed_json_idempotency_and_async_enqueue(
         )
         with pytest.raises(urllib.error.HTTPError) as exc_big:
             urllib.request.urlopen(req_big, timeout=5)
-        assert exc_big.value.code == 413
+        try:
+            assert exc_big.value.code == 413
+        finally:
+            exc_big.value.close()
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
@@ -479,7 +485,10 @@ def test_webhook_limits_malformed_json_idempotency_and_async_enqueue(
         )
         with pytest.raises(urllib.error.HTTPError) as exc_bad:
             urllib.request.urlopen(req_bad_json, timeout=5)
-        assert exc_bad.value.code == 400
+        try:
+            assert exc_bad.value.code == 400
+        finally:
+            exc_bad.value.close()
 
         # Non-object JSON -> 400; missing X-GitHub-Event -> 400
         arr_json = b"[1, 2, 3]"
@@ -747,7 +756,10 @@ def test_split_port_mode_separates_webhook_and_cases_listeners(tmp_path: Path) -
             urllib.request.urlopen(
                 f"http://127.0.0.1:{wh_port}/cases/case-split/case.html", timeout=5
             )
-        assert exc_wh_case.value.code == 404
+        try:
+            assert exc_wh_case.value.code == 404
+        finally:
+            exc_wh_case.value.close()
 
         pr_body = json.dumps(_make_pr_payload(pr_number=9, head_sha="split999")).encode("utf-8")
         wh_req = urllib.request.Request(
@@ -785,7 +797,10 @@ def test_split_port_mode_separates_webhook_and_cases_listeners(tmp_path: Path) -
         )
         with pytest.raises(urllib.error.HTTPError) as exc_cases_wh:
             urllib.request.urlopen(cases_wh_req, timeout=5)
-        assert exc_cases_wh.value.code in (404, 405)
+        try:
+            assert exc_cases_wh.value.code in (404, 405)
+        finally:
+            exc_cases_wh.value.close()
     finally:
         servers.shutdown_all()
         store.close()
@@ -923,7 +938,10 @@ def test_review_hardening_regressions(
         )
         with pytest.raises(urllib.error.HTTPError) as exc_incomplete:
             urllib.request.urlopen(bad_req, timeout=5)
-        assert exc_incomplete.value.code == 400
+        try:
+            assert exc_incomplete.value.code == 400
+        finally:
+            exc_incomplete.value.close()
 
         valid_pr = json.dumps(_make_pr_payload(pr_number=88, head_sha="retry88")).encode("utf-8")
         retry_req = urllib.request.Request(
@@ -983,8 +1001,11 @@ def test_review_hardening_regressions(
             )
             with pytest.raises(urllib.error.HTTPError) as exc_m:
                 urllib.request.urlopen(req_m, timeout=5)
-            assert exc_m.value.code == 405
-            assert exc_m.value.headers.get("Allow") == "POST"
+            try:
+                assert exc_m.value.code == 405
+                assert exc_m.value.headers.get("Allow") == "POST"
+            finally:
+                exc_m.value.close()
 
         # 6. /cases/case%20with%20spaces -> 302 to /cases/case%20with%20spaces/case.html
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -1044,8 +1065,11 @@ def test_review_hardening_regressions(
         )
         with pytest.raises(urllib.error.HTTPError) as exc_500:
             urllib.request.urlopen(err_req, timeout=5)
-        assert exc_500.value.code == 500
-        err_payload = json.loads(exc_500.value.read().decode("utf-8"))
+        try:
+            assert exc_500.value.code == 500
+            err_payload = json.loads(exc_500.value.read().decode("utf-8"))
+        finally:
+            exc_500.value.close()
         assert err_payload == {"ok": False, "error": "Internal server error"}
         captured = capsys.readouterr()
         assert "Traceback" not in captured.err

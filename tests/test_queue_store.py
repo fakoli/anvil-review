@@ -426,6 +426,7 @@ def test_init_validation_and_corrupt_db_cleanup(tmp_path: Path) -> None:
     corrupt_db = tmp_path / "corrupt.db"
     corrupt_db.write_bytes(b"not a valid sqlite database file at all")
 
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ResourceWarning)
         with pytest.raises(sqlite3.DatabaseError):
