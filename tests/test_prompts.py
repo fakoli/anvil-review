@@ -409,6 +409,9 @@ def test_judge_severity_calibration_and_branch_dominance_prompts() -> None:
     assert "broken definition/logic site" in judge_sys
     assert "fail-open or error-handling defects" in judge_sys
     assert "unchanged line" in judge_sys
+    assert "NEVER relocate a defect from a changed caller" in judge_sys
+    assert "environmental or host-configuration edge-case hardening" in judge_sys
+    assert "explicitly documented and tested contract boundary" in judge_sys
 
     for stage in ("correctness_invariants", "code_correctness"):
         assert "branch-dominance / masked assertions" in _SYSTEM_PROMPTS[stage]
