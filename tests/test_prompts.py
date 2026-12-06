@@ -399,3 +399,14 @@ def test_judge_verdict_schema_and_judge_prompt() -> None:
     assert "summary_markdown" in judge_sys
     assert "dropped_findings" in judge_sys
     assert "ANVIL_REVIEW_SUMMARY:" not in judge_sys
+
+
+def test_judge_severity_calibration_and_branch_dominance_prompts() -> None:
+    judge_sys = _SYSTEM_PROMPTS["verifier_judge"]
+    assert "Severity Calibration & Clean-PR Discipline" in judge_sys
+    assert "documentation/README/changelog" in judge_sys
+    assert 'findings: []` and `recommendation: "Approve"`' in judge_sys
+    assert "broken definition/logic site" in judge_sys
+
+    for stage in ("correctness_invariants", "code_correctness"):
+        assert "branch-dominance / masked assertions" in _SYSTEM_PROMPTS[stage]
