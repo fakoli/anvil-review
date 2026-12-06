@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0",
-  "corpus_id": "anvil-family-public-v2",
-  "version": "2.0",
-  "description": "Clean-room 21-PR public benchmark corpus (zero v1.1 overlap) curated from fakoli/anvil, fakoli/anvil-serving, fakoli/anvil-extensions, fakoli/hyperflare-inference, fakoli/anvil-scribe, and fakoli/repo-graph (15 focused pre-fix defect PR snapshots with hunk-audited multi-span expected_defects + 6 verified clean zero-defect control PRs).",
+  "corpus_id": "anvil-family-public-v2.1",
+  "version": "2.1",
+  "description": "Clean-room 21-PR public benchmark corpus (zero v1.1 overlap) curated from fakoli/anvil, fakoli/anvil-serving, fakoli/anvil-extensions, fakoli/hyperflare-inference, fakoli/anvil-scribe, and fakoli/repo-graph (15 focused pre-fix defect PR snapshots with hunk-audited multi-span expected_defects + 6 verified clean zero-defect control PRs; v2.1 replaces retired v2.0 cases anvil-extensions#5 and #6 with anvil-serving#815 and anvil-extensions#19).",
   "cases": [
     {
       "case_id": "anvil-pr341-shared-tree-claim-owner",
@@ -554,126 +554,159 @@
       }
     },
     {
-      "case_id": "anvil-extensions-pr6-summerize-dialog",
+      "case_id": "anvil-extensions-pr19-observations-media-guard",
       "is_clean_control": false,
       "source": "local",
       "language": "typescript",
-      "repo_path": "repos/anvil-extensions-pr6-summerize-dialog",
+      "repo_path": "repos/anvil-extensions-pr19-observations-media-guard",
       "base_ref": "main",
       "head_ref": "HEAD",
-      "base_sha": "49a2701f24522fb62feb8973c6a3532434d8d4e2",
-      "head_sha": "7fe75522c93c21e302c8e62ca90966b770c93288",
-      "title": "pi-summerize: /summerize opens a TUI settings dialog",
+      "base_sha": "12b085c9cbf6cdc4204baa21db46f172ba124764",
+      "head_sha": "cfa9408e1dae00791f3ef1f9fbfeba9fdcf4585b",
+      "title": "Add opt-in Pi image mediation through registered vision models",
       "expected_defects": [
         {
           "id": "D1",
-          "path": "packages/pi-summerize/src/settings.ts",
-          "line_start": 67,
-          "line_end": 73,
+          "path": "packages/pi-observations/index.ts",
+          "line_start": 37,
+          "line_end": 51,
           "severity": "should_fix",
           "side": "RIGHT",
-          "category": "validation",
-          "description": "validate() only checks finite non-negative numbers and omits upper/lower BOUNDS clamping (allowing 1e308->Infinity or 0 timeouts/caps to disable timeouts), and dialog session-only input bypasses file validation.",
+          "category": "logic-bug",
+          "description": "noMedia() tracks all visited objects in a flat WeakSet instead of an active ancestor stack, causing shared acyclic object references (such as reused tool schemas in before_provider_request payloads) to falsely trigger media_guard and abort legitimate provider requests.",
           "keywords": [
-            "bounds",
-            "clamp",
-            "infinity",
-            "timeout",
-            "max",
-            "min",
-            "validate",
-            "0"
+            "noMedia",
+            "WeakSet",
+            "seen",
+            "shared",
+            "cycle",
+            "ancestor",
+            "media_guard",
+            "before_provider_request",
+            "schema"
+          ],
+          "extra_spans": [
+            {
+              "path": "packages/pi-observations/index.ts",
+              "line_start": 157,
+              "line_end": 159,
+              "side": "RIGHT"
+            }
           ]
         },
         {
           "id": "D2",
-          "path": "packages/pi-summerize/index.ts",
-          "line_start": 271,
-          "line_end": 325,
+          "path": "packages/pi-observations/index.ts",
+          "line_start": 64,
+          "line_end": 70,
           "severity": "should_fix",
           "side": "RIGHT",
-          "category": "state-race",
-          "description": "settingsDialog lacks a session/dialog generation check across async UI prompts and reset/session_start reconciliation, so a session boundary mid-dialog commits stale overrides, session-only overrides do not survive/reconcile on reset, and registry-unresolvable model specs are saved after warning.",
+          "category": "logic-bug",
+          "description": "exactProjection() enforces brittle full-transcript JSON.stringify equality across non-image messages (breaking whenever other extensions modify text messages), and context binds raw non-PNG image parts directly while createVisionInspector strictly rejects any mimeType other than image/png.",
           "keywords": [
-            "stale",
-            "session",
-            "generation",
-            "reset",
-            "override",
-            "resolveModel",
-            "reconcile",
-            "enabled"
+            "exactProjection",
+            "JSON.stringify",
+            "unsupported_history",
+            "mimeType",
+            "image/png",
+            "normalize",
+            "context",
+            "vision"
+          ],
+          "extra_spans": [
+            {
+              "path": "packages/pi-observations/index.ts",
+              "line_start": 134,
+              "line_end": 156,
+              "side": "RIGHT"
+            },
+            {
+              "path": "packages/pi-observations/src/vision.ts",
+              "line_start": 44,
+              "line_end": 48,
+              "side": "RIGHT"
+            },
+            {
+              "path": "packages/pi-observations/src/vision.ts",
+              "line_start": 165,
+              "line_end": 168,
+              "side": "RIGHT"
+            }
           ]
         }
       ],
       "metadata": {
         "repository": "fakoli/anvil-extensions",
-        "pr_number": 6,
-        "public_url": "https://github.com/fakoli/anvil-extensions/pull/6",
-        "diff_chars": 21885,
-        "changed_files": 4,
-        "fix_sha": "eeaddec3d382db913bb3bcb102e15196e1a25537"
+        "pr_number": 19,
+        "public_url": "https://github.com/fakoli/anvil-extensions/pull/19",
+        "diff_chars": 89437,
+        "changed_files": 18,
+        "fix_sha": "81ed763e09ca197c72cdeb41e189cdee87a6e12c",
+        "additional_fix_sha": "efdd7fcbb42006ca7c7a729d8b81fa770f96f41c"
       }
     },
     {
-      "case_id": "anvil-extensions-pr5-summerize-rpc-abort",
+      "case_id": "anvil-serving-pr815-nvml-quarantine-bypass",
       "is_clean_control": false,
       "source": "local",
-      "language": "typescript",
-      "repo_path": "repos/anvil-extensions-pr5-summerize-rpc-abort",
+      "language": "python",
+      "repo_path": "repos/anvil-serving-pr815-nvml-quarantine-bypass",
       "base_ref": "main",
       "head_ref": "HEAD",
-      "base_sha": "6aee187f9be85ab6a6bab81d5b3e61f7679e7857",
-      "head_sha": "5e775ba1bc1130dfca0d39dbb51e49438d7c04fe",
-      "title": "Add pi-summerize: secondary-model prose commentary after agent idle",
+      "base_sha": "de061a3cebfbe097a9e851f2655f09ce84f0d907",
+      "head_sha": "9e1046ea670cf81105acbcc294861c8f24ab436f",
+      "title": "Add opt-in bounded NVML telemetry to the media worker pool",
       "expected_defects": [
         {
           "id": "D1",
-          "path": "packages/pi-summerize/index.ts",
-          "line_start": 40,
-          "line_end": 47,
-          "severity": "should_fix",
+          "path": "anvil_serving/media/gpu_telemetry.py",
+          "line_start": 125,
+          "line_end": 139,
+          "severity": "blocker",
           "side": "RIGHT",
-          "category": "compatibility",
-          "description": "show() passes commentaryWidget(paragraph) (a component factory) even when ctx.mode === 'rpc', where RPC setWidget ignores function factories instead of accepting wrapped string arrays.",
+          "category": "logic-bug",
+          "description": "NvmlSampler._discard() fails to latch provider_failed across planned contain() transitions, allowing start() to restart a poisoned NVML helper within the same pool run and sample_with_revision() to misclassify a failed provider as GpuTelemetryContained.",
           "keywords": [
-            "rpc",
-            "setWidget",
-            "factory",
-            "string",
-            "array",
-            "wrap",
-            "mode"
-          ]
-        },
-        {
-          "id": "D2",
-          "path": "packages/pi-summerize/index.ts",
-          "line_start": 49,
-          "line_end": 103,
-          "severity": "should_fix",
-          "side": "RIGHT",
-          "category": "concurrency",
-          "description": "maybeCommentary recounts the entire branch history (countActivity(branch)) instead of slicing from a consumed cursor, omits an AbortSignal to cancel superseded requests in runCommentary/turn_end, and never checks branch growth while awaiting before updating the widget (plus notifies repeatedly on every transient failure).",
-          "keywords": [
-            "Abort",
-            "signal",
-            "cursor",
-            "branch",
-            "countActivity",
-            "slice",
-            "stale",
-            "supersede"
+            "provider_failed",
+            "_discard",
+            "contain",
+            "contained",
+            "poison",
+            "restart",
+            "quarantine",
+            "unavailable",
+            "_Evidence",
+            "start"
+          ],
+          "extra_spans": [
+            {
+              "path": "anvil_serving/media/gpu_telemetry.py",
+              "line_start": 63,
+              "line_end": 69,
+              "side": "RIGHT"
+            },
+            {
+              "path": "anvil_serving/media/gpu_telemetry.py",
+              "line_start": 97,
+              "line_end": 107,
+              "side": "RIGHT"
+            },
+            {
+              "path": "anvil_serving/media/gpu_telemetry.py",
+              "line_start": 199,
+              "line_end": 213,
+              "side": "RIGHT"
+            }
           ]
         }
       ],
       "metadata": {
-        "repository": "fakoli/anvil-extensions",
-        "pr_number": 5,
-        "public_url": "https://github.com/fakoli/anvil-extensions/pull/5",
-        "diff_chars": 38407,
-        "changed_files": 9,
-        "fix_sha": "b23db06373ed9e831bbfcba63c7d6d029c9253a1"
+        "repository": "fakoli/anvil-serving",
+        "pr_number": 815,
+        "public_url": "https://github.com/fakoli/anvil-serving/pull/815",
+        "diff_chars": 75638,
+        "changed_files": 7,
+        "fix_sha": "cb52ce54627f941b71735506f756f96d09924c2f"
       }
     },
     {
@@ -977,5 +1010,5 @@
       }
     }
   ],
-  "corpus_digest": "1d219d27f3bef4ecb45f9844c5ac5c81fa02e04fd904c949f6523d80f1b66dec"
+  "corpus_digest": "de6172bf72aea5cc641422a901fca1573299ca57d0cdee685c913f14c124d74c"
 }
