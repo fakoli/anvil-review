@@ -23,8 +23,15 @@ from .harnesses import (
     ReviewHarness,
     build_sanitized_env,
     get_harness,
+    validate_effort_name,
+    validate_model_name,
+    validate_stage_value_map,
 )
-from .pipeline import run_review_pipeline
+from .pipeline import (
+    resolve_stage_model,
+    run_review_pipeline,
+    validate_explicit_stage_models,
+)
 from .prompts import DEEP_SPECIALISTS, LIGHT_SPECIALISTS, STANDARD_SPECIALISTS
 from .verify import VALID_SEVERITIES, VALID_SIDES
 
@@ -768,6 +775,7 @@ def validate_judge_independence(
     *,
     review_harness: str,
     review_model: str | None = None,
+    harness_models: Mapping[str, str | None] | None = None,
     stage_harnesses: Mapping[str, str] | None = None,
     stage_models: Mapping[str, str | None] | None = None,
     judge_harness: str | None = None,
@@ -781,9 +789,9 @@ def validate_judge_independence(
     When an LLM scorer (``judge_harness``, ``judge_model``, or
     ``uses_llm_judge=True``) is configured, rejects any configuration where
     ``judge_harness`` matches the default review harness, any entry across
-    ``stage_harnesses``/``stage_models`` (including Stage 3 ``verifier_judge``),
-    or any concrete ``harness_instances`` implementation name, or where an
-    explicit ``judge_model`` matches an evaluated model.
+    ``stage_harnesses``/``harness_models``/``stage_models`` (including Stage 3
+    ``verifier_judge``), or any concrete ``harness_instances`` implementation
+    name, or where an explicit ``judge_model`` matches an evaluated model.
     """
     if not independent_judge:
         return
@@ -802,27 +810,48 @@ def validate_judge_independence(
     if norm_review_harness is None:
         raise EvalConfigError("review_harness must be a non-empty string")
     norm_review_model = _norm_opt_str(review_model)
+    norm_harness_models: dict[str, str] = {}
+    for raw_h, raw_m in (harness_models or {}).items():
+        h_key = _norm_opt_str(raw_h)
+        m_val = _norm_opt_str(raw_m)
+        if h_key and m_val:
+            norm_harness_models[h_key] = m_val
 
+    default_effective_model = norm_review_model or norm_harness_models.get(norm_review_harness)
     evaluated_pairs: list[tuple[str, str, str | None]] = [
-        ("default", norm_review_harness, norm_review_model)
+        ("default", norm_review_harness, default_effective_model)
     ]
+    for h_key, h_model in sorted(norm_harness_models.items()):
+        evaluated_pairs.append((f"harness:{h_key}", h_key, h_model))
 
     stage_keys = sorted(set(stage_harnesses or {}) | set(stage_models or {}))
     for stage_name in stage_keys:
         raw_stage_h = (stage_harnesses or {}).get(stage_name)
         norm_stage_h = _norm_opt_str(raw_stage_h) or norm_review_harness
-        stage_m = (
+        explicit_stage_m = (
             _norm_opt_str(stage_models.get(stage_name))
             if stage_models is not None and stage_name in stage_models
-            else norm_review_model
+            else None
         )
+        if explicit_stage_m is not None:
+            stage_m: str | None = explicit_stage_m
+        elif norm_stage_h in norm_harness_models:
+            stage_m = norm_harness_models[norm_stage_h]
+        elif norm_stage_h == norm_review_harness:
+            stage_m = norm_review_model
+        else:
+            stage_m = None
         evaluated_pairs.append((f"stage:{stage_name}", norm_stage_h, stage_m))
 
     for slot_name, inst in (harness_instances or {}).items():
         inst_name = _norm_opt_str(getattr(inst, "name", None))
         if inst_name:
+            inst_model = (
+                norm_harness_models.get(inst_name)
+                or (norm_review_model if inst_name == norm_review_harness else None)
+            )
             evaluated_pairs.append(
-                (f"instance:{slot_name}", inst_name, norm_review_model)
+                (f"instance:{slot_name}", inst_name, inst_model)
             )
 
     for source_label, eval_harness, eval_model in evaluated_pairs:
@@ -1472,6 +1501,34 @@ ReviewRunner = Callable[[EvalCase, EvalProfile], Mapping[str, Any]]
 HarnessFactory = Callable[[EvalCase, EvalProfile], ReviewHarness | dict[str, ReviewHarness]]
 
 
+def _profile_stage_list(profile: EvalProfile) -> list[str]:
+    return (
+        (["explorer"] if profile.run_explorer else [])
+        + list(profile.specialists)
+        + ["verifier_judge"]
+    )
+
+
+def _clean_optional_token_map(
+    mapping: Mapping[str, str | None] | None,
+    *,
+    field_name: str,
+    validator: Callable[[str | None], str | None],
+) -> dict[str, str]:
+    if not mapping:
+        return {}
+    filtered: dict[str, str] = {}
+    for k, v in mapping.items():
+        if v is not None:
+            filtered[str(k)] = v
+    try:
+        return validate_stage_value_map(
+            filtered, field_name=field_name, validator=validator
+        )
+    except ValueError as exc:
+        raise EvalConfigError(str(exc)) from exc
+
+
 def run_evaluation(
     manifest: CorpusManifest | str | Path,
     *,
@@ -1479,8 +1536,11 @@ def run_evaluation(
     review_harness: str = "claude",
     review_model: str | None = None,
     effort: str | None = None,
+    harness_models: Mapping[str, str | None] | None = None,
     stage_harnesses: Mapping[str, str] | None = None,
     stage_models: Mapping[str, str | None] | None = None,
+    stage_efforts: Mapping[str, str | None] | None = None,
+    allow_default_model: bool = False,
     judge_harness: str | None = None,
     judge_model: str | None = None,
     independent_judge: bool = True,
@@ -1517,22 +1577,52 @@ def run_evaluation(
             f"scored_severities must be a non-empty subset of: {valid}"
         )
 
-    if review_runner is None and stage_models:
-        raise EvalConfigError(
-            "stage_models is not supported when invoking run_review_pipeline directly"
-        )
+    try:
+        clean_review_model = validate_model_name(review_model, field_name="review_model")
+        clean_effort = validate_effort_name(effort, field_name="effort")
+    except ValueError as exc:
+        raise EvalConfigError(str(exc)) from exc
+    clean_harness_models = _clean_optional_token_map(
+        harness_models, field_name="harness_models", validator=validate_model_name
+    )
+    clean_stage_models = _clean_optional_token_map(
+        stage_models, field_name="stage_models", validator=validate_model_name
+    )
+    clean_stage_efforts = _clean_optional_token_map(
+        stage_efforts, field_name="stage_efforts", validator=validate_effort_name
+    )
 
     validate_judge_independence(
         review_harness=review_harness,
-        review_model=review_model,
+        review_model=clean_review_model,
+        harness_models=clean_harness_models,
         stage_harnesses=stage_harnesses,
-        stage_models=stage_models,
+        stage_models=clean_stage_models,
         judge_harness=judge_harness,
         judge_model=judge_model,
         independent_judge=independent_judge,
         uses_llm_judge=uses_llm_judge,
         harness_instances=harness_instances,
     )
+
+    overrides = dict(stage_harnesses or {})
+    base_instances = dict(harness_instances or {})
+    norm_review_harness = _norm_opt_str(review_harness) or "claude"
+    profile_stages = _profile_stage_list(resolved_profile)
+    if review_runner is None and harness_factory is None:
+        try:
+            validate_explicit_stage_models(
+                profile_stages,
+                default_harness=norm_review_harness,
+                stage_harnesses=overrides,
+                model=clean_review_model,
+                harness_models=clean_harness_models,
+                stage_models=clean_stage_models,
+                allow_default_model=allow_default_model,
+                instances=base_instances,
+            )
+        except ValueError as exc:
+            raise EvalConfigError(str(exc)) from exc
 
     effective_status, status_is_auto = _resolve_status(
         status=status,
@@ -1573,10 +1663,7 @@ def run_evaluation(
     dropped_det_reasons: dict[str, int] = {}
     latencies: list[float] = []
     case_outcomes: list[dict[str, Any]] = []
-
-    overrides = dict(stage_harnesses or {})
-    base_instances = dict(harness_instances or {})
-    norm_review_harness = _norm_opt_str(review_harness) or "claude"
+    observed_stage_models: dict[str, set[str]] = {}
 
     with tempfile.TemporaryDirectory(prefix="anvil-review-eval-") as tmp_root_str:
         tmp_root = Path(tmp_root_str).resolve()
@@ -1621,9 +1708,10 @@ def run_evaluation(
                         )
                     validate_judge_independence(
                         review_harness=review_harness,
-                        review_model=review_model,
+                        review_model=clean_review_model,
+                        harness_models=clean_harness_models,
                         stage_harnesses=stage_harnesses,
-                        stage_models=stage_models,
+                        stage_models=clean_stage_models,
                         judge_harness=judge_harness,
                         judge_model=judge_model,
                         independent_judge=independent_judge,
@@ -1637,6 +1725,19 @@ def run_evaluation(
                             )
                         if status_is_auto:
                             effective_status = "mock"
+                    try:
+                        validate_explicit_stage_models(
+                            profile_stages,
+                            default_harness=norm_review_harness,
+                            stage_harnesses=overrides,
+                            model=clean_review_model,
+                            harness_models=clean_harness_models,
+                            stage_models=clean_stage_models,
+                            allow_default_model=allow_default_model,
+                            instances=case_instances,
+                        )
+                    except ValueError as exc:
+                        raise EvalConfigError(str(exc)) from exc
                 elif norm_review_harness == "mock" and "mock" not in case_instances:
                     case_instances["mock"] = _build_case_mock_harness(
                         case, resolved_profile
@@ -1649,8 +1750,12 @@ def run_evaluation(
                     out_dir=case_dir,
                     harness_name=review_harness,
                     stage_harnesses=overrides,
-                    model=review_model,
-                    effort=effort,
+                    model=clean_review_model,
+                    effort=clean_effort,
+                    harness_models=clean_harness_models or None,
+                    stage_models=clean_stage_models or None,
+                    stage_efforts=clean_stage_efforts or None,
+                    allow_default_model=allow_default_model,
                     title=case.title or case.case_id,
                     timeout_s=timeout_s,
                     max_workers=max_workers,
@@ -1676,6 +1781,14 @@ def run_evaluation(
 
             stage_calls = _extract_stage_calls(raw_result, resolved_profile)
             total_stage_calls += stage_calls
+
+            raw_stage_models = raw_result.get("stage_models")
+            if isinstance(raw_stage_models, Mapping):
+                for st_name, m_val in raw_stage_models.items():
+                    if isinstance(m_val, str) and m_val.strip():
+                        observed_stage_models.setdefault(str(st_name), set()).add(
+                            m_val.strip()
+                        )
 
             predicted, dropped_info = _extract_scored_findings(
                 raw_result, scored_severities=sev_set
@@ -1746,6 +1859,13 @@ def run_evaluation(
         else 0
     )
 
+    resolved_stage_models_summary: dict[str, str | list[str]] = {}
+    for st_name, model_set in sorted(observed_stage_models.items()):
+        ordered_models = sorted(model_set)
+        resolved_stage_models_summary[st_name] = (
+            ordered_models[0] if len(ordered_models) == 1 else ordered_models
+        )
+
     selected_summary = {
         "profile": resolved_profile.name,
         "pipeline_tier": resolved_profile.pipeline_tier,
@@ -1753,8 +1873,13 @@ def run_evaluation(
         "specialist_count": len(resolved_profile.specialists),
         "run_explorer": resolved_profile.run_explorer,
         "harness": review_harness,
-        "model": review_model,
+        "model": clean_review_model,
+        "harness_models": clean_harness_models,
         "stage_harnesses": overrides,
+        "stage_models": clean_stage_models,
+        "stage_efforts": clean_stage_efforts,
+        "resolved_stage_models": resolved_stage_models_summary,
+        "allow_default_model": allow_default_model,
         "judge_harness": judge_harness,
         "judge_model": judge_model,
         "precision_pct": precision_pct,
@@ -1899,8 +2024,11 @@ def run_ablation(
     review_harness: str = "claude",
     review_model: str | None = None,
     effort: str | None = None,
+    harness_models: Mapping[str, str | None] | None = None,
     stage_harnesses: Mapping[str, str] | None = None,
     stage_models: Mapping[str, str | None] | None = None,
+    stage_efforts: Mapping[str, str | None] | None = None,
+    allow_default_model: bool = False,
     judge_harness: str | None = None,
     judge_model: str | None = None,
     independent_judge: bool = True,
@@ -1938,22 +2066,55 @@ def run_ablation(
         seen_profiles.add(prof.name)
         resolved_profiles.append(prof)
 
-    if review_runner is None and stage_models:
-        raise EvalConfigError(
-            "stage_models is not supported when invoking run_review_pipeline directly"
-        )
+    try:
+        clean_review_model = validate_model_name(review_model, field_name="review_model")
+        clean_effort = validate_effort_name(effort, field_name="effort")
+    except ValueError as exc:
+        raise EvalConfigError(str(exc)) from exc
+    clean_harness_models = _clean_optional_token_map(
+        harness_models, field_name="harness_models", validator=validate_model_name
+    )
+    clean_stage_models = _clean_optional_token_map(
+        stage_models, field_name="stage_models", validator=validate_model_name
+    )
+    clean_stage_efforts = _clean_optional_token_map(
+        stage_efforts, field_name="stage_efforts", validator=validate_effort_name
+    )
 
     validate_judge_independence(
         review_harness=review_harness,
-        review_model=review_model,
+        review_model=clean_review_model,
+        harness_models=clean_harness_models,
         stage_harnesses=stage_harnesses,
-        stage_models=stage_models,
+        stage_models=clean_stage_models,
         judge_harness=judge_harness,
         judge_model=judge_model,
         independent_judge=independent_judge,
         uses_llm_judge=uses_llm_judge,
         harness_instances=harness_instances,
     )
+
+    if review_runner is None and harness_factory is None:
+        all_stages: list[str] = []
+        seen_stages: set[str] = set()
+        for prof in resolved_profiles:
+            for st in _profile_stage_list(prof):
+                if st not in seen_stages:
+                    seen_stages.add(st)
+                    all_stages.append(st)
+        try:
+            validate_explicit_stage_models(
+                all_stages,
+                default_harness=_norm_opt_str(review_harness) or "claude",
+                stage_harnesses=stage_harnesses,
+                model=clean_review_model,
+                harness_models=clean_harness_models,
+                stage_models=clean_stage_models,
+                allow_default_model=allow_default_model,
+                instances=harness_instances,
+            )
+        except ValueError as exc:
+            raise EvalConfigError(str(exc)) from exc
 
     effective_status, status_is_auto = _resolve_status(
         status=status,
@@ -1989,10 +2150,13 @@ def run_ablation(
             resolved_manifest,
             profile=prof,
             review_harness=review_harness,
-            review_model=review_model,
-            effort=effort,
+            review_model=clean_review_model,
+            effort=clean_effort,
+            harness_models=clean_harness_models,
             stage_harnesses=stage_harnesses,
-            stage_models=stage_models,
+            stage_models=clean_stage_models,
+            stage_efforts=clean_stage_efforts,
+            allow_default_model=allow_default_model,
             judge_harness=judge_harness,
             judge_model=judge_model,
             independent_judge=independent_judge,

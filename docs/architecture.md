@@ -154,6 +154,27 @@ Each `[[suppressions]]` table accepts:
 
 At least one of `path_glob`, `category`, `severity`, or `title_pattern` is required per rule.
 
+### Explicit Operator-Only Model & Effort Pinning
+
+Model, harness, and reasoning-effort bindings come exclusively from operator CLI flags or operator environment variables—**never** from `.anvil-review.toml` or any repository file—to prevent untrusted branches from downgrading reviewer capability or redirecting inference requests:
+
+- **Precedence per stage `(stage, resolved_harness)`:**
+  1. `--stage-model STAGE=MODEL` (`stage_models[stage]`)
+  2. `--harness-model HARNESS=MODEL` (`harness_models[resolved_harness]` or `ANVIL_REVIEW_MODEL_<HARNESS>`)
+  3. `--model MODEL` (or `ANVIL_REVIEW_MODEL`) **only** when `resolved_harness == --harness` (the default model never leaks across mixed harnesses selected via `--stage-harness`).
+- **Effort precedence:** `--stage-effort STAGE=EFFORT` -> `--effort EFFORT` -> harness default.
+- **Fail-closed default:** Non-`mock` stages (`explorer`, Stage 2 specialists, Stage 3 `verifier_judge`) reject execution with exit code `2` if no explicit model resolves, unless `--allow-default-model` is explicitly set (`skip` tiers require zero LLM calls and do not trigger the check).
+- **Asymmetric allocation & verification independence:** Consistent with two-stage verification systems (ByteDance BitsAI-CR, Anthropic Code Review, SWR-Bench), operators can pin high-recall models/efforts on Stage 2 specialists and a strong adversarial model (or different vendor harness via `--stage-harness verifier_judge=... --harness-model ...`) on Stage 3 `verifier_judge`, while capturing runtime-reported `resolved_model` telemetry in `round.json` and Case File HTML/Markdown tables.
+- **Input hygiene:** Model and effort tokens reject empty strings, leading `-` (CLI flag injection), whitespace, and control characters.
+
+| Operator Env Variable | Fallback Target | Precedence |
+| --- | --- | --- |
+| `ANVIL_REVIEW_MODEL` | Default `--model` | Overridden by `--model` |
+| `ANVIL_REVIEW_MODEL_CLAUDE` | `--harness-model claude=...` | Overridden by `--harness-model claude=...` |
+| `ANVIL_REVIEW_MODEL_CODEX` | `--harness-model codex=...` | Overridden by `--harness-model codex=...` |
+| `ANVIL_REVIEW_MODEL_AGY` | `--harness-model agy=...` | Overridden by `--harness-model agy=...` |
+| `ANVIL_REVIEW_MODEL_PI` | `--harness-model pi=...` | Overridden by `--harness-model pi=...` |
+
 ### Untrusted Prose Handling
 
 `policy.py` also lists `.github/workflows/*.{yml,yaml}` at `base_sha` and reads `AGENTS.md` and `CONTRIBUTING.md` up to `MAX_POLICY_FILE_BYTES = 8192` per file and `MAX_POLICY_TOTAL_BYTES = 16384` total. `prompts.py` sanitizes control characters / XML-like tags and wraps the metadata and excerpts inside:
@@ -256,8 +277,12 @@ Run adversarial review and render Case File.
 | `--out OUT` | *(required)* | Output Case File directory. |
 | `--harness HARNESS` | `"claude"` | Default CLI harness (`claude`, `codex`, `agy`, `pi`, `mock`). |
 | `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
-| `--model MODEL` | `None` | Optional model override. |
+| `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
 | `--title TITLE` | `""` | Optional Case File title. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
@@ -319,8 +344,12 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--harness HARNESS` | `"claude"` | Default CLI harness. |
 | `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
 | `--tier {auto,skip,light,standard,deep}` | `"auto"` | Default review depth tier. |
-| `--model MODEL` | `None` | Optional model override. |
+| `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
 | `--openshell-binary OPENSHELL_BINARY` | `"openshell"` | OpenShell CLI binary name or path. |
@@ -360,8 +389,12 @@ Run empirical corpus evaluation or stage ablation.
 | `--profiles PROFILES` | `None` | Comma-separated list of ablation profile names. |
 | `--select-profile SELECT_PROFILE` | `None` | Explicitly select a winning ablation profile (requires `--ablation` or `--profiles`). |
 | `--harness HARNESS` | `"claude"` | Default review CLI harness. |
-| `--model MODEL` | `None` | Optional review model override. |
+| `--model MODEL` | `None` | Explicit review model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
 | `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
 | `--judge-harness JUDGE_HARNESS` | `None` | Optional evaluation judge harness. |
 | `--judge-model JUDGE_MODEL` | `None` | Optional evaluation judge model. |

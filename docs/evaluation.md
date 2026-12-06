@@ -164,8 +164,12 @@ anvil-review eval --manifest <PATH> [OPTIONS]
 | `--profiles` | `None` | Comma-separated subset of ablation profiles (implies ablation mode) |
 | `--select-profile` | `None` | Explicitly choose the winning profile from evaluated ablation profiles (requires `--ablation` or `--profiles`) |
 | `--harness` | `claude` | Default review CLI harness (`claude`, `codex`, `agy`, `pi`, `mock`) |
-| `--model` | `None` | Optional review model override |
+| `--model` | `None` | Explicit review model for default harness (or `ANVIL_REVIEW_MODEL`) |
 | `--effort` | `None` | Optional reasoning/effort override |
+| `--harness-model` | `[]` | Repeatable `HARNESS=MODEL` pin (or `ANVIL_REVIEW_MODEL_<HARNESS>`) |
+| `--stage-model` | `[]` | Repeatable `STAGE=MODEL` pin (e.g., separate Stage 3 judge model) |
+| `--stage-effort` | `[]` | Repeatable `STAGE=EFFORT` override |
+| `--allow-default-model` | `false` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned |
 | `--stage-harness` | `[]` | Repeatable `STAGE=HARNESS` override |
 | `--judge-harness` | `None` | Optional evaluation judge harness |
 | `--judge-model` | `None` | Optional evaluation judge model |
@@ -188,6 +192,7 @@ anvil-review eval --manifest <PATH> [OPTIONS]
 
 ### Metrics Emitted in `selected_profile` / `comparison`
 
+- `harness`, `model`, `harness_models`, `stage_harnesses`, `stage_models`, `stage_efforts`, `resolved_stage_models`, `allow_default_model`
 - `precision_pct`, `recall_pct`, `f1_pct` (rounded integer percentages from corpus-wide `tp`, `fp`, `fn`)
 - `clean_pr_fpr_pct`, `clean_control_false_positive_prs`, `clean_control_false_positive_findings`
 - `p50_latency_s`, `p95_latency_s` (nearest-rank quantiles across case latencies)
@@ -233,9 +238,10 @@ Receipt `status` values produced by `eval_harness.py`:
 ## 6. Non-Self Evaluation Discipline & Benchmark Holdout
 
 1. **Independent Judge Enforcement (`validate_judge_independence`):**
-   - When `independent_judge=True` (default) and an evaluation LLM scorer is configured (`--judge-harness`, `--judge-model`, or `uses_llm_judge=True`), `anvil-review eval` rejects any configuration where `judge_harness` equals `--harness`, any `--stage-harness` entry (including Stage 3 `verifier_judge`), or any loaded harness instance name, or where `--judge-model` equals `--model`.
+   - When `independent_judge=True` (default) and an evaluation LLM scorer is configured (`--judge-harness`, `--judge-model`, or `uses_llm_judge=True`), `anvil-review eval` rejects any configuration where `judge_harness` equals `--harness`, any `--stage-harness` entry (including Stage 3 `verifier_judge`), or any loaded harness instance name, or where `--judge-model` equals `--model`, any `--harness-model`, or any resolved stage model in `--stage-model` (following strict precedence `stage_models` -> `harness_models` -> `model` only when stage harness equals `--harness`).
    - Passing `--judge-model` without `--judge-harness` is rejected (`EvalConfigError`, exit `2`).
    - Using `--no-independent-judge` is permitted only for explicit debugging and records `"independent_judge": false` in the receipt.
+   - **Fail-closed explicit model pinning:** Non-`mock` `eval` runs fail fast with `EvalConfigError` (exit `2`) unless every active stage resolves an explicit model (via `--model`, `--harness-model`, `--stage-model`, or `ANVIL_REVIEW_MODEL*`) or `--allow-default-model` is passed. Runtime-reported models (for example from Claude JSON `modelUsage`, Codex `model:` headers, or Agy NDJSON events) are captured in `selected_profile.resolved_stage_models` and per-round `stage_models`.
 2. **Never Fabricate or Leak Benchmark Data:**
    - Do not invent placeholder precision/recall/latency numbers or run live evaluations against private operator repositories and commit those details publicly.
    - Hold out benchmark receipt files until a genuine non-synthetic PR corpus is supplied at `benchmarks/corpus.json`, then run:
@@ -244,7 +250,9 @@ Receipt `status` values produced by `eval_harness.py`:
 anvil-review eval \
   --manifest benchmarks/corpus.json \
   --harness claude \
+  --model claude-review-example \
   --judge-harness codex \
+  --judge-model gpt-judge-example \
   --ablation \
   --out benchmarks/v1-ablation-receipt.json \
   --markdown-out benchmarks/v1-ablation.md \
@@ -258,7 +266,9 @@ anvil-review eval \
   --manifest benchmarks/corpus.json \
   --profile standard_3spec \
   --harness claude \
+  --model claude-review-example \
   --judge-harness codex \
+  --judge-model gpt-judge-example \
   --out benchmarks/v1-standard-receipt.json \
   --json
 ```

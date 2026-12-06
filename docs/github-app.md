@@ -80,6 +80,8 @@ anvil-review serve \
   --db-path /var/lib/anvil-review/queue.sqlite3 \
   --cases-bind-port 8788 \
   --public-base-url https://cases.example.test \
+  --harness claude \
+  --model claude-review-example \
   --sandbox-backend openshell \
   --check-config \
   --json
@@ -240,6 +242,10 @@ Attach your configured inference credential provider via `--openshell-provider <
 
 ---
 
+- `--stage-harness STAGE=HARNESS`, `--harness-model HARNESS=MODEL`, `--stage-model STAGE=MODEL`, and `--stage-effort STAGE=EFFORT` (plus operator environment fallbacks `ANVIL_REVIEW_MODEL` and `ANVIL_REVIEW_MODEL_{CLAUDE,CODEX,AGY,PI}`) keep model/effort allocation strictly operator-owned. Non-`mock` `serve` startups fail closed with exit code `2` unless an explicit model is configured for every active harness/stage or `--allow-default-model` is passed.
+
+---
+
 ## 8. Complete Production Launch Example (Split-Port + OpenShell)
 
 ```bash
@@ -257,6 +263,9 @@ anvil-review serve \
   --debounce-seconds 15 \
   --max-workers 2 \
   --harness claude \
+  --model claude-review-example \
+  --stage-harness verifier_judge=codex \
+  --harness-model codex=gpt-judge-example \
   --tier auto \
   --sandbox-backend openshell \
   --openshell-gateway review-gateway \

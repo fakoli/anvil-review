@@ -289,14 +289,20 @@ def test_manifest_validation_rejects_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(EvalConfigError, match="invalid source"):
         EvalCase(case_id="c1", is_clean_control=True, source="unknown_source")
 
-    # stage_models is rejected when invoking run_review_pipeline directly
-    with pytest.raises(EvalConfigError, match="stage_models"):
-        run_evaluation(
-            CorpusManifest.from_dict(_sample_manifest_dict()),
-            profile="single_pass",
-            review_harness="mock",
-            stage_models={"verifier_judge": "m1"},
-        )
+    # stage_models is now supported directly with run_review_pipeline (mock harness)
+    sample_with_fixtures = _sample_manifest_dict()
+    sample_with_fixtures["cases"][0]["fixtures"] = {"head_files": {"auth.py": "def f():\n    return 1\n"}}
+    sample_with_fixtures["cases"][1]["fixtures"] = {"head_files": {"clean.py": "x = 1\n"}}
+    sm_res = run_evaluation(
+        CorpusManifest.from_dict(sample_with_fixtures),
+        profile="single_pass",
+        review_harness="mock",
+        stage_models={"verifier_judge": "mock-stage-m1"},
+    )
+    assert sm_res["selected_profile"]["stage_models"] == {"verifier_judge": "mock-stage-m1"}
+    assert sm_res["selected_profile"]["resolved_stage_models"] == {
+        "verifier_judge": "mock-stage-m1"
+    }
 
     # Non-mapping fixtures / metadata and blank or non-string corpus_digest
     bad_fixtures = _sample_manifest_dict()
@@ -593,6 +599,7 @@ def test_measured_status_rejected_for_mock_and_runner_paths(tmp_path: Path) -> N
             manifest,
             profile="single_pass",
             review_harness="claude",
+            review_model="claude-test-model",
             stage_harnesses={"verifier_judge": "mock"},
             judge_harness="codex",
             status="measured",
@@ -603,6 +610,7 @@ def test_measured_status_rejected_for_mock_and_runner_paths(tmp_path: Path) -> N
             manifest,
             profile="single_pass",
             review_harness="claude",
+            review_model="claude-test-model",
             judge_harness="codex",
             harness_instances={"claude": MockHarness()},
             status="measured",
@@ -637,6 +645,7 @@ def test_measured_status_rejected_for_mock_and_runner_paths(tmp_path: Path) -> N
         fix_manifest,
         profile="single_pass",
         review_harness="claude",
+        review_model="claude-test-model",
         judge_harness="codex",
         harness_instances={"claude": failing_live},
         out_dir=tmp_path / "fail-out",
@@ -666,6 +675,7 @@ def test_measured_status_rejected_for_mock_and_runner_paths(tmp_path: Path) -> N
         fix_manifest,
         profile="single_pass",
         review_harness="claude",
+        review_model="claude-test-model",
         judge_harness="codex",
         harness_instances={"claude": passing_live},
         out_dir=tmp_path / "ok-out",
@@ -1216,3 +1226,117 @@ def test_ablation_comparison_markdown_and_t019_receipt_contract(tmp_path: Path) 
         )
     assert compute_latency_percentiles([]) == (0, 0)
     assert EVAL_PROFILES["standard_3spec"].expected_llm_calls == 5
+
+
+def test_eval_fail_closed_model_validation_harness_models_and_resolved_telemetry(
+    tmp_path: Path,
+) -> None:
+    manifest = CorpusManifest(
+        corpus_id="m-pin",
+        version="1.0",
+        cases=[
+            EvalCase(
+                case_id="c1",
+                is_clean_control=True,
+                fixtures={"head_files": {"a.py": "x = 1\n"}},
+            )
+        ],
+    )
+
+    # 1. Fail-closed when non-mock eval omits model
+    with pytest.raises(EvalConfigError, match="Explicit model selection is required"):
+        run_evaluation(
+            manifest,
+            profile="single_pass",
+            review_harness="claude",
+            judge_harness="codex",
+        )
+    with pytest.raises(EvalConfigError, match="Explicit model selection is required"):
+        run_ablation(
+            manifest,
+            profiles=("single_pass", "no_explorer_ablation"),
+            review_harness="claude",
+            judge_harness="codex",
+        )
+
+    # 2. validate_judge_independence catches self-judging via harness_models
+    with pytest.raises(EvalConfigError, match="Self-judging"):
+        validate_judge_independence(
+            review_harness="claude",
+            review_model="claude-test-model",
+            harness_models={"agy": "shared-judge-model"},
+            judge_harness="codex",
+            judge_model="shared-judge-model",
+        )
+
+    # 3. Direct pipeline run forwards harness_models/stage_models/stage_efforts & records telemetry
+    seen_calls: list[tuple[str | None, str | None]] = []
+
+    class _TrackedLiveHarness(ReviewHarness):
+        name = "claude"
+        binary = "claude"
+        confinement_mode = "restricted"
+
+        def build_command(self, **kwargs: Any) -> list[str]:
+            return ["claude"]
+
+        def run(
+            self,
+            *,
+            prompt: str,
+            system_prompt: str,
+            cwd: str | Path,
+            timeout_s: int = 300,
+            model: str | None = None,
+            effort: str | None = None,
+            json_schema: Any = None,
+            executor: Any = None,
+        ) -> HarnessResult:
+            del prompt, cwd, timeout_s, json_schema, executor
+            seen_calls.append((model, effort))
+            is_judge = "Verification Judge" in system_prompt
+            out = (
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "recommendation": "Approve",
+                        "summary_markdown": "Clean.",
+                        "findings": [],
+                        "dropped_findings": [],
+                    }
+                )
+                if is_judge
+                else "Checked."
+            )
+            return HarnessResult(
+                harness=self.name,
+                model=model,
+                resolved_model=f"resolved-{model}",
+                command=["claude"],
+                exit_code=0,
+                stdout=out,
+                stderr="",
+                duration_s=0.01,
+            )
+
+    rec = run_ablation(
+        manifest,
+        profiles=("single_pass",),
+        review_harness="claude",
+        review_model="claude-base",
+        effort="medium",
+        harness_models={"claude": "claude-h-pin"},
+        stage_models={"verifier_judge": "claude-judge-pin"},
+        stage_efforts={"verifier_judge": "high"},
+        judge_harness="codex",
+        judge_model="codex-independent",
+        harness_instances={"claude": _TrackedLiveHarness()},
+        out_dir=tmp_path / "eval-out",
+    )
+    assert rec["status"] == "measured"
+    assert seen_calls == [("claude-judge-pin", "high")]
+    sel = rec["selected_profile"]
+    assert sel["harness_models"] == {"claude": "claude-h-pin"}
+    assert sel["stage_models"] == {"verifier_judge": "claude-judge-pin"}
+    assert sel["stage_efforts"] == {"verifier_judge": "high"}
+    assert sel["resolved_stage_models"] == {"verifier_judge": "resolved-claude-judge-pin"}

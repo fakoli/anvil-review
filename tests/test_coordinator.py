@@ -1052,7 +1052,11 @@ def test_credential_redaction_git_config_symlinks_and_timeout(
             publisher = RecordingPublisher()
             coord = ReviewCoordinator(
                 store2,
-                CoordinatorConfig(cases_dir=tmp_path / "cases", repo_url_template=secret_url_template),
+                CoordinatorConfig(
+                    cases_dir=tmp_path / "cases",
+                    repo_url_template=secret_url_template,
+                    model="claude-test-model",
+                ),
                 publisher=publisher,
             )
             j_fail, _ = coord.enqueue_pr_event("org/repo", 2, head_sha, base_ref="main")
@@ -1208,7 +1212,11 @@ def test_repo_and_ref_validation_and_head_base_ref_resolution(tmp_path: Path) ->
     store = QueueStore(tmp_path / "queue.db")
     coord = ReviewCoordinator(
         store,
-        CoordinatorConfig(cases_dir=tmp_path / "cases", repos_dir=repos_dir),
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            repos_dir=repos_dir,
+            model="claude-test-model",
+        ),
     )
     checkout_mgr = DefaultGitCheckoutManager(repos_dir=repos_dir)
     try:
@@ -1429,4 +1437,90 @@ def test_zero_debounce_on_queued_always_precedes_in_progress_and_completed(tmp_p
             assert events_for_job == ["queued", "in_progress", "completed"]
     finally:
         coord.stop(timeout=5.0)
+        store.close()
+
+
+def test_coordinator_model_pinning_fail_closed_validation_and_forwarding(
+    tmp_path: Path,
+) -> None:
+    store = QueueStore(tmp_path / "queue-models.db")
+    try:
+        # 1. Invalid token in CoordinatorConfig rejected upfront
+        with pytest.raises(ValueError, match="must not start with '-'"):
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                model="-bad-flag",
+            )
+        with pytest.raises(ValueError, match="harness_models"):
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                harness_models={"claude": "bad model"},
+            )
+
+        # 2. Fail-closed on startup when review_runner is None and explicit model is absent
+        with pytest.raises(ValueError, match="Explicit model selection is required"):
+            ReviewCoordinator(
+                store,
+                CoordinatorConfig(
+                    cases_dir=tmp_path / "cases",
+                    harness_name="claude",
+                ),
+            )
+
+        # 3. Stage harness override without model for that harness fails closed
+        with pytest.raises(ValueError, match="verifier_judge \\(harness=codex\\)"):
+            ReviewCoordinator(
+                store,
+                CoordinatorConfig(
+                    cases_dir=tmp_path / "cases",
+                    harness_name="claude",
+                    model="claude-pin",
+                    stage_harnesses={"verifier_judge": "codex"},
+                ),
+            )
+
+        # 4. allow_default_model=True permits startup when review_runner is None
+        coord_opt = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                harness_name="claude",
+                allow_default_model=True,
+            ),
+        )
+        assert coord_opt.config.allow_default_model is True
+
+        # 5. Forwards harness_models, stage_models, stage_efforts, allow_default_model
+        captured_kwargs: dict[str, Any] = {}
+
+        def spy_runner(**kwargs: Any) -> dict[str, Any]:
+            captured_kwargs.update(kwargs)
+            return {"ok": True, "status": "completed"}
+
+        coord_fwd = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases-fwd",
+                harness_name="claude",
+                model="claude-pin",
+                effort="medium",
+                harness_models={"codex": "codex-pin"},
+                stage_harnesses={"verifier_judge": "codex"},
+                stage_models={"verifier_judge": "codex-judge-pin"},
+                stage_efforts={"verifier_judge": "high"},
+            ),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+            ),
+            review_runner=spy_runner,
+        )
+        coord_fwd.enqueue_pr_event("org/repo", 12, "sha-fwd")
+        coord_fwd.run_once()
+        assert captured_kwargs["model"] == "claude-pin"
+        assert captured_kwargs["effort"] == "medium"
+        assert captured_kwargs["harness_models"] == {"codex": "codex-pin"}
+        assert captured_kwargs["stage_models"] == {"verifier_judge": "codex-judge-pin"}
+        assert captured_kwargs["stage_efforts"] == {"verifier_judge": "high"}
+        assert captured_kwargs["allow_default_model"] is False
+    finally:
         store.close()

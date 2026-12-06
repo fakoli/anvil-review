@@ -20,8 +20,13 @@ import urllib.parse
 
 from .case_store import load_case, load_or_create_case, save_case
 from .git_context import _validate_git_ref
-from .harnesses import build_sanitized_env
-from .pipeline import run_review_pipeline
+from .harnesses import (
+    build_sanitized_env,
+    validate_effort_name,
+    validate_model_name,
+    validate_stage_value_map,
+)
+from .pipeline import resolve_stage_model, run_review_pipeline
 from .queue_store import ACTIVE_JOB_STATUSES, QueueStore, ReviewJob
 from .redact import redact_text
 from .render import _sanitize_public_base_url, render_case_bundle
@@ -145,6 +150,10 @@ class CoordinatorConfig:
     stage_harnesses: dict[str, str] | None = None
     model: str | None = None
     effort: str | None = None
+    harness_models: dict[str, str] | None = None
+    stage_models: dict[str, str] | None = None
+    stage_efforts: dict[str, str] | None = None
+    allow_default_model: bool = False
     tier: str = "auto"
     timeout_s: int = 300
     stage_max_workers: int = 4
@@ -200,6 +209,64 @@ class CoordinatorConfig:
             self.repos_dir = Path(self.repos_dir)
         if self.stage_harnesses is not None:
             self.stage_harnesses = dict(self.stage_harnesses)
+        self.model = validate_model_name(self.model)
+        self.effort = validate_effort_name(self.effort)
+        if self.harness_models is not None:
+            self.harness_models = validate_stage_value_map(
+                self.harness_models,
+                field_name="harness_models",
+                validator=validate_model_name,
+            )
+        if self.stage_models is not None:
+            self.stage_models = validate_stage_value_map(
+                self.stage_models,
+                field_name="stage_models",
+                validator=validate_model_name,
+            )
+        if self.stage_efforts is not None:
+            self.stage_efforts = validate_stage_value_map(
+                self.stage_efforts,
+                field_name="stage_efforts",
+                validator=validate_effort_name,
+            )
+
+
+def validate_coordinator_models(config: CoordinatorConfig) -> None:
+    """Fail closed if a coordinator config leaves any non-mock harness without an explicit model."""
+    if config.allow_default_model:
+        return
+    missing: list[str] = []
+    if config.harness_name != "mock":
+        default_model = resolve_stage_model(
+            "__default__",
+            config.harness_name,
+            default_harness=config.harness_name,
+            model=config.model,
+            harness_models=config.harness_models,
+            stage_models=None,
+        )
+        if default_model is None:
+            missing.append(f"default (harness={config.harness_name})")
+    for stage_name, h_name in sorted((config.stage_harnesses or {}).items()):
+        if h_name == "mock":
+            continue
+        stage_model = resolve_stage_model(
+            stage_name,
+            h_name,
+            default_harness=config.harness_name,
+            model=config.model,
+            harness_models=config.harness_models,
+            stage_models=config.stage_models,
+        )
+        if stage_model is None:
+            missing.append(f"{stage_name} (harness={h_name})")
+    if missing:
+        detail = ", ".join(missing)
+        raise ValueError(
+            f"Explicit model selection is required for coordinator [{detail}]; "
+            "pass --model MODEL, --harness-model HARNESS=MODEL, --stage-model STAGE=MODEL, "
+            "or --allow-default-model to opt into CLI defaults."
+        )
 
 
 @dataclass(slots=True)
@@ -792,6 +859,8 @@ class ReviewCoordinator:
     ) -> None:
         self.store = store
         self.config = config or CoordinatorConfig()
+        if review_runner is None:
+            validate_coordinator_models(self.config)
         self.publisher: ReviewPublisher = publisher or NoOpPublisher()
         self._checkout_manager = checkout_manager or DefaultGitCheckoutManager(
             repos_dir=self.config.repos_dir,
@@ -1343,6 +1412,10 @@ class ReviewCoordinator:
                     stage_harnesses=self.config.stage_harnesses,
                     model=self.config.model,
                     effort=self.config.effort,
+                    harness_models=self.config.harness_models,
+                    stage_models=self.config.stage_models,
+                    stage_efforts=self.config.stage_efforts,
+                    allow_default_model=self.config.allow_default_model,
                     title=pr_title,
                     timeout_s=self.config.timeout_s,
                     max_workers=self.config.stage_max_workers,

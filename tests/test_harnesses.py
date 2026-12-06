@@ -607,3 +607,105 @@ def test_claude_harness_strips_top_level_dollar_schema_without_mutation() -> Non
     )
     emitted_raw = json.loads(cmd_raw[cmd_raw.index("--json-schema") + 1])
     assert emitted_raw == {"type": "object"}
+
+
+def test_model_and_effort_token_validation_and_resolved_model_extraction(
+    tmp_path: Path,
+) -> None:
+    from anvil_review.harnesses import (
+        validate_effort_name,
+        validate_model_name,
+        validate_stage_value_map,
+    )
+
+    assert validate_model_name(None) is None
+    assert validate_model_name("  claude-test-1  ") == "claude-test-1"
+    assert validate_effort_name("  high ") == "high"
+    for bad in ("", "   ", "-flag", "bad model", "bad\nmodel", "bad\x00id"):
+        with pytest.raises(ValueError):
+            validate_model_name(bad)
+        with pytest.raises(ValueError):
+            validate_effort_name(bad)
+
+    cleaned = validate_stage_value_map(
+        {" claude ": " m-1 ", "codex": "m-2"},
+        field_name="harness_models",
+        validator=validate_model_name,
+    )
+    assert cleaned == {"claude": "m-1", "codex": "m-2"}
+    with pytest.raises(ValueError):
+        validate_stage_value_map(
+            {"claude": "-bad"},
+            field_name="harness_models",
+            validator=validate_model_name,
+        )
+
+    # ClaudeHarness extracts highest-token primary key from modelUsage or falls back to model
+    claude = ClaudeHarness(supports_restricted=True, supports_safe_mode=True)
+    res_usage = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            json.dumps(
+                {
+                    "type": "result",
+                    "result": "ok",
+                    "modelUsage": {
+                        "claude-aux": {"inputTokens": 10, "outputTokens": 5},
+                        "claude-primary-x": {"inputTokens": 200, "outputTokens": 50},
+                    },
+                }
+            ),
+            "",
+        ),
+    )
+    assert res_usage.model is None
+    assert res_usage.resolved_model == "claude-primary-x"
+
+    res_fallback = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            json.dumps({"type": "result", "result": "ok", "model": "claude-explicit-fallback"}),
+            "",
+        ),
+    )
+    assert res_fallback.resolved_model == "claude-explicit-fallback"
+
+    # CodexHarness extracts `model:` header from stderr
+    codex = CodexHarness()
+    res_codex = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, "done", "OpenAI Codex\nmodel: gpt-codex-test\nsession: 123\n"),
+    )
+    assert res_codex.resolved_model == "gpt-codex-test"
+
+    # AgyHarness extracts resolved_model / modelUsage from NDJSON events
+    agy = AgyHarness()
+    ndjson = "\n".join(
+        [
+            json.dumps({"event": "init", "model": "agy-init-model"}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "response": "ok",
+                        "resolved_model": "agy-final-model",
+                    },
+                }
+            ),
+        ]
+    )
+    res_agy = agy.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, ndjson, ""),
+    )
+    assert res_agy.resolved_model == "agy-final-model"

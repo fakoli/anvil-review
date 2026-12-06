@@ -32,6 +32,9 @@ from .harnesses import (
     MockHarness,
     ReviewHarness,
     get_harness,
+    validate_effort_name,
+    validate_model_name,
+    validate_stage_value_map,
 )
 from .models import (
     CaseRecord,
@@ -397,6 +400,105 @@ def _resolve_stage_harness(
     return instances[name]
 
 
+def _is_mock_stage_harness(
+    harness_name: str,
+    instances: Mapping[str, ReviewHarness] | None = None,
+) -> bool:
+    if harness_name == "mock":
+        return True
+    if instances is not None:
+        inst = instances.get(harness_name)
+        if isinstance(inst, MockHarness) or getattr(inst, "name", None) == "mock":
+            return True
+    return False
+
+
+def resolve_stage_model(
+    stage: str,
+    resolved_harness: str,
+    *,
+    default_harness: str,
+    model: str | None,
+    harness_models: Mapping[str, str | None] | None,
+    stage_models: Mapping[str, str | None] | None,
+) -> str | None:
+    """Resolve the model ID for one stage with no cross-harness ``--model`` leakage."""
+    if stage_models and stage in stage_models:
+        explicit_stage = validate_model_name(
+            stage_models[stage], field_name=f"stage_models[{stage!r}]"
+        )
+        if explicit_stage is not None:
+            return explicit_stage
+    if harness_models and resolved_harness in harness_models:
+        explicit_harness = validate_model_name(
+            harness_models[resolved_harness],
+            field_name=f"harness_models[{resolved_harness!r}]",
+        )
+        if explicit_harness is not None:
+            return explicit_harness
+    if resolved_harness == default_harness:
+        return validate_model_name(model)
+    return None
+
+
+def resolve_stage_effort(
+    stage: str,
+    *,
+    effort: str | None,
+    stage_efforts: Mapping[str, str | None] | None,
+) -> str | None:
+    """Resolve reasoning/effort override for one stage."""
+    if stage_efforts and stage in stage_efforts:
+        explicit = validate_effort_name(
+            stage_efforts[stage], field_name=f"stage_efforts[{stage!r}]"
+        )
+        if explicit is not None:
+            return explicit
+    return validate_effort_name(effort)
+
+
+def validate_explicit_stage_models(
+    stages: Sequence[str],
+    *,
+    default_harness: str,
+    stage_harnesses: Mapping[str, str] | None,
+    model: str | None,
+    harness_models: Mapping[str, str | None] | None,
+    stage_models: Mapping[str, str | None] | None,
+    allow_default_model: bool,
+    instances: Mapping[str, ReviewHarness] | None = None,
+) -> dict[str, str | None]:
+    """Resolve per-stage models and fail closed if any non-mock stage has no explicit model."""
+    resolved: dict[str, str | None] = {}
+    overrides = stage_harnesses or {}
+    missing: list[tuple[str, str]] = []
+    for stage in stages:
+        h_name = overrides.get(stage, default_harness)
+        stage_model = resolve_stage_model(
+            stage,
+            h_name,
+            default_harness=default_harness,
+            model=model,
+            harness_models=harness_models,
+            stage_models=stage_models,
+        )
+        resolved[stage] = stage_model
+        if not allow_default_model and not _is_mock_stage_harness(h_name, instances):
+            if stage_model is None:
+                missing.append((stage, h_name))
+
+    if missing:
+        first_stage, first_harness = missing[0]
+        detail = ", ".join(f"{s} (harness={h})" for s, h in missing)
+        raise ValueError(
+            f"Explicit model selection is required for non-mock stages [{detail}]; "
+            f"pass --model MODEL (when using the default harness), "
+            f"--harness-model {first_harness}=MODEL, "
+            f"--stage-model {first_stage}=MODEL, or --allow-default-model to opt into CLI defaults."
+        )
+    return resolved
+
+
 def _make_stage_command_executor(
     stage: str,
     sandbox_executor: SandboxExecutor,
@@ -581,6 +683,8 @@ def _run_stage(
             duration_s=0.0,
             report_relpath="",
             stderr=err_text,
+            resolved_model=model,
+            effort=effort,
         )
         return stage, artifact, "", f"> Stage cancelled before start.\n", err_text
 
@@ -608,6 +712,8 @@ def _run_stage(
             duration_s=0.0,
             report_relpath="",
             stderr=err_text,
+            resolved_model=model,
+            effort=effort,
         )
         return stage, artifact, "", body, err_text
 
@@ -636,6 +742,8 @@ def _run_stage(
         duration_s=res.duration_s,
         report_relpath="",
         stderr=res.stderr,
+        resolved_model=res.resolved_model,
+        effort=effort,
     )
     return stage, artifact, raw_stdout, body, error_msg
 
@@ -792,6 +900,10 @@ def run_review_pipeline(
     stage_harnesses: dict[str, str] | None = None,
     model: str | None = None,
     effort: str | None = None,
+    harness_models: Mapping[str, str] | None = None,
+    stage_models: Mapping[str, str] | None = None,
+    stage_efforts: Mapping[str, str] | None = None,
+    allow_default_model: bool = False,
     title: str = "",
     timeout_s: int = 300,
     max_workers: int = 4,
@@ -820,6 +932,17 @@ def run_review_pipeline(
     case_path = Path(out_dir).resolve()
     overrides = dict(stage_harnesses or {})
     instances = dict(harness_instances or {})
+    validated_model = validate_model_name(model)
+    validated_effort = validate_effort_name(effort)
+    clean_harness_models = validate_stage_value_map(
+        harness_models, field_name="harness_models", validator=validate_model_name
+    )
+    clean_stage_models = validate_stage_value_map(
+        stage_models, field_name="stage_models", validator=validate_model_name
+    )
+    clean_stage_efforts = validate_stage_value_map(
+        stage_efforts, field_name="stage_efforts", validator=validate_effort_name
+    )
 
     if executor is not None:
         active_executor = executor
@@ -906,6 +1029,21 @@ def run_review_pipeline(
             if specialists is not None
             else TIER_SPECIALISTS[resolved_tier]
         )
+        planned_stages = (
+            (["explorer"] if run_explorer else [])
+            + list(active_specialists)
+            + ["verifier_judge"]
+        )
+        validate_explicit_stage_models(
+            planned_stages,
+            default_harness=harness_name,
+            stage_harnesses=overrides,
+            model=validated_model,
+            harness_models=clean_harness_models,
+            stage_models=clean_stage_models,
+            allow_default_model=allow_default_model,
+            instances=instances,
+        )
         explicit_exec = executor is not None
         aborted = False
         failed_specialists: list[str] = []
@@ -968,6 +1106,19 @@ def run_review_pipeline(
                     receipts_out=stage_receipts,
                     receipts_lock=receipts_lock,
                 )
+                exp_model = resolve_stage_model(
+                    "explorer",
+                    exp_harness.name,
+                    default_harness=harness_name,
+                    model=validated_model,
+                    harness_models=clean_harness_models,
+                    stage_models=clean_stage_models,
+                )
+                exp_effort = resolve_stage_effort(
+                    "explorer",
+                    effort=validated_effort,
+                    stage_efforts=clean_stage_efforts,
+                )
                 _, exp_art, exp_raw, exp_body, exp_err = _run_stage(
                     "explorer",
                     exp_harness,
@@ -975,8 +1126,8 @@ def run_review_pipeline(
                     exp_user,
                     repo_path,
                     timeout_s,
-                    model,
-                    effort,
+                    exp_model,
+                    exp_effort,
                     cmd_executor=exp_cmd_exec,
                     cancel_event=cancel_event,
                 )
@@ -1070,6 +1221,19 @@ def run_review_pipeline(
                                 receipts_out=stage_receipts,
                                 receipts_lock=receipts_lock,
                             )
+                            spec_model = resolve_stage_model(
+                                spec,
+                                h.name,
+                                default_harness=harness_name,
+                                model=validated_model,
+                                harness_models=clean_harness_models,
+                                stage_models=clean_stage_models,
+                            )
+                            spec_effort = resolve_stage_effort(
+                                spec,
+                                effort=validated_effort,
+                                stage_efforts=clean_stage_efforts,
+                            )
                             fut = pool.submit(
                                 _run_stage,
                                 spec,
@@ -1078,8 +1242,8 @@ def run_review_pipeline(
                                 s_user,
                                 repo_path,
                                 timeout_s,
-                                model,
-                                effort,
+                                spec_model,
+                                spec_effort,
                                 cmd_executor=s_cmd_exec,
                                 cancel_event=cancel_event,
                             )
@@ -1209,6 +1373,19 @@ def run_review_pipeline(
                         receipts_out=stage_receipts,
                         receipts_lock=receipts_lock,
                     )
+                    judge_model = resolve_stage_model(
+                        "verifier_judge",
+                        judge_harness.name,
+                        default_harness=harness_name,
+                        model=validated_model,
+                        harness_models=clean_harness_models,
+                        stage_models=clean_stage_models,
+                    )
+                    judge_effort = resolve_stage_effort(
+                        "verifier_judge",
+                        effort=validated_effort,
+                        stage_efforts=clean_stage_efforts,
+                    )
                     _, j_art, j_raw, j_body, j_err = _run_stage(
                         "verifier_judge",
                         judge_harness,
@@ -1216,8 +1393,8 @@ def run_review_pipeline(
                         j_user,
                         repo_path,
                         timeout_s,
-                        model,
-                        effort,
+                        judge_model,
+                        judge_effort,
                         json_schema=judge_schema,
                         cmd_executor=j_cmd_exec,
                         cancel_event=cancel_event,
@@ -1374,6 +1551,15 @@ def run_review_pipeline(
                     elif verification_report_dict is not None:
                         verification_report_dict["recommendation"] = "Comment"
 
+    used_models: dict[str, str] = {}
+    used_efforts: dict[str, str] = {}
+    for st_name, art in stage_artifacts.items():
+        eff_model = art.resolved_model or art.model
+        if eff_model:
+            used_models[st_name] = eff_model
+        if art.effort:
+            used_efforts[st_name] = art.effort
+
     round_record = RoundRecord(
         round_number=round_number,
         created_at=utc_now_iso(),
@@ -1382,6 +1568,8 @@ def run_review_pipeline(
         prior_head_sha=effective_prior_head,
         harness=harness_name,
         stage_harnesses=used_harnesses,
+        stage_models=used_models,
+        stage_efforts=used_efforts,
         stages=stage_artifacts,
         summary=summary,
         schema_version=SCHEMA_VERSION,
@@ -1425,6 +1613,9 @@ def run_review_pipeline(
         "language_hints": language_hints,
         "diff_summary": diff_summary,
         "notes": notes,
+        "stage_harnesses": used_harnesses,
+        "stage_models": used_models,
+        "stage_efforts": used_efforts,
         "summary": round_dict["summary"],
         "verification_report": verification_report_dict,
         "stages": {k: v.exit_code for k, v in stage_artifacts.items()},

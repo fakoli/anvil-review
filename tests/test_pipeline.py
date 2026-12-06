@@ -140,6 +140,8 @@ class _RecordingHarness(ReviewHarness):
         self._calls.append(
             {
                 "harness": self.name,
+                "model": model,
+                "effort": effort,
                 "system_prompt": system_prompt,
                 "user_prompt": prompt,
                 "json_schema": json_schema,
@@ -439,6 +441,8 @@ def test_stage_harness_routing_blind_isolation_and_schema(tmp_path: Path) -> Non
         head_ref="HEAD",
         out_dir=case_dir,
         harness_name="claude",
+        model="claude-test-model",
+        harness_models={"codex": "codex-test-model", "pi": "pi-test-model"},
         stage_harnesses={
             "contracts_simplicity": "codex",
             "verifier_judge": "pi",
@@ -651,6 +655,7 @@ def test_explorer_failure_never_injects_stderr_and_fails_honestly(tmp_path: Path
         head_ref="HEAD",
         out_dir=case_dir,
         harness_name="mock-exp",
+        model="mock-test-model",
         tier="standard",
         harness_instances={"mock-exp": h},
     )
@@ -675,6 +680,7 @@ def test_explorer_failure_never_injects_stderr_and_fails_honestly(tmp_path: Path
         head_ref="HEAD",
         out_dir=case_dir,
         harness_name="mock-exp",
+        model="mock-test-model",
         tier="standard",
         harness_instances={"mock-exp": h},
     )
@@ -703,6 +709,7 @@ def test_specialist_partial_degraded_and_total_failure(tmp_path: Path) -> None:
         head_ref="HEAD",
         out_dir=tmp_path / "case-deg",
         harness_name="mock-p",
+        model="mock-test-model",
         tier="standard",
         harness_instances={"mock-p": h_partial},
     )
@@ -740,6 +747,7 @@ def test_specialist_partial_degraded_and_total_failure(tmp_path: Path) -> None:
         head_ref="HEAD",
         out_dir=tmp_path / "case-all-spec-fail",
         harness_name="mock-f",
+        model="mock-test-model",
         tier="standard",
         harness_instances={"mock-f": h_all_fail},
     )
@@ -772,6 +780,7 @@ def test_judge_timeout_and_malformed_json_fail_honestly(tmp_path: Path) -> None:
         head_ref="HEAD",
         out_dir=tmp_path / "case-j-timeout",
         harness_name="mock-t",
+        model="mock-test-model",
         tier="light",
         harness_instances={"mock-t": _RecordingHarness("mock-t", timeout_responder, [])},
     )
@@ -869,6 +878,7 @@ def test_sandbox_executor_wiring_and_cleanup_on_exception(tmp_path: Path) -> Non
         head_ref="HEAD",
         out_dir=tmp_path / "case-sbx-ok",
         harness_name="claude",
+        model="claude-test-model",
         tier="light",
         executor=fake_ok,
         harness_instances={"claude": claude},
@@ -890,6 +900,7 @@ def test_sandbox_executor_wiring_and_cleanup_on_exception(tmp_path: Path) -> Non
         head_ref="HEAD",
         out_dir=tmp_path / "case-sbx-err",
         harness_name="claude",
+        model="claude-test-model",
         tier="light",
         executor=fake_err,
         harness_instances={"claude": claude},
@@ -912,6 +923,7 @@ def test_sandbox_executor_wiring_and_cleanup_on_exception(tmp_path: Path) -> Non
         head_ref="HEAD",
         out_dir=tmp_path / "case-os-missing",
         harness_name="claude",
+        model="claude-test-model",
         tier="light",
         executor=os_exec,
         harness_instances={"claude": claude},
@@ -931,6 +943,7 @@ def test_sandbox_executor_wiring_and_cleanup_on_exception(tmp_path: Path) -> Non
         head_ref="HEAD",
         out_dir=tmp_path / "case-cancel",
         harness_name="claude",
+        model="claude-test-model",
         tier="light",
         executor=fake_cancel,
         cancel_event=cancel_ev,
@@ -1140,6 +1153,7 @@ def test_explorer_empty_stdout_exit0_never_leaks_stderr_to_round2(tmp_path: Path
         base_ref=base_sha,
         out_dir=case_dir,
         harness_name="mock-e",
+        model="mock-test-model",
         tier="standard",
         harness_instances={"mock-e": h},
     )
@@ -1162,6 +1176,7 @@ def test_explorer_empty_stdout_exit0_never_leaks_stderr_to_round2(tmp_path: Path
         base_ref=base_sha,
         out_dir=case_dir,
         harness_name="mock-e",
+        model="mock-test-model",
         tier="standard",
         harness_instances={"mock-e": h},
     )
@@ -1206,6 +1221,7 @@ def test_sandbox_error_fails_closed_and_degraded_downgrades_approve(tmp_path: Pa
         base_ref=base_sha,
         out_dir=tmp_path / "case-sbx-fail-closed",
         harness_name="claude",
+        model="claude-test-model",
         tier="light",
         executor=sbx_err_exec,
         harness_instances={"claude": claude},
@@ -1230,6 +1246,7 @@ def test_sandbox_error_fails_closed_and_degraded_downgrades_approve(tmp_path: Pa
         base_ref=base_sha,
         out_dir=tmp_path / "case-deg-downgrade",
         harness_name="mock-d",
+        model="mock-test-model",
         tier="standard",
         harness_instances={"mock-d": _RecordingHarness("mock-d", deg_approve_responder, [])},
     )
@@ -1278,6 +1295,7 @@ def test_sandbox_error_fails_closed_and_degraded_downgrades_approve(tmp_path: Pa
         base_ref=base_sha,
         out_dir=tmp_path / "case-codex-os",
         harness_name="codex",
+        model="codex-test-model",
         tier="light",
         executor=_CodexOpenShellStub(),
         harness_instances={"codex": codex},
@@ -1348,6 +1366,7 @@ def test_midrun_cancel_during_stage2_and_prebuilt_diffctx_across_skipped_round(
         base_ref=base_sha,
         out_dir=tmp_path / "case-mid-cancel",
         harness_name="mock-c",
+        model="mock-test-model",
         tier="light",
         max_workers=1,
         cancel_event=cancel_ev,
@@ -1497,6 +1516,7 @@ def test_single_specialist_sandbox_error_fails_closed_standard_tier(tmp_path: Pa
         base_ref=base_sha,
         out_dir=tmp_path / "case-single-spec-sbx-err",
         harness_name="claude",
+        model="claude-test-model",
         tier="standard",
         executor=exec_stub,
         harness_instances={"claude": claude},
@@ -1509,6 +1529,147 @@ def test_single_specialist_sandbox_error_fails_closed_standard_tier(tmp_path: Pa
     assert exec_stub.judge_called is False
     assert exec_stub.cancelled is True
     assert exec_stub.cleaned is True
+
+
+def test_explicit_model_precedence_no_leakage_fail_closed_and_persistence(
+    tmp_path: Path,
+) -> None:
+    from anvil_review.models import RoundRecord
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    calls: list[dict[str, Any]] = []
+
+    def responder(sys_prompt: str, _up: str, _schema: Any) -> Any:
+        if "Verification Judge" in sys_prompt:
+            return HarnessResult(
+                harness="codex",
+                model="codex-stage-override",
+                resolved_model="codex-resolved-actual",
+                command=["codex"],
+                exit_code=0,
+                stdout=_make_judge_payload(recommendation="Approve"),
+                stderr="",
+                duration_s=0.05,
+            )
+        return "Checked."
+
+    h_claude = _RecordingHarness("claude", responder, calls)
+    h_codex = _RecordingHarness("codex", responder, calls)
+
+    # 1. Fail-closed when non-mock harness has no explicit model
+    with pytest.raises(ValueError, match="Explicit model selection is required"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            out_dir=tmp_path / "case-missing-model",
+            harness_name="claude",
+            tier="light",
+            harness_instances={"claude": h_claude},
+        )
+    assert calls == []
+
+    # 2. NO cross-harness leakage of `model` when stage uses another harness
+    with pytest.raises(ValueError, match="verifier_judge \\(harness=codex\\)"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            out_dir=tmp_path / "case-cross-harness-leak",
+            harness_name="claude",
+            model="claude-only-model",
+            stage_harnesses={"verifier_judge": "codex"},
+            tier="light",
+            harness_instances={"claude": h_claude, "codex": h_codex},
+        )
+
+    # 3. `skip` tier needs zero LLM calls and does not fail on missing model
+    r_skip = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-skip-no-model",
+        harness_name="claude",
+        tier="skip",
+        harness_instances={"claude": h_claude},
+    )
+    assert r_skip["status"] == "skipped"
+
+    # 4. Precedence: stage_models > harness_models > model + stage_efforts + telemetry persistence
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-precedence",
+        harness_name="claude",
+        model="claude-default-pin",
+        effort="medium",
+        harness_models={"codex": "codex-harness-pin"},
+        stage_harnesses={
+            "contracts_simplicity": "codex",
+            "verifier_judge": "codex",
+        },
+        stage_models={"verifier_judge": "codex-stage-override"},
+        stage_efforts={"verifier_judge": "high"},
+        tier="light",
+        harness_instances={"claude": h_claude, "codex": h_codex},
+    )
+    assert res["status"] == "completed"
+    assert len(calls) == 3
+
+    by_stage = {}
+    for c in calls:
+        sp = c["system_prompt"]
+        if "Verification Judge" in sp:
+            by_stage["verifier_judge"] = c
+        elif "Contracts, Hygiene & Simplicity" in sp:
+            by_stage["contracts_simplicity"] = c
+        else:
+            by_stage["correctness_invariants"] = c
+
+    assert by_stage["correctness_invariants"]["model"] == "claude-default-pin"
+    assert by_stage["correctness_invariants"]["effort"] == "medium"
+    assert by_stage["contracts_simplicity"]["model"] == "codex-harness-pin"
+    assert by_stage["contracts_simplicity"]["effort"] == "medium"
+    assert by_stage["verifier_judge"]["model"] == "codex-stage-override"
+    assert by_stage["verifier_judge"]["effort"] == "high"
+
+    assert res["stage_models"]["verifier_judge"] == "codex-resolved-actual"
+    assert res["stage_efforts"] == {
+        "contracts_simplicity": "medium",
+        "correctness_invariants": "medium",
+        "verifier_judge": "high",
+    }
+
+    round_json = json.loads(
+        (tmp_path / "case-precedence" / "rounds/round-01/round.json").read_text(encoding="utf-8")
+    )
+    assert round_json["stage_models"]["verifier_judge"] == "codex-resolved-actual"
+    assert round_json["stage_efforts"]["verifier_judge"] == "high"
+    assert round_json["stages"]["verifier_judge"]["resolved_model"] == "codex-resolved-actual"
+
+    # Backward-compatible RoundRecord.from_dict when new fields are omitted
+    legacy = {
+        "round_number": 1,
+        "created_at": "2026-12-05T00:00:00+00:00",
+        "base_sha": "aaa",
+        "head_sha": "bbb",
+        "prior_head_sha": None,
+        "harness": "claude",
+    }
+    rec = RoundRecord.from_dict(legacy)
+    assert rec.stage_models == {}
+    assert rec.stage_efforts == {}
+
+    # 5. allow_default_model=True opts into unpinned execution
+    calls.clear()
+    res_opt = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-allow-default",
+        harness_name="claude",
+        allow_default_model=True,
+        tier="light",
+        harness_instances={"claude": _RecordingHarness("claude", lambda *_: _make_judge_payload(), calls)},
+    )
+    assert res_opt["status"] == "completed"
+    assert all(c["model"] is None for c in calls)
 
 
 

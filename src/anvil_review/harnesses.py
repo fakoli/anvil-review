@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -53,6 +54,95 @@ CommandExecutor = Callable[
 
 class HarnessError(RuntimeError):
     """Raised when an invalid harness or schema input is requested."""
+
+
+_CONTROL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_KEY_CONTROL_RE = re.compile(r"[\r\n\x00-\x1f\x7f]")
+_CODEX_MODEL_HEADER_RE = re.compile(r"^model:\s+([A-Za-z0-9._:/-]+)\s*$")
+
+
+def _validate_cli_token(value: str | None, *, field_name: str) -> str | None:
+    """Validate and strip an optional CLI token (model or effort) against flag/control injection."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string, got {type(value).__name__}")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty or whitespace")
+    if cleaned.startswith("-"):
+        raise ValueError(f"{field_name} must not start with '-': {cleaned!r}")
+    if _CONTROL_OR_WS_RE.search(cleaned):
+        raise ValueError(
+            f"{field_name} must not contain whitespace or control characters: {cleaned!r}"
+        )
+    return cleaned
+
+
+def validate_model_name(
+    value: str | None, *, field_name: str = "model"
+) -> str | None:
+    """Validate an optional model identifier string."""
+    return _validate_cli_token(value, field_name=field_name)
+
+
+def validate_effort_name(
+    value: str | None, *, field_name: str = "effort"
+) -> str | None:
+    """Validate an optional reasoning/effort level string."""
+    return _validate_cli_token(value, field_name=field_name)
+
+
+def validate_stage_value_map(
+    mapping: Mapping[str, str] | None,
+    *,
+    field_name: str,
+    validator: Callable[[str | None], str | None],
+) -> dict[str, str]:
+    """Validate a mapping of stage/harness keys to sanitized CLI token values."""
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, Mapping):
+        raise ValueError(f"{field_name} must be a mapping")
+    cleaned_map: dict[str, str] = {}
+    for raw_key, raw_val in mapping.items():
+        if not isinstance(raw_key, str):
+            raise ValueError(f"{field_name} keys must be strings")
+        key = raw_key.strip()
+        if not key or _KEY_CONTROL_RE.search(key):
+            raise ValueError(f"Invalid key in {field_name}: {raw_key!r}")
+        try:
+            validated_val = validator(raw_val)
+        except ValueError as exc:
+            raise ValueError(f"{field_name}[{key!r}]: {exc}") from exc
+        if validated_val is None:
+            raise ValueError(f"{field_name}[{key!r}] must not be None")
+        cleaned_map[key] = validated_val
+    return cleaned_map
+
+
+def _select_primary_model_from_usage(model_usage: Mapping[str, Any]) -> str | None:
+    """Select the primary resolved model ID deterministically from a ``modelUsage`` map."""
+    candidates: list[tuple[int, str]] = []
+    for raw_key, raw_usage in model_usage.items():
+        if not isinstance(raw_key, str):
+            continue
+        model_id = raw_key.strip()
+        if not model_id:
+            continue
+        tokens = 0
+        if isinstance(raw_usage, Mapping):
+            inp = raw_usage.get("inputTokens", 0)
+            out = raw_usage.get("outputTokens", 0)
+            if isinstance(inp, (int, float)) and not isinstance(inp, bool):
+                tokens += int(inp)
+            if isinstance(out, (int, float)) and not isinstance(out, bool):
+                tokens += int(out)
+        candidates.append((-tokens, model_id))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][1]
 
 
 def build_sanitized_env(
@@ -156,6 +246,10 @@ class ReviewHarness(ABC):
 
     def _extract_stdout(self, stdout: str) -> str:
         return stdout.strip()
+
+    def _extract_resolved_model(self, stdout: str, stderr: str = "") -> str | None:
+        del stdout, stderr
+        return None
 
     def _run_timeout(
         self,
@@ -275,13 +369,15 @@ class ReviewHarness(ABC):
     ) -> HarnessResult:
         """Execute a single-turn read-only invocation and return captured output."""
         started = time.monotonic()
+        validated_model = validate_model_name(model)
+        validated_effort = validate_effort_name(effort)
         cwd_path = Path(cwd).resolve()
         cmd = self.build_command(
             prompt=prompt,
             system_prompt=system_prompt,
             cwd=cwd_path,
-            model=model,
-            effort=effort,
+            model=validated_model,
+            effort=validated_effort,
             json_schema=json_schema,
         )
         stdin_text = self._stdin_payload(
@@ -293,14 +389,16 @@ class ReviewHarness(ABC):
         )
         if direct_result is not None:
             return direct_result
+        resolved_model = self._extract_resolved_model(stdout, stderr) or validated_model
         return HarnessResult(
             harness=self.name,
-            model=model,
+            model=validated_model,
             command=cmd,
             exit_code=code,
             stdout=self._extract_stdout(stdout),
             stderr=stderr.strip(),
             duration_s=round(time.monotonic() - started, 3),
+            resolved_model=resolved_model,
         )
 
 
@@ -435,6 +533,27 @@ class ClaudeHarness(ReviewHarness):
                     )
         return text
 
+    def _extract_resolved_model(self, stdout: str, stderr: str = "") -> str | None:
+        del stderr
+        text = stdout.strip()
+        if not text.startswith("{"):
+            return None
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        usage = obj.get("modelUsage")
+        if isinstance(usage, Mapping):
+            picked = _select_primary_model_from_usage(usage)
+            if picked:
+                return picked
+        raw_model = obj.get("model")
+        if isinstance(raw_model, str) and raw_model.strip():
+            return raw_model.strip()
+        return None
+
 
 class CodexHarness(ReviewHarness):
     """Direct Codex CLI adapter confined with ``--sandbox read-only``."""
@@ -508,6 +627,8 @@ class CodexHarness(ReviewHarness):
         executor: CommandExecutor | None = None,
     ) -> HarnessResult:
         started = time.monotonic()
+        validated_model = validate_model_name(model)
+        validated_effort = validate_effort_name(effort)
         cwd_path = Path(cwd).resolve()
 
         existing_schema_file: str | None = None
@@ -549,8 +670,8 @@ class CodexHarness(ReviewHarness):
                 prompt=prompt,
                 system_prompt=system_prompt,
                 cwd=cwd_path,
-                model=model,
-                effort=effort,
+                model=validated_model,
+                effort=validated_effort,
                 output_file=str(out_path) if out_path is not None else None,
                 json_schema=json_schema,
                 schema_file=effective_schema_file,
@@ -571,20 +692,34 @@ class CodexHarness(ReviewHarness):
             )
             if not message:
                 message = stdout.strip()
+            resolved_model = (
+                self._extract_resolved_model(stdout, stderr) or validated_model
+            )
             return HarnessResult(
                 harness=self.name,
-                model=model,
+                model=validated_model,
                 command=cmd,
                 exit_code=code,
                 stdout=message,
                 stderr=stderr.strip(),
                 duration_s=round(time.monotonic() - started, 3),
+                resolved_model=resolved_model,
             )
         finally:
             if out_path is not None:
                 out_path.unlink(missing_ok=True)
             if schema_path is not None:
                 schema_path.unlink(missing_ok=True)
+
+    def _extract_resolved_model(self, stdout: str, stderr: str = "") -> str | None:
+        for stream in (stderr, stdout):
+            if not stream:
+                continue
+            for line in stream.splitlines():
+                match = _CODEX_MODEL_HEADER_RE.match(line.strip())
+                if match:
+                    return match.group(1)
+        return None
 
 
 class AgyHarness(ReviewHarness):
@@ -679,6 +814,42 @@ class AgyHarness(ReviewHarness):
             if isinstance(response, str) and response.strip():
                 return response.strip()
         return text
+
+    def _extract_resolved_model(self, stdout: str, stderr: str = "") -> str | None:
+        del stderr
+        text = stdout.strip()
+        if not text:
+            return None
+        resolved: str | None = None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            event_type = obj.get("event") or obj.get("type")
+            candidates: list[Mapping[str, Any]] = [obj]
+            nested_res = obj.get("result")
+            if isinstance(nested_res, Mapping):
+                candidates.append(nested_res)
+            for item in candidates:
+                usage = item.get("modelUsage")
+                if isinstance(usage, Mapping):
+                    picked = _select_primary_model_from_usage(usage)
+                    if picked:
+                        resolved = picked
+                        continue
+                if event_type in {"result", "init", "session", None}:
+                    for key in ("resolved_model", "model"):
+                        val = item.get(key)
+                        if isinstance(val, str) and val.strip():
+                            resolved = val.strip()
+                            break
+        return resolved
 
 
 class PiHarness(ReviewHarness):
@@ -786,13 +957,15 @@ class MockHarness(ReviewHarness):
         executor: CommandExecutor | None = None,
     ) -> HarnessResult:
         started = time.monotonic()
+        validated_model = validate_model_name(model)
+        validated_effort = validate_effort_name(effort)
         cwd_path = Path(cwd).resolve()
         cmd = self.build_command(
             prompt=prompt,
             system_prompt=system_prompt,
             cwd=cwd_path,
-            model=model,
-            effort=effort,
+            model=validated_model,
+            effort=validated_effort,
             json_schema=json_schema,
         )
         effective_prompt = self._stdin_payload(
@@ -806,27 +979,31 @@ class MockHarness(ReviewHarness):
             )
             if direct_result is not None:
                 return direct_result
+            resolved_model = validated_model or "mock-v1"
             return HarnessResult(
                 harness=self.name,
-                model=model or "mock-v1",
+                model=resolved_model,
                 command=cmd,
                 exit_code=code,
                 stdout=stdout.strip(),
                 stderr=stderr.strip(),
                 duration_s=round(time.monotonic() - started, 3),
+                resolved_model=resolved_model,
             )
         if self._responder is not None:
             text = self._responder(system_prompt, effective_prompt)
         else:
             text = self._default_response(system_prompt, json_schema=json_schema)
+        resolved_model = validated_model or "mock-v1"
         return HarnessResult(
             harness=self.name,
-            model=model or "mock-v1",
+            model=resolved_model,
             command=cmd,
             exit_code=0,
             stdout=text,
             stderr="",
             duration_s=round(time.monotonic() - started, 3),
+            resolved_model=resolved_model,
         )
 
     @staticmethod

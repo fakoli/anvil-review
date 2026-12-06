@@ -46,7 +46,13 @@ from .github_client import (
     load_private_key_pem,
 )
 from .github_publisher import GitHubReviewPublisher
-from .harnesses import HarnessError, probe_harnesses
+from .harnesses import (
+    HarnessError,
+    probe_harnesses,
+    validate_effort_name,
+    validate_model_name,
+    validate_stage_value_map,
+)
 from .models import REVIEW_TIERS
 from .pipeline import run_review_pipeline
 from .queue_store import QueueStore
@@ -70,18 +76,123 @@ class ServeRuntime:
     github_configured: bool
 
 
-def _parse_stage_overrides(items: Sequence[str]) -> dict[str, str]:
+_HARNESS_MODEL_ENV_VARS: tuple[tuple[str, str], ...] = (
+    ("claude", "ANVIL_REVIEW_MODEL_CLAUDE"),
+    ("codex", "ANVIL_REVIEW_MODEL_CODEX"),
+    ("agy", "ANVIL_REVIEW_MODEL_AGY"),
+    ("pi", "ANVIL_REVIEW_MODEL_PI"),
+)
+
+
+def _parse_kv_overrides(
+    items: Sequence[str],
+    *,
+    flag_name: str,
+    spec_label: str,
+) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in items:
         if "=" not in item:
-            raise ValueError(f"Expected STAGE=HARNESS, got {item!r}")
-        stage, harness = item.split("=", 1)
-        stage_name = stage.strip()
-        harness_name = harness.strip()
-        if not stage_name or not harness_name:
-            raise ValueError(f"Expected non-empty STAGE=HARNESS, got {item!r}")
-        out[stage_name] = harness_name
+            raise ValueError(f"Expected {spec_label} for {flag_name}, got {item!r}")
+        key_raw, val_raw = item.split("=", 1)
+        key = key_raw.strip()
+        val = val_raw.strip()
+        if not key or not val:
+            raise ValueError(
+                f"Expected non-empty {spec_label} for {flag_name}, got {item!r}"
+            )
+        out[key] = val
     return out
+
+
+def _parse_stage_overrides(items: Sequence[str]) -> dict[str, str]:
+    return _parse_kv_overrides(
+        items, flag_name="--stage-harness", spec_label="STAGE=HARNESS"
+    )
+
+
+def _resolve_cli_model_config(
+    args: argparse.Namespace,
+) -> tuple[str | None, str | None, dict[str, str], dict[str, str], dict[str, str], bool]:
+    raw_model = args.model
+    if raw_model is None:
+        env_model = os.environ.get("ANVIL_REVIEW_MODEL")
+        if env_model is not None and env_model != "":
+            raw_model = env_model
+    model = validate_model_name(raw_model, field_name="model")
+    effort = validate_effort_name(args.effort, field_name="effort")
+
+    raw_harness_models: dict[str, str] = {}
+    for harness_key, env_var in _HARNESS_MODEL_ENV_VARS:
+        env_val = os.environ.get(env_var)
+        if env_val is not None and env_val != "":
+            raw_harness_models[harness_key] = env_val
+    cli_harness_models = _parse_kv_overrides(
+        getattr(args, "harness_model", ()),
+        flag_name="--harness-model",
+        spec_label="HARNESS=MODEL",
+    )
+    raw_harness_models.update(cli_harness_models)
+    harness_models = validate_stage_value_map(
+        raw_harness_models,
+        field_name="harness_models",
+        validator=validate_model_name,
+    )
+
+    stage_models = validate_stage_value_map(
+        _parse_kv_overrides(
+            getattr(args, "stage_model", ()),
+            flag_name="--stage-model",
+            spec_label="STAGE=MODEL",
+        ),
+        field_name="stage_models",
+        validator=validate_model_name,
+    )
+    stage_efforts = validate_stage_value_map(
+        _parse_kv_overrides(
+            getattr(args, "stage_effort", ()),
+            flag_name="--stage-effort",
+            spec_label="STAGE=EFFORT",
+        ),
+        field_name="stage_efforts",
+        validator=validate_effort_name,
+    )
+    allow_default_model = bool(getattr(args, "allow_default_model", False))
+    return (
+        model,
+        effort,
+        harness_models,
+        stage_models,
+        stage_efforts,
+        allow_default_model,
+    )
+
+
+def _add_model_selection_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--harness-model",
+        action="append",
+        default=[],
+        help="Pin model for a specific harness (HARNESS=MODEL; repeatable)",
+    )
+    parser.add_argument(
+        "--stage-model",
+        action="append",
+        default=[],
+        help="Pin model for a specific pipeline stage (STAGE=MODEL; repeatable)",
+    )
+    parser.add_argument(
+        "--stage-effort",
+        action="append",
+        default=[],
+        help="Override reasoning/effort for a specific stage (STAGE=EFFORT; repeatable)",
+    )
+    parser.add_argument(
+        "--allow-default-model",
+        action="store_true",
+        default=False,
+        help="Allow non-mock harnesses to fall back to CLI default models when unpinned",
+    )
 
 
 def _add_openshell_flags(parser: argparse.ArgumentParser) -> None:
@@ -168,8 +279,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Override harness for one stage (STAGE=HARNESS)",
     )
-    p_run.add_argument("--model", default=None, help="Optional model override")
+    p_run.add_argument("--model", default=None, help="Explicit model for default harness")
     p_run.add_argument("--effort", default=None, help="Optional reasoning/effort override")
+    _add_model_selection_flags(p_run)
     p_run.add_argument("--title", default="", help="Optional Case File title")
     p_run.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
     p_run.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
@@ -284,8 +396,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Default review depth tier",
     )
-    p_srv.add_argument("--model", default=None, help="Optional model override")
+    p_srv.add_argument("--model", default=None, help="Explicit model for default harness")
     p_srv.add_argument("--effort", default=None, help="Optional reasoning/effort override")
+    _add_model_selection_flags(p_srv)
     p_srv.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
     _add_openshell_flags(p_srv)
     p_srv.add_argument(
@@ -376,8 +489,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly select a winning ablation profile",
     )
     p_eval.add_argument("--harness", default="claude", help="Default review CLI harness")
-    p_eval.add_argument("--model", default=None, help="Optional review model override")
+    p_eval.add_argument("--model", default=None, help="Explicit review model for default harness")
     p_eval.add_argument("--effort", default=None, help="Optional reasoning/effort override")
+    _add_model_selection_flags(p_eval)
     p_eval.add_argument(
         "--stage-harness",
         action="append",
@@ -465,6 +579,14 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
     db_path: Path | str = ":memory:" if raw_db_path == ":memory:" else Path(raw_db_path).resolve()
 
     overrides = _parse_stage_overrides(args.stage_harness)
+    (
+        model,
+        effort,
+        harness_models,
+        stage_models,
+        stage_efforts,
+        allow_default_model,
+    ) = _resolve_cli_model_config(args)
     sandbox_cfg = _build_sandbox_config(args)
 
     app_config = GitHubAppConfig(
@@ -493,8 +615,12 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         debounce_seconds=args.debounce_seconds,
         harness_name=args.harness,
         stage_harnesses=overrides or None,
-        model=args.model,
-        effort=args.effort,
+        model=model,
+        effort=effort,
+        harness_models=harness_models or None,
+        stage_models=stage_models or None,
+        stage_efforts=stage_efforts or None,
+        allow_default_model=allow_default_model,
         tier=args.tier,
         timeout_s=args.timeout,
         public_base_url=app_config.public_base_url,
@@ -562,6 +688,13 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "allow_unsandboxed_forks": runtime.coordinator_config.allow_unsandboxed_forks,
         "tier": runtime.coordinator_config.tier,
         "harness": runtime.coordinator_config.harness_name,
+        "model": runtime.coordinator_config.model,
+        "effort": runtime.coordinator_config.effort,
+        "harness_models": runtime.coordinator_config.harness_models or {},
+        "stage_harnesses": runtime.coordinator_config.stage_harnesses or {},
+        "stage_models": runtime.coordinator_config.stage_models or {},
+        "stage_efforts": runtime.coordinator_config.stage_efforts or {},
+        "allow_default_model": runtime.coordinator_config.allow_default_model,
         "github_configured": runtime.github_configured,
         "app_id": runtime.app_config.app_id or None,
         "api_base_url": runtime.client.api_base_url if runtime.client is not None else None,
@@ -711,6 +844,14 @@ def _handle_run(args: argparse.Namespace) -> int:
         specialists = parsed_stages
 
     overrides = _parse_stage_overrides(args.stage_harness)
+    (
+        model,
+        effort,
+        harness_models,
+        stage_models,
+        stage_efforts,
+        allow_default_model,
+    ) = _resolve_cli_model_config(args)
     sandbox_cfg = _build_sandbox_config(args)
     public_base_url = _validate_public_base_url(args.public_base_url)
 
@@ -721,8 +862,12 @@ def _handle_run(args: argparse.Namespace) -> int:
         out_dir=args.out,
         harness_name=args.harness,
         stage_harnesses=overrides,
-        model=args.model,
-        effort=args.effort,
+        model=model,
+        effort=effort,
+        harness_models=harness_models or None,
+        stage_models=stage_models or None,
+        stage_efforts=stage_efforts or None,
+        allow_default_model=allow_default_model,
         title=args.title,
         timeout_s=args.timeout,
         max_workers=args.max_workers,
@@ -806,6 +951,14 @@ def _handle_serve(args: argparse.Namespace) -> int:
 
 def _handle_eval(args: argparse.Namespace) -> int:
     overrides = _parse_stage_overrides(args.stage_harness)
+    (
+        model,
+        effort,
+        harness_models,
+        stage_models,
+        stage_efforts,
+        allow_default_model,
+    ) = _resolve_cli_model_config(args)
     is_ablation = bool(args.ablation or args.profiles is not None)
     if args.markdown_out and not is_ablation:
         raise ValueError("--markdown-out requires --ablation or --profiles")
@@ -814,9 +967,13 @@ def _handle_eval(args: argparse.Namespace) -> int:
 
     common_kwargs: dict[str, Any] = {
         "review_harness": args.harness,
-        "review_model": args.model,
-        "effort": args.effort,
+        "review_model": model,
+        "effort": effort,
+        "harness_models": harness_models or None,
         "stage_harnesses": overrides or None,
+        "stage_models": stage_models or None,
+        "stage_efforts": stage_efforts or None,
+        "allow_default_model": allow_default_model,
         "judge_harness": args.judge_harness,
         "judge_model": args.judge_model,
         "independent_judge": not args.no_independent_judge,

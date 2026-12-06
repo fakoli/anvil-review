@@ -632,6 +632,8 @@ def test_serve_check_config_and_runtime_wiring(
     rc = main(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--cases-dir",
             str(tmp_path / "cases"),
             "--db-path",
@@ -660,6 +662,8 @@ def test_serve_check_config_and_runtime_wiring(
     args_with_gh = build_parser().parse_args(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--cases-dir",
             str(tmp_path / "cases2"),
             "--db-path",
@@ -679,6 +683,8 @@ def test_serve_check_config_and_runtime_wiring(
     args_no_gh = build_parser().parse_args(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--cases-dir",
             str(tmp_path / "cases3"),
             "--db-path",
@@ -729,6 +735,8 @@ def test_serve_live_ephemeral_loopback_split_ports_and_supersede_wiring(
     args = build_parser().parse_args(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--bind-host",
             "127.0.0.1",
             "--bind-port",
@@ -1019,6 +1027,8 @@ def test_real_run_tier_skip_and_serve_pem_env_and_interrupt_cleanup(
     rc_non_loopback = main(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--bind-host",
             "0.0.0.0",
             "--allow-non-loopback",
@@ -1043,6 +1053,8 @@ def test_real_run_tier_skip_and_serve_pem_env_and_interrupt_cleanup(
     args = build_parser().parse_args(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--bind-port",
             "0",
             "--cases-dir",
@@ -1133,6 +1145,8 @@ def test_run_serve_loop_unwinds_without_deadlock_if_thread_start_fails(
     args1 = build_parser().parse_args(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--bind-port",
             "0",
             "--cases-bind-port",
@@ -1162,6 +1176,8 @@ def test_run_serve_loop_unwinds_without_deadlock_if_thread_start_fails(
     args2 = build_parser().parse_args(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--bind-port",
             "0",
             "--cases-bind-port",
@@ -1200,6 +1216,8 @@ def test_run_serve_loop_terminates_cleanly_on_sigterm(
     args = build_parser().parse_args(
         [
             "serve",
+            "--model",
+            "claude-test-model",
             "--bind-port",
             "0",
             "--cases-dir",
@@ -1324,4 +1342,202 @@ def test_eval_rejects_select_profile_without_ablation(
     err = json.loads(capsys.readouterr().err)
     assert err["ok"] is False
     assert "--select-profile" in err["error"]
+
+
+def test_cli_model_pinning_flags_envvars_and_fail_closed_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    manifest_path = _write_eval_manifest(tmp_path)
+
+    # Clear env first
+    for env_key in (
+        "ANVIL_REVIEW_MODEL",
+        "ANVIL_REVIEW_MODEL_CLAUDE",
+        "ANVIL_REVIEW_MODEL_CODEX",
+        "ANVIL_REVIEW_MODEL_AGY",
+        "ANVIL_REVIEW_MODEL_PI",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # 1. Fail closed (exit 2) when run/serve/eval omit explicit model for non-mock harness
+    rc_run_fail = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-fail"),
+            "--harness",
+            "claude",
+        ]
+    )
+    assert rc_run_fail == 2
+    assert "Explicit model selection is required" in json.loads(capsys.readouterr().err)["error"]
+
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_fail_closed")
+    rc_srv_fail = main(
+        [
+            "serve",
+            "--cases-dir",
+            str(tmp_path / "cases-srv-fail"),
+            "--db-path",
+            ":memory:",
+            "--check-config",
+        ]
+    )
+    assert rc_srv_fail == 2
+    assert "Explicit model selection is required" in json.loads(capsys.readouterr().err)["error"]
+
+    rc_eval_fail = main(
+        [
+            "eval",
+            "--manifest",
+            str(manifest_path),
+            "--profile",
+            "single_pass",
+            "--harness",
+            "claude",
+            "--judge-harness",
+            "codex",
+        ]
+    )
+    assert rc_eval_fail == 2
+    assert "Explicit model selection is required" in json.loads(capsys.readouterr().err)["error"]
+
+    # 2. Env fallback + CLI precedence exposed in serve --check-config --json
+    monkeypatch.setenv("ANVIL_REVIEW_MODEL", "env-default-model")
+    monkeypatch.setenv("ANVIL_REVIEW_MODEL_CLAUDE", "env-claude-model")
+    monkeypatch.setenv("ANVIL_REVIEW_MODEL_CODEX", "env-codex-model")
+    rc_srv_env = main(
+        [
+            "serve",
+            "--cases-dir",
+            str(tmp_path / "cases-srv-ok"),
+            "--db-path",
+            ":memory:",
+            "--harness-model",
+            "claude=cli-claude-pin",
+            "--stage-harness",
+            "verifier_judge=codex",
+            "--stage-model",
+            "verifier_judge=cli-judge-pin",
+            "--stage-effort",
+            "verifier_judge=high",
+            "--check-config",
+            "--json",
+        ]
+    )
+    assert rc_srv_env == 0
+    srv_summary = json.loads(capsys.readouterr().out)
+    assert srv_summary["model"] == "env-default-model"
+    assert srv_summary["harness_models"] == {
+        "claude": "cli-claude-pin",
+        "codex": "env-codex-model",
+    }
+    assert srv_summary["stage_models"] == {"verifier_judge": "cli-judge-pin"}
+    assert srv_summary["stage_efforts"] == {"verifier_judge": "high"}
+    assert srv_summary["allow_default_model"] is False
+
+    # 3. `run` and `eval` forward new model/effort flags accurately
+    captured_run: dict[str, Any] = {}
+
+    def fake_run_pipeline(**kwargs: Any) -> dict[str, Any]:
+        captured_run.update(kwargs)
+        return {
+            "ok": True,
+            "case_id": "c-ok",
+            "round_number": 1,
+            "head_sha": "abc123",
+            "status": "completed",
+            "tier": "light",
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {
+                "case_html": str(tmp_path / "case.html"),
+                "pr_comment_md": str(tmp_path / "pr.md"),
+            },
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run_pipeline)
+    rc_run_flags = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-ok"),
+            "--harness-model",
+            "claude=cli-claude-pin",
+            "--stage-model",
+            "verifier_judge=cli-judge-pin",
+            "--stage-effort",
+            "verifier_judge=high",
+            "--allow-default-model",
+            "--json",
+        ]
+    )
+    assert rc_run_flags == 0
+    capsys.readouterr()
+    assert captured_run["model"] == "env-default-model"
+    assert captured_run["harness_models"]["claude"] == "cli-claude-pin"
+    assert captured_run["stage_models"] == {"verifier_judge": "cli-judge-pin"}
+    assert captured_run["stage_efforts"] == {"verifier_judge": "high"}
+    assert captured_run["allow_default_model"] is True
+
+    captured_eval: dict[str, Any] = {}
+
+    def fake_eval(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_eval.update(kwargs)
+        return {
+            "status": "mock",
+            "selected_profile": {
+                "profile": "single_pass",
+                "precision_pct": 100,
+                "recall_pct": 100,
+                "f1_pct": 100,
+                "clean_pr_fpr_pct": 0,
+                "p50_latency_s": 1,
+                "p95_latency_s": 1,
+            },
+        }
+
+    monkeypatch.setattr(cli, "run_evaluation", fake_eval)
+    rc_eval_flags = main(
+        [
+            "eval",
+            "--manifest",
+            str(manifest_path),
+            "--profile",
+            "single_pass",
+            "--harness",
+            "claude",
+            "--stage-model",
+            "verifier_judge=eval-judge-pin",
+            "--stage-effort",
+            "verifier_judge=high",
+            "--judge-harness",
+            "codex",
+            "--json",
+        ]
+    )
+    assert rc_eval_flags == 0
+    capsys.readouterr()
+    assert captured_eval["review_model"] == "env-default-model"
+    assert captured_eval["harness_models"]["codex"] == "env-codex-model"
+    assert captured_eval["stage_models"] == {"verifier_judge": "eval-judge-pin"}
+    assert captured_eval["stage_efforts"] == {"verifier_judge": "high"}
+    assert captured_eval["allow_default_model"] is False
 

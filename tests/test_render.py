@@ -787,3 +787,50 @@ def test_suppressed_resolved_omit_off_hunk_and_dropped_judge_count_fallback(
     case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
     assert "off-hunk" not in case_html
     assert "Dropped on verification (1: 1 judge, 0 deterministic)" in case_html
+
+
+def test_render_surfaces_stage_model_and_effort_with_html_escaping(tmp_path: Path) -> None:
+    from anvil_review.render import render_case_bundle
+
+    case_dir = tmp_path / "case-models"
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-06T00:00:00+00:00",
+        base_sha="1111aaaa",
+        head_sha="2222bbbb",
+        prior_head_sha=None,
+        harness="claude",
+        stage_harnesses={"verifier_judge": "codex"},
+        stage_models={"verifier_judge": "gpt-<judge>"},
+        stage_efforts={"verifier_judge": "high"},
+        stages={
+            "verifier_judge": StageArtifact(
+                stage="verifier_judge",
+                harness="codex",
+                model="gpt-alias",
+                resolved_model="gpt-<judge>",
+                effort="high",
+                exit_code=0,
+                duration_s=1.25,
+                report_relpath="rounds/round-01/verifier_judge.md",
+            ),
+        },
+        summary=ReviewSummary(recommendation="Approve"),
+    )
+    outs = render_case_bundle(
+        case_dir,
+        CaseRecord("c-models", "Models", "org/repo", "main", "2026-12-06T00:00:00+00:00", [rnd]),
+    )
+    case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
+    assert "<th>Model</th>" in case_html
+    assert "gpt-&lt;judge&gt;" in case_html
+    assert "(high)" in case_html
+
+    stage_html = (case_dir / "reports" / "round-01-verifier_judge.html").read_text(encoding="utf-8")
+    _assert_strict_csp_html(stage_html)
+    assert "Model <code>gpt-&lt;judge&gt;</code>" in stage_html
+    assert "Effort <code>high</code>" in stage_html
+
+    case_md = Path(outs["case_md"]).read_text(encoding="utf-8")
+    assert "`gpt-<judge>`" in case_md
+    assert "effort=`high`" in case_md

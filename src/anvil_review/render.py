@@ -1471,12 +1471,24 @@ def render_case_bundle(
                 )
 
                 stage_title = _STAGE_TITLES.get(st, st)
+                eff_model = art.resolved_model or art.model
+                model_meta_html = (
+                    f' · Model <code>{html.escape(eff_model, quote=True)}</code>'
+                    if eff_model
+                    else ""
+                )
+                effort_meta_html = (
+                    f' · Effort <code>{html.escape(art.effort, quote=True)}</code>'
+                    if art.effort
+                    else ""
+                )
                 page_body = (
                     '<p><a href="../case.html">&larr; Back to Case File</a></p>\n'
                     f'<div class="card"><h1>{html.escape(stage_title, quote=True)}</h1>\n'
                     f'<p class="meta">Round {rnd.round_number} · Head '
                     f'<code>{html.escape(rnd.head_sha[:12], quote=True)}</code> · Harness '
-                    f'<code>{html.escape(art.harness, quote=True)}</code> · Exit {art.exit_code} · '
+                    f'<code>{html.escape(art.harness, quote=True)}</code>'
+                    f"{model_meta_html}{effort_meta_html} · Exit {art.exit_code} · "
                     f"{art.duration_s:.2f}s</p></div>\n"
                     f'<div class="card">{markdown_to_html(md_body)}</div>'
                 )
@@ -1504,15 +1516,37 @@ def render_case_bundle(
                     )
                     md_link_parts.append(f"[Raw]({source_rel})")
 
+                model_cell_html = (
+                    f'<code>{html.escape(eff_model, quote=True)}</code>'
+                    + (
+                        f' <span class="meta">({html.escape(art.effort, quote=True)})</span>'
+                        if art.effort
+                        else ""
+                    )
+                    if eff_model
+                    else (
+                        f'<span class="meta">effort={html.escape(art.effort, quote=True)}</span>'
+                        if art.effort
+                        else "—"
+                    )
+                )
+                md_model_parts = [f"`{art.harness}`"]
+                if eff_model:
+                    md_model_parts.append(f"`{eff_model}`")
+                if art.effort:
+                    md_model_parts.append(f"effort=`{art.effort}`")
+                md_model_parts.append(f"{art.duration_s:.2f}s")
+
                 rows_html.append(
                     f"<tr><td>{html.escape(stage_title, quote=True)}</td>"
                     f"<td><code>{html.escape(art.harness, quote=True)}</code></td>"
+                    f"<td>{model_cell_html}</td>"
                     f"<td>{html.escape(status_txt, quote=True)}</td>"
                     f"<td>{art.duration_s:.2f}s</td>"
                     f"<td>{' · '.join(link_parts)}</td></tr>"
                 )
                 stage_md_links.append(
-                    f"- **{stage_title}** (`{art.harness}`, {art.duration_s:.2f}s): "
+                    f"- **{stage_title}** ({', '.join(md_model_parts)}): "
                     f"{' · '.join(md_link_parts)}"
                 )
 
@@ -1603,7 +1637,7 @@ def render_case_bundle(
 
             dropped_html = _render_dropped_audit_html(rnd, report, counts)
             stages_table = (
-                "<table><thead><tr><th>Stage</th><th>Harness</th><th>Status</th>"
+                "<table><thead><tr><th>Stage</th><th>Harness</th><th>Model</th><th>Status</th>"
                 "<th>Duration</th><th>Report</th></tr></thead>"
                 f"<tbody>{''.join(rows_html)}</tbody></table>"
                 if rows_html

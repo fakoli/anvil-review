@@ -57,6 +57,7 @@ class HarnessResult:
     stdout: str
     stderr: str
     duration_s: float
+    resolved_model: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize harness execution metadata to a JSON-friendly dict."""
@@ -74,6 +75,8 @@ class StageArtifact:
     duration_s: float
     report_relpath: str
     stderr: str = ""
+    resolved_model: str | None = None
+    effort: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StageArtifact:
@@ -86,6 +89,12 @@ class StageArtifact:
             duration_s=float(data["duration_s"]),
             report_relpath=str(data["report_relpath"]),
             stderr=str(data.get("stderr", "")),
+            resolved_model=(
+                str(data["resolved_model"])
+                if data.get("resolved_model") is not None
+                else None
+            ),
+            effort=str(data["effort"]) if data.get("effort") is not None else None,
         )
 
 
@@ -141,6 +150,8 @@ class RoundRecord:
     prior_head_sha: str | None
     harness: str
     stage_harnesses: dict[str, str] = field(default_factory=dict)
+    stage_models: dict[str, str] = field(default_factory=dict)
+    stage_efforts: dict[str, str] = field(default_factory=dict)
     stages: dict[str, StageArtifact] = field(default_factory=dict)
     summary: ReviewSummary = field(default_factory=ReviewSummary)
     schema_version: str = SCHEMA_VERSION
@@ -190,6 +201,8 @@ class RoundRecord:
             raw_summary if isinstance(raw_summary, Mapping) else {}
         )
         raw_stage_harnesses = data.get("stage_harnesses") or {}
+        raw_stage_models = data.get("stage_models") or {}
+        raw_stage_efforts = data.get("stage_efforts") or {}
         raw_receipt = data.get("sandbox_receipt")
         raw_vreport = data.get("verification_report")
         raw_diff_summary = data.get("diff_summary")
@@ -206,6 +219,16 @@ class RoundRecord:
             harness=str(data["harness"]),
             stage_harnesses={
                 str(k): str(v) for k, v in raw_stage_harnesses.items()
+            },
+            stage_models={
+                str(k): str(v)
+                for k, v in raw_stage_models.items()
+                if v is not None
+            },
+            stage_efforts={
+                str(k): str(v)
+                for k, v in raw_stage_efforts.items()
+                if v is not None
             },
             stages=stages,
             summary=summary,
