@@ -349,15 +349,17 @@ def test_path_traversal_and_git_fixture_hardening(tmp_path: Path) -> None:
                 description="bad",
             )
 
-    # Inconsistent EvalProfile tier vs run_explorer rejected
-    with pytest.raises(EvalConfigError, match="inconsistent with pipeline_tier"):
-        EvalProfile(
-            name="bad_profile",
-            pipeline_tier="standard",
-            specialists=STANDARD_SPECIALISTS,
-            run_explorer=False,
-            description="inconsistent",
-        )
+    # Explicit run_explorer overrides are permitted across non-skip pipeline tiers
+    prof_custom = EvalProfile(
+        name="custom_std_no_exp",
+        pipeline_tier="standard",
+        specialists=STANDARD_SPECIALISTS,
+        run_explorer=False,
+        description="custom",
+    )
+    assert prof_custom.run_explorer is False
+    assert EVAL_PROFILES["no_explorer_ablation"].pipeline_tier == "standard"
+    assert EVAL_PROFILES["no_explorer_ablation"].run_explorer is False
 
     # Unsafe git refs rejected
     with pytest.raises(EvalConfigError, match="Invalid git ref"):
@@ -1340,3 +1342,50 @@ def test_eval_fail_closed_model_validation_harness_models_and_resolved_telemetry
     assert sel["stage_models"] == {"verifier_judge": "claude-judge-pin"}
     assert sel["stage_efforts"] == {"verifier_judge": "high"}
     assert sel["resolved_stage_models"] == {"verifier_judge": "resolved-claude-judge-pin"}
+
+
+def test_defect_span_validation_and_multi_hunk_matching() -> None:
+    from anvil_review.eval_harness import DefectSpan, match_case_findings
+
+    # Invalid DefectSpan validation
+    with pytest.raises(EvalConfigError, match="invalid line range"):
+        DefectSpan(path="src/mod.py", line_start=10, line_end=5)
+    with pytest.raises(EvalConfigError, match="unsafe path segment"):
+        DefectSpan(path="../escape.py", line_start=1, line_end=2)
+    with pytest.raises(EvalConfigError, match="invalid side"):
+        DefectSpan(path="src/mod.py", line_start=1, line_end=2, side="MIDDLE")
+
+    # Digest stability: empty extra_spans omits extra_spans from serialized dict
+    d_plain = ExpectedDefect(id="D1", path="src/mod.py", line_start=10, line_end=15)
+    assert "extra_spans" not in d_plain.to_dict()
+
+    # Multi-hunk defect matches finding at caller extra_span cleanly (TP=1, FP=0, FN=0)
+    d_multi = ExpectedDefect.from_dict(
+        {
+            "id": "D1",
+            "path": "src/mod.py",
+            "line_start": 10,
+            "line_end": 15,
+            "severity": "should_fix",
+            "extra_spans": [
+                {"path": "src/caller.py", "line_start": 42, "line_end": 46, "side": "RIGHT"}
+            ],
+        }
+    )
+    res = match_case_findings(
+        predicted=[
+            {
+                "path": "src/caller.py",
+                "line_start": 43,
+                "line_end": 45,
+                "side": "RIGHT",
+                "severity": "should_fix",
+                "title": "Caller triggers bug",
+            }
+        ],
+        expected=[d_multi],
+    )
+    assert res.tp == 1
+    assert res.fp == 0
+    assert res.fn == 0
+    assert res.matched_pairs == [(0, "D1")]

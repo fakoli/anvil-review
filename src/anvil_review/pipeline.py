@@ -908,6 +908,7 @@ def run_review_pipeline(
     timeout_s: int = 300,
     max_workers: int = 4,
     specialists: tuple[str, ...] | None = None,
+    run_explorer: bool | None = None,
     harness_instances: dict[str, ReviewHarness] | None = None,
     tier: str = "auto",
     sandbox_backend: str = "local",
@@ -1023,14 +1024,16 @@ def run_review_pipeline(
             effective_sandbox_backend, stage_receipts
         )
     else:
-        run_explorer = resolved_tier in {"standard", "deep"}
+        effective_run_explorer = (
+            (resolved_tier == "deep") if run_explorer is None else bool(run_explorer)
+        )
         active_specialists = (
             tuple(specialists)
             if specialists is not None
             else TIER_SPECIALISTS[resolved_tier]
         )
         planned_stages = (
-            (["explorer"] if run_explorer else [])
+            (["explorer"] if effective_run_explorer else [])
             + list(active_specialists)
             + ["verifier_judge"]
         )
@@ -1080,7 +1083,7 @@ def run_review_pipeline(
 
             # Stage 1: Explorer / Incremental Amendment
             exp_text: str | None = None
-            if not aborted and run_explorer:
+            if not aborted and effective_run_explorer:
                 exp_harness = _resolve_stage_harness(
                     "explorer", harness_name, overrides, instances
                 )

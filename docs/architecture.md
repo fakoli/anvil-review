@@ -14,7 +14,7 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
                                     │
         ┌───────────────────────────┼───────────────────────────┐
         ▼                           ▼                           ▼
-   tier == skip              tier == light           tier in {standard, deep}
+   tier == skip            tier in {light, std}             tier == deep
   (no LLM calls)          (no Stage 1 Explorer)                 │
                                     │                           ▼
                                     │             ┌──────────────────────────┐
@@ -79,7 +79,7 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
 | --- | --- | --- |
 | `skip` | Skipped | None |
 | `light` | Skipped | `correctness_invariants`, `contracts_simplicity` |
-| `standard` | Runs | `correctness_invariants`, `contracts_hygiene`, `simplicity_scope` |
+| `standard` | Skipped by default (opt-in via `run_explorer=True`) | `correctness_invariants`, `contracts_hygiene`, `simplicity_scope` |
 | `deep` | Runs | `value_charter`, `subtraction`, `contracts_hygiene`, `correctness_invariants` |
 
 - `--stages` overrides the default Stage 2 specialist list (additional registered specialist prompts include `contracts_gates` and `code_correctness`).

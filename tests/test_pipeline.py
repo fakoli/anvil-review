@@ -308,7 +308,7 @@ def test_auto_tier_light_standard_deep_and_overrides(tmp_path: Path) -> None:
     assert "explorer" not in res_light["stages"]
     assert set(res_light["stages"]) == {*LIGHT_SPECIALISTS, "verifier_judge"}
 
-    # Explicit tier="standard" on same small diff -> explorer + 3 specialists + judge
+    # Explicit tier="standard" on same small diff -> 3 specialists + judge (no explorer by default)
     res_std_override = run_review_pipeline(
         repo=repo_light,
         base_ref=base_light,
@@ -320,7 +320,21 @@ def test_auto_tier_light_standard_deep_and_overrides(tmp_path: Path) -> None:
     )
     assert res_std_override["tier"] == "standard"
     assert res_std_override["review_tier"] == "standard"
-    assert set(res_std_override["stages"]) == {"explorer", *STANDARD_SPECIALISTS, "verifier_judge"}
+    assert "explorer" not in res_std_override["stages"]
+    assert set(res_std_override["stages"]) == {*STANDARD_SPECIALISTS, "verifier_judge"}
+
+    # Explicit run_explorer=True restores Stage 1 Explorer on standard tier
+    res_std_exp = run_review_pipeline(
+        repo=repo_light,
+        base_ref=base_light,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-std-exp",
+        harness_name="mock",
+        harness_instances={"mock": mock_inst},
+        tier="standard",
+        run_explorer=True,
+    )
+    assert set(res_std_exp["stages"]) == {"explorer", *STANDARD_SPECIALISTS, "verifier_judge"}
 
     # .anvil-review.toml thresholds on base_sha driving standard vs deep auto-tier
     repo_cfg = tmp_path / "cfg-repo"
@@ -353,7 +367,8 @@ def test_auto_tier_light_standard_deep_and_overrides(tmp_path: Path) -> None:
         harness_instances={"mock": mock_inst},
     )
     assert res_std["tier"] == "standard"
-    assert set(res_std["stages"]) == {"explorer", *STANDARD_SPECIALISTS, "verifier_judge"}
+    assert "explorer" not in res_std["stages"]
+    assert set(res_std["stages"]) == {*STANDARD_SPECIALISTS, "verifier_judge"}
 
     # Modify 4 files -> hits deep_min_files=4 -> deep (4 specialists)
     (repo_cfg / "m2.py").write_text("x = 2\n", encoding="utf-8")
@@ -552,6 +567,7 @@ def test_multi_round_delta_and_stage4_verification_lifecycle(tmp_path: Path) -> 
         harness_name="mock",
         stage_harnesses={"simplicity_scope": "mock"},
         tier="standard",
+        run_explorer=True,
         title="Type annotate add()",
         harness_instances={"mock": mock_inst},
     )
@@ -581,6 +597,7 @@ def test_multi_round_delta_and_stage4_verification_lifecycle(tmp_path: Path) -> 
         out_dir=case_dir,
         harness_name="mock",
         tier="standard",
+        run_explorer=True,
         harness_instances={"mock": mock_inst},
     )
     assert r2["round_number"] == 2
@@ -657,6 +674,7 @@ def test_explorer_failure_never_injects_stderr_and_fails_honestly(tmp_path: Path
         harness_name="mock-exp",
         model="mock-test-model",
         tier="standard",
+        run_explorer=True,
         harness_instances={"mock-exp": h},
     )
     assert r1["ok"] is False
@@ -682,6 +700,7 @@ def test_explorer_failure_never_injects_stderr_and_fails_honestly(tmp_path: Path
         harness_name="mock-exp",
         model="mock-test-model",
         tier="standard",
+        run_explorer=True,
         harness_instances={"mock-exp": h},
     )
     assert r2["status"] == "completed"
@@ -1155,6 +1174,7 @@ def test_explorer_empty_stdout_exit0_never_leaks_stderr_to_round2(tmp_path: Path
         harness_name="mock-e",
         model="mock-test-model",
         tier="standard",
+        run_explorer=True,
         harness_instances={"mock-e": h},
     )
     assert r1["status"] == "failed"
@@ -1178,6 +1198,7 @@ def test_explorer_empty_stdout_exit0_never_leaks_stderr_to_round2(tmp_path: Path
         harness_name="mock-e",
         model="mock-test-model",
         tier="standard",
+        run_explorer=True,
         harness_instances={"mock-e": h},
     )
     assert r2["status"] == "completed"

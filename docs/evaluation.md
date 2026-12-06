@@ -73,6 +73,7 @@ The corpus loader (`load_corpus_manifest` / `CorpusManifest.from_dict`) parses a
 | `keywords` | `array<string>` | No (default `[]`) | Non-empty keyword hints used to break ties in bipartite matching |
 | `side` | `string` | No (default `"RIGHT"`) | Diff side: `"RIGHT"` or `"LEFT"` |
 | `category` | `string \| null` | No | Optional defect category tag |
+| `extra_spans` | `array<object>` | No (default `[]`) | Optional alternate `{path, line_start, line_end, side}` spans when a single fix touches multiple sites (callee + caller hunks) |
 
 > **Scored severities:** By default (`DEFAULT_SCORED_SEVERITIES`), `eval` scores only verified `blocker` and `should_fix` findings against `expected_defects` and clean-control FPR. `subtract` and `nit` findings are tracked in Case Files without penalizing precision or clean-control FPR.
 
@@ -132,7 +133,7 @@ All five profiles run Stage 3 (`verifier_judge`) and Stage 4 deterministic line/
 | --- | --- | --- | --- | --- | --- |
 | `single_pass` | `light` | No | `()` (none) | `1` | `180s` |
 | `light_2spec` | `light` | No | `correctness_invariants`, `contracts_simplicity` | `3` | `180s` |
-| `no_explorer_ablation` | `light` | No | `correctness_invariants`, `contracts_hygiene`, `simplicity_scope` | `4` | `360s` |
+| `no_explorer_ablation` | `standard` | No | `correctness_invariants`, `contracts_hygiene`, `simplicity_scope` | `4` | `360s` |
 | `standard_3spec` | `standard` | Yes | `correctness_invariants`, `contracts_hygiene`, `simplicity_scope` | `5` | `360s` |
 | `deep_4spec` | `deep` | Yes | `value_charter`, `subtraction`, `contracts_hygiene`, `correctness_invariants` | `6` | `360s` |
 

@@ -187,12 +187,6 @@ class EvalProfile:
             raise EvalConfigError(
                 f"EvalProfile {safe_name!r} run_explorer must be a boolean"
             )
-        expected_explorer = self.pipeline_tier in {"standard", "deep"}
-        if self.run_explorer != expected_explorer:
-            raise EvalConfigError(
-                f"EvalProfile {safe_name!r} has run_explorer={self.run_explorer} which is "
-                f"inconsistent with pipeline_tier={self.pipeline_tier!r}"
-            )
         if not isinstance(self.specialists, tuple) or any(
             not isinstance(s, str) or not s.strip() for s in self.specialists
         ):
@@ -257,11 +251,11 @@ EVAL_PROFILES: dict[str, EvalProfile] = {
     ),
     "no_explorer_ablation": EvalProfile(
         name="no_explorer_ablation",
-        pipeline_tier="light",
+        pipeline_tier="standard",
         specialists=STANDARD_SPECIALISTS,
         run_explorer=False,
         p50_target_s=TARGET_STANDARD_P50_S,
-        description="Ablation profile (3 standard specialists + Judge with Stage 1 Explorer skipped).",
+        description="Standard default topology (3 specialists + Judge with Stage 1 Explorer disabled).",
     ),
 }
 
@@ -294,6 +288,49 @@ def get_eval_profile(name: str) -> EvalProfile:
     return profile
 
 
+@dataclass(frozen=True, slots=True)
+class DefectSpan:
+    """Alternate file/line span where the same ground-truth defect is validly surfaced."""
+
+    path: str
+    line_start: int
+    line_end: int
+    side: str = "RIGHT"
+
+    def __post_init__(self) -> None:
+        norm_path = _normalize_relpath(self.path, field_name="DefectSpan.path")
+        object.__setattr__(self, "path", norm_path)
+        if not _is_strict_int(self.line_start) or not _is_strict_int(self.line_end):
+            raise EvalConfigError("DefectSpan line_start and line_end must be integers")
+        if self.line_start < 1 or self.line_end < self.line_start:
+            raise EvalConfigError(
+                f"DefectSpan has invalid line range {self.line_start}..{self.line_end}"
+            )
+        if self.side not in VALID_SIDES:
+            valid = ", ".join(VALID_SIDES)
+            raise EvalConfigError(
+                f"DefectSpan has invalid side {self.side!r}; expected one of: {valid}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this span specification."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DefectSpan:
+        """Parse and validate a span entry from JSON data."""
+        if not isinstance(data, Mapping):
+            raise EvalConfigError("DefectSpan entry must be an object")
+        if "line_start" not in data or "line_end" not in data:
+            raise EvalConfigError("DefectSpan must specify both line_start and line_end")
+        return cls(
+            path=data.get("path"),  # type: ignore[arg-type]
+            line_start=data["line_start"],
+            line_end=data["line_end"],
+            side=data.get("side", "RIGHT"),
+        )
+
+
 @dataclass(slots=True)
 class ExpectedDefect:
     """Ground-truth defect specification for one corpus PR."""
@@ -307,6 +344,7 @@ class ExpectedDefect:
     keywords: list[str] = field(default_factory=list)
     side: str = "RIGHT"
     category: str | None = None
+    extra_spans: list[DefectSpan] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id.strip():
@@ -351,10 +389,38 @@ class ExpectedDefect:
             raise EvalConfigError(
                 f"ExpectedDefect {self.id!r} category must be a non-empty string when set"
             )
+        if not isinstance(self.extra_spans, list):
+            raise EvalConfigError(
+                f"ExpectedDefect {self.id!r} extra_spans must be a list"
+            )
+        normalized_spans: list[DefectSpan] = []
+        for item in self.extra_spans:
+            if isinstance(item, DefectSpan):
+                normalized_spans.append(item)
+            elif isinstance(item, Mapping):
+                normalized_spans.append(DefectSpan.from_dict(item))
+            else:
+                raise EvalConfigError(
+                    f"ExpectedDefect {self.id!r} extra_spans entries must be DefectSpan objects"
+                )
+        self.extra_spans = normalized_spans
+
+    def all_spans(self) -> tuple[DefectSpan, ...]:
+        """Return primary span followed by any alternate fix-site spans."""
+        primary = DefectSpan(
+            path=self.path,
+            line_start=self.line_start,
+            line_end=self.line_end,
+            side=self.side,
+        )
+        return (primary, *self.extra_spans)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the expected defect specification."""
-        return asdict(self)
+        out = asdict(self)
+        if not self.extra_spans:
+            out.pop("extra_spans", None)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExpectedDefect:
@@ -370,6 +436,15 @@ class ExpectedDefect:
         keywords = [] if raw_keywords is None else raw_keywords
         raw_desc = data.get("description")
         description = "" if raw_desc is None else raw_desc
+        raw_extra = data.get("extra_spans")
+        if raw_extra is None:
+            extra_spans: list[DefectSpan] = []
+        elif isinstance(raw_extra, list):
+            extra_spans = [DefectSpan.from_dict(item) for item in raw_extra]
+        else:
+            raise EvalConfigError(
+                f"ExpectedDefect {raw_id!r} extra_spans must be a list"
+            )
         return cls(
             id=raw_id,  # type: ignore[arg-type]
             path=data.get("path"),  # type: ignore[arg-type]
@@ -380,6 +455,7 @@ class ExpectedDefect:
             keywords=keywords,
             side=data.get("side", "RIGHT"),
             category=data.get("category"),
+            extra_spans=extra_spans,
         )
 
 
@@ -923,26 +999,30 @@ def _default_finding_matches(
         pred_path = _normalize_relpath(raw_path, field_name="finding.path")
     except EvalConfigError:
         return False, 0, 0
-    if pred_path != defect.path:
-        return False, 0, 0
 
     pred_side = str(finding.get("side") or "RIGHT")
-    if defect.side and pred_side != defect.side:
-        return False, 0, 0
-
     p_start = finding.get("line_start")
     p_end = finding.get("line_end", p_start)
     if not _is_strict_int(p_start) or not _is_strict_int(p_end) or p_start < 1 or p_end < p_start:
         return False, 0, 0
 
-    dist = _line_distance(p_start, p_end, defect.line_start, defect.line_end)
-    if dist > line_tolerance:
+    best_dist: int | None = None
+    for span in defect.all_spans():
+        if pred_path != span.path:
+            continue
+        if span.side and pred_side != span.side:
+            continue
+        dist = _line_distance(p_start, p_end, span.line_start, span.line_end)
+        if dist <= line_tolerance and (best_dist is None or dist < best_dist):
+            best_dist = dist
+
+    if best_dist is None:
         return False, 0, 0
 
     hits = _keyword_hits(finding, defect)
     if require_keywords and defect.keywords and hits == 0:
         return False, 0, 0
-    return True, dist, hits
+    return True, best_dist, hits
 
 
 DefectMatcher = Callable[[EvalCase, Mapping[str, Any], ExpectedDefect], bool]
@@ -987,11 +1067,24 @@ def match_case_findings(
                     continue
                 p_start = finding.get("line_start")
                 p_end = finding.get("line_end", p_start)
-                dist = (
-                    _line_distance(p_start, p_end, defect.line_start, defect.line_end)
-                    if _is_strict_int(p_start) and _is_strict_int(p_end)
-                    else 0
-                )
+                if _is_strict_int(p_start) and _is_strict_int(p_end):
+                    raw_path = finding.get("path")
+                    pred_path = None
+                    if isinstance(raw_path, str) and raw_path.strip():
+                        try:
+                            pred_path = _normalize_relpath(raw_path, field_name="finding.path")
+                        except EvalConfigError:
+                            pred_path = None
+                    matching_spans = [
+                        sp for sp in defect.all_spans()
+                        if pred_path is None or sp.path == pred_path
+                    ] or [defect.all_spans()[0]]
+                    dist = min(
+                        _line_distance(p_start, p_end, sp.line_start, sp.line_end)
+                        for sp in matching_spans
+                    )
+                else:
+                    dist = 0
                 hits = _keyword_hits(finding, defect)
             else:
                 matched, dist, hits = _default_finding_matches(
@@ -1760,6 +1853,7 @@ def run_evaluation(
                     timeout_s=timeout_s,
                     max_workers=max_workers,
                     specialists=resolved_profile.specialists,
+                    run_explorer=resolved_profile.run_explorer,
                     harness_instances=case_instances or None,
                     tier=resolved_profile.pipeline_tier,
                     sandbox_backend=sandbox_backend,
