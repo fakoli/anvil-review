@@ -1,0 +1,981 @@
+{
+  "schema_version": "1.0",
+  "corpus_id": "anvil-family-public-v2",
+  "version": "2.0",
+  "description": "Clean-room 21-PR public benchmark corpus (zero v1.1 overlap) curated from fakoli/anvil, fakoli/anvil-serving, fakoli/anvil-extensions, fakoli/hyperflare-inference, fakoli/anvil-scribe, and fakoli/repo-graph (15 focused pre-fix defect PR snapshots with hunk-audited multi-span expected_defects + 6 verified clean zero-defect control PRs).",
+  "cases": [
+    {
+      "case_id": "anvil-pr341-shared-tree-claim-owner",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr341-shared-tree-claim-owner",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "9bf3c88199b4cd9026612559ab27fea9d807fbfe",
+      "head_sha": "0305e5d46a11bec01fe55372f75627fcdb77b5ef",
+      "title": "fix(claim): accept a shared-tree claim where the Git directory is kept apart",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/git_ops/worktree.py",
+          "line_start": 853,
+          "line_end": 861,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "logic-bug",
+          "description": "resolve_claim_plan misclassifies separate-git-dir shared-tree checkouts: preconditions emit 'occupied' even when isolated (--worktree) is True, and branch_owner compatibility (lines 807-810) rejects branch_owner is caller_record.",
+          "keywords": [
+            "isolated",
+            "occupied",
+            "absent",
+            "caller_record",
+            "branch_owner",
+            "separate",
+            "precondition",
+            "worktree"
+          ],
+          "extra_spans": [
+            {
+              "path": "bin/src/anvil/git_ops/worktree.py",
+              "line_start": 807,
+              "line_end": 815,
+              "side": "RIGHT"
+            }
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 341,
+        "public_url": "https://github.com/fakoli/anvil/pull/341",
+        "diff_chars": 5134,
+        "changed_files": 3,
+        "fix_sha": "70b635f0cc10c35d5ae65329d63486214814844c"
+      }
+    },
+    {
+      "case_id": "anvil-pr339-migrate-tracked-config-failopen",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr339-migrate-tracked-config-failopen",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "2f485d90deef710ef5ce34781066fd882c93c76c",
+      "head_sha": "fa3c94d05ea08e0211c342e0949ab62e203d6aae",
+      "title": "fix(migrate-workspace): leave a tracked config's operator-only settings behind",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/config.py",
+          "line_start": 1188,
+          "line_end": 1212,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "security",
+          "description": "strip_operator_only_settings fails open on (OSError, ValueError, yaml.YAMLError) returning () instead of refusing, uses unbounded yaml.safe_load vulnerable to YAML bombs/aliases, and re-reads copy separately before migrating into the trusted home workspace.",
+          "keywords": [
+            "strip_operator_only_settings",
+            "fail",
+            "open",
+            "except",
+            "return",
+            "tracked",
+            "yaml",
+            "migrate"
+          ],
+          "extra_spans": [
+            {
+              "path": "bin/src/anvil/cli/migrate_workspace.py",
+              "line_start": 186,
+              "line_end": 238,
+              "side": "RIGHT"
+            }
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 339,
+        "public_url": "https://github.com/fakoli/anvil/pull/339",
+        "diff_chars": 22839,
+        "changed_files": 8,
+        "fix_sha": "b5b8b906479dfee717db58764213718c392c7647"
+      }
+    },
+    {
+      "case_id": "anvil-pr338-git-tracked-fail-open",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr338-git-tracked-fail-open",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "2b046cde6bf4a685a9b0d94e6e8ca3fb14c06837",
+      "head_sha": "4af8b90cb66ab74d7a49026e503b39eccc1ed2a2",
+      "title": "fix(config): ask each enclosing checkout whether the project config is tracked",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/config.py",
+          "line_start": 1074,
+          "line_end": 1091,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "security",
+          "description": "_tracked_in_work_tree fails open (returns False / untracked) when git is missing (FileNotFoundError), on any exit code 1 (e.g., stub wrapper), or when stderr matches 'not a git repository', allowing repo-controlled config bypass.",
+          "keywords": [
+            "FileNotFoundError",
+            "returncode",
+            "stderr",
+            "tracked",
+            "fail",
+            "open",
+            "git",
+            "wrapper"
+          ]
+        },
+        {
+          "id": "D2",
+          "path": "bin/src/anvil/config.py",
+          "line_start": 1106,
+          "line_end": 1122,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "security",
+          "description": "_is_repository_controlled normalizes the literal path with os.path.abspath (collapsing '..' before link inspection) and only checks (literal, *literal.parents), missing symlinks introduced through '..', intermediate path components, or subsequent targets.",
+          "keywords": [
+            "abspath",
+            "symlink",
+            "is_symlink",
+            "..",
+            "parent",
+            "component",
+            "follow",
+            "link"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 338,
+        "public_url": "https://github.com/fakoli/anvil/pull/338",
+        "diff_chars": 15647,
+        "changed_files": 3,
+        "fix_sha": "5ff3154a8e0aa0c4e05d77f84e06c3c3cc0ca345"
+      }
+    },
+    {
+      "case_id": "anvil-pr335-rollback-non-utf8-block",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr335-rollback-non-utf8-block",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "b00b1668182a547dab975e2df958c5b9f51e7d45",
+      "head_sha": "10946a2b5bb4552176428349f42ec24ff0547549",
+      "title": "fix(install): rollback handles an instruction file that is no longer UTF-8",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/cli/install.py",
+          "line_start": 1178,
+          "line_end": 1196,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "data-loss",
+          "description": "_rollback reads non-UTF-8 instruction files with surrogateescape and, when the re-encoded Anvil block is no longer recognized (remaining == text), silently skips rollback and deletes the backup and install record instead of failing closed while preserving backup/record.",
+          "keywords": [
+            "surrogateescape",
+            "utf-8",
+            "non-utf",
+            "encoding",
+            "backup",
+            "remaining",
+            "skipped",
+            "rollback"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 335,
+        "public_url": "https://github.com/fakoli/anvil/pull/335",
+        "diff_chars": 6794,
+        "changed_files": 3,
+        "fix_sha": "b77e4fe4dff230c273c8ae2975356fa47a519580"
+      }
+    },
+    {
+      "case_id": "anvil-pr333-orphan-prune-dup-order",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr333-orphan-prune-dup-order",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "dd0d4bf0c97c879b0ffec1f82a7eda44d4d0378a",
+      "head_sha": "56a0a7a099d1857c3d8e55f35740e16003acb022",
+      "title": "fix(plan): orphan advice counts a duplicate closure; JSON carries the claim id",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/planning/_plan_helpers.py",
+          "line_start": 182,
+          "line_end": 218,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "logic-bug",
+          "description": "orphan_prune_advice treats every orphan referenced in closed_as_duplicate_of as permanently undeletable without simulating sequential deletion order: if the closed duplicate orphan precedes its target in orphans and is deleted first under --prune-force, the target is no longer blocked.",
+          "keywords": [
+            "order",
+            "duplicate",
+            "closed_as_duplicate_of",
+            "delete",
+            "prune",
+            "before",
+            "gone",
+            "orphan"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 333,
+        "public_url": "https://github.com/fakoli/anvil/pull/333",
+        "diff_chars": 23763,
+        "changed_files": 8,
+        "fix_sha": "4f4cf1514018940ad64cd0edde3dffa1437ca431"
+      }
+    },
+    {
+      "case_id": "anvil-pr331-install-error-handling",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr331-install-error-handling",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "37557cee571f002466129c7e12d4450d3854e069",
+      "head_sha": "3838621b5e19f1aa22cb816fd545dc06c9ffe2f9",
+      "title": "fix(install): refuse a config with a repeated key; one error line for unreadable files and failed writes",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/cli/install.py",
+          "line_start": 391,
+          "line_end": 403,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "error-handling",
+          "description": "_merge_json catches all ValueError from json.loads as if they came from _unique_keys, misreporting integer digit-limit ValueError as a duplicate JSON key.",
+          "keywords": [
+            "ValueError",
+            "_unique_keys",
+            "json.loads",
+            "duplicate",
+            "repeated",
+            "key",
+            "misleading"
+          ]
+        },
+        {
+          "id": "D2",
+          "path": "bin/src/anvil/cli/install.py",
+          "line_start": 1561,
+          "line_end": 1615,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "error-handling",
+          "description": "install --write catches OSError across both pre-record _track/_backup and post-record writes, instructing the user to run --rollback even when the failure occurred before _record_writes saved any install record.",
+          "keywords": [
+            "_record_writes",
+            "rollback",
+            "backup",
+            "_track",
+            "recorded",
+            "OSError",
+            "error"
+          ],
+          "extra_spans": [
+            {
+              "path": "bin/src/anvil/cli/install.py",
+              "line_start": 1450,
+              "line_end": 1455,
+              "side": "RIGHT"
+            }
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 331,
+        "public_url": "https://github.com/fakoli/anvil/pull/331",
+        "diff_chars": 25809,
+        "changed_files": 5,
+        "fix_sha": "a2ee1ebd618fcea6e4d81a6e675ae7f2d85563fe"
+      }
+    },
+    {
+      "case_id": "anvil-pr294-cidrain-json-exit3",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "shell",
+      "repo_path": "repos/anvil-pr294-cidrain-json-exit3",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "fee3bb53beeb2896e7df626531d7f8d832c85a33",
+      "head_sha": "29e8fa89255be1eab31401c866aa13ca9e50c7ab",
+      "title": "fix(loops,docs): parse ci-drain next JSON safely and align CLI docs",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "packaging/loops/ci-drain.sh",
+          "line_start": 44,
+          "line_end": 57,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "error-handling",
+          "description": "next_task_id fails open on empty input, ok != true, missing data.task, or non-string task id by exiting 0 with empty stdout, causing the caller's '[ -n \"$task\" ] || break' to misclassify errors as a clean queue drain.",
+          "keywords": [
+            "next_task_id",
+            "empty",
+            "ok",
+            "json",
+            "fail",
+            "drain",
+            "break",
+            "exit"
+          ]
+        },
+        {
+          "id": "D2",
+          "path": "packaging/loops/ci-drain.sh",
+          "line_start": 124,
+          "line_end": 128,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "race-condition",
+          "description": "'next_out=$(anvil next --json)' under 'set -e' fails with exit code 3 instead of breaking cleanly if the last ready task is claimed between 'anvil next -q' and 'anvil next --json'.",
+          "keywords": [
+            "exit",
+            "3",
+            "set -e",
+            "race",
+            "next",
+            "drain",
+            "clean"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 294,
+        "public_url": "https://github.com/fakoli/anvil/pull/294",
+        "diff_chars": 8907,
+        "changed_files": 4,
+        "fix_sha": "76b894c58ec62702e4330ae07934c1b376a4c925"
+      }
+    },
+    {
+      "case_id": "anvil-pr282-sqlite-custody-lock",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr282-sqlite-custody-lock",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "4d3a332fde84498afe19c05abd38044a39507595",
+      "head_sha": "cee3fcd465a86540f7e793184568d7d5456eb962",
+      "title": "Serialize append's pre-lock authorization reads on the shared connection",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/state/sqlite.py",
+          "line_start": 1589,
+          "line_end": 1597,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "concurrency",
+          "description": "append() calls self._check_invalidation_root_custody(registry, payload) ahead of _append() without holding self._proc_lock, leaving its shared SQLite connection read unserialized against concurrent appends unlike the other pre-lock checks using _pre_append_fetchone.",
+          "keywords": [
+            "_proc_lock",
+            "_check_invalidation_root_custody",
+            "shared",
+            "connection",
+            "lock",
+            "append",
+            "concurrent",
+            "InterfaceError"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 282,
+        "public_url": "https://github.com/fakoli/anvil/pull/282",
+        "diff_chars": 8205,
+        "changed_files": 3,
+        "fix_sha": "9d105a313acd650a732a29d342756c3ec3299a4e"
+      }
+    },
+    {
+      "case_id": "anvil-pr278-pending-slot-refresh",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr278-pending-slot-refresh",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "83e143fd4408ca59cb9619bcd51a066a743e7968",
+      "head_sha": "53a2423d27f2a4826020da59ab53109260475291",
+      "title": "fix(execution): atomically publish immutable receipts for 0.6.26",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "bin/src/anvil/execution.py",
+          "line_start": 1794,
+          "line_end": 1801,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "concurrency",
+          "description": "refresh_execution_capabilities only globs '*.json' in (root / 'slots') and ignores '.<name>.pending' staging files created by write_receipt, bypassing adapter_busy refusal during unresolved pending slot reservations.",
+          "keywords": [
+            "pending",
+            "slots",
+            "glob",
+            "refresh_execution_capabilities",
+            "adapter_busy",
+            "staging",
+            "receipt_attempt_exists"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 278,
+        "public_url": "https://github.com/fakoli/anvil/pull/278",
+        "diff_chars": 25686,
+        "changed_files": 23,
+        "fix_sha": "af3da7895a5c9a15a81d38a7e74c805f473e5905"
+      }
+    },
+    {
+      "case_id": "anvil-pr273-artifact-budget-poison",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr273-artifact-budget-poison",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "f22d1a24a4994ea075620b059a994520bba2b40b",
+      "head_sha": "ff9addcf6d6aa17576f457fbf7127f36738e3914",
+      "title": "perf(benchmark): reserve artifact bytes before file I/O",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "benchmarks/execution_scale.py",
+          "line_start": 495,
+          "line_end": 503,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "accounting-bug",
+          "description": "_ArtifactBudget.write adds path.name to self.reserved_names before calling path.open('xb'); if open/write fails (including FileExistsError against an unaccounted pre-existing file or partial write), reserved_names suppresses detection in refresh() and fails to poison future refreshes/writes.",
+          "keywords": [
+            "reserved_names",
+            "open",
+            "xb",
+            "FileExistsError",
+            "exhausted",
+            "refresh",
+            "poison",
+            "unaccounted"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 273,
+        "public_url": "https://github.com/fakoli/anvil/pull/273",
+        "diff_chars": 15645,
+        "changed_files": 2,
+        "fix_sha": "4209b2376933cef653158709f08c8b48b1ac3482"
+      }
+    },
+    {
+      "case_id": "anvil-pr261-campaign-reserved-cell",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr261-campaign-reserved-cell",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "78a5f61aa94a1ffb28c4f405b4441c4ac1b6f717",
+      "head_sha": "18bf1af597f7340b765f5e97fab88bdb8e506911",
+      "title": "Add repeatable execution qualification campaigns and journey evidence map",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "benchmarks/execution_campaign.py",
+          "line_start": 55,
+          "line_end": 65,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "validation",
+          "description": "_check_plan validates cell names with '[a-z][a-z0-9-]{0,63}' without excluding reserved names 'campaign' and 'plan', allowing output / f'{cell[\"name\"]}.json' in run() to overwrite campaign.json or plan.json.",
+          "keywords": [
+            "campaign",
+            "plan",
+            "reserved",
+            "overwrite",
+            "clobber",
+            "conflict",
+            "name"
+          ],
+          "extra_spans": [
+            {
+              "path": "benchmarks/execution_campaign.py",
+              "line_start": 180,
+              "line_end": 196,
+              "side": "RIGHT"
+            }
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 261,
+        "public_url": "https://github.com/fakoli/anvil/pull/261",
+        "diff_chars": 29541,
+        "changed_files": 8,
+        "fix_sha": "98b0e6f3636ac1af27ac5f24e71983553ab33672"
+      }
+    },
+    {
+      "case_id": "anvil-extensions-pr6-summerize-dialog",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "typescript",
+      "repo_path": "repos/anvil-extensions-pr6-summerize-dialog",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "49a2701f24522fb62feb8973c6a3532434d8d4e2",
+      "head_sha": "7fe75522c93c21e302c8e62ca90966b770c93288",
+      "title": "pi-summerize: /summerize opens a TUI settings dialog",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "packages/pi-summerize/src/settings.ts",
+          "line_start": 67,
+          "line_end": 73,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "validation",
+          "description": "validate() only checks finite non-negative numbers and omits upper/lower BOUNDS clamping (allowing 1e308->Infinity or 0 timeouts/caps to disable timeouts), and dialog session-only input bypasses file validation.",
+          "keywords": [
+            "bounds",
+            "clamp",
+            "infinity",
+            "timeout",
+            "max",
+            "min",
+            "validate",
+            "0"
+          ]
+        },
+        {
+          "id": "D2",
+          "path": "packages/pi-summerize/index.ts",
+          "line_start": 271,
+          "line_end": 325,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "state-race",
+          "description": "settingsDialog lacks a session/dialog generation check across async UI prompts and reset/session_start reconciliation, so a session boundary mid-dialog commits stale overrides, session-only overrides do not survive/reconcile on reset, and registry-unresolvable model specs are saved after warning.",
+          "keywords": [
+            "stale",
+            "session",
+            "generation",
+            "reset",
+            "override",
+            "resolveModel",
+            "reconcile",
+            "enabled"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil-extensions",
+        "pr_number": 6,
+        "public_url": "https://github.com/fakoli/anvil-extensions/pull/6",
+        "diff_chars": 21885,
+        "changed_files": 4,
+        "fix_sha": "eeaddec3d382db913bb3bcb102e15196e1a25537"
+      }
+    },
+    {
+      "case_id": "anvil-extensions-pr5-summerize-rpc-abort",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "typescript",
+      "repo_path": "repos/anvil-extensions-pr5-summerize-rpc-abort",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "6aee187f9be85ab6a6bab81d5b3e61f7679e7857",
+      "head_sha": "5e775ba1bc1130dfca0d39dbb51e49438d7c04fe",
+      "title": "Add pi-summerize: secondary-model prose commentary after agent idle",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "packages/pi-summerize/index.ts",
+          "line_start": 40,
+          "line_end": 47,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "compatibility",
+          "description": "show() passes commentaryWidget(paragraph) (a component factory) even when ctx.mode === 'rpc', where RPC setWidget ignores function factories instead of accepting wrapped string arrays.",
+          "keywords": [
+            "rpc",
+            "setWidget",
+            "factory",
+            "string",
+            "array",
+            "wrap",
+            "mode"
+          ]
+        },
+        {
+          "id": "D2",
+          "path": "packages/pi-summerize/index.ts",
+          "line_start": 49,
+          "line_end": 103,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "concurrency",
+          "description": "maybeCommentary recounts the entire branch history (countActivity(branch)) instead of slicing from a consumed cursor, omits an AbortSignal to cancel superseded requests in runCommentary/turn_end, and never checks branch growth while awaiting before updating the widget (plus notifies repeatedly on every transient failure).",
+          "keywords": [
+            "Abort",
+            "signal",
+            "cursor",
+            "branch",
+            "countActivity",
+            "slice",
+            "stale",
+            "supersede"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil-extensions",
+        "pr_number": 5,
+        "public_url": "https://github.com/fakoli/anvil-extensions/pull/5",
+        "diff_chars": 38407,
+        "changed_files": 9,
+        "fix_sha": "b23db06373ed9e831bbfcba63c7d6d029c9253a1"
+      }
+    },
+    {
+      "case_id": "anvil-serving-pr854-scribe-v3-races",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-serving-pr854-scribe-v3-races",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "1788b8324f37a6d249af264591bb6d4dbe10be71",
+      "head_sha": "4e841a63636ee9af2bbbf643d6cc2faecf10c35c",
+      "title": "scribe: add v3 desktop API (provenance, text memos, steering, idempotency receipts, output delete, profile targets)",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "anvil_serving/scribe/service.py",
+          "line_start": 800,
+          "line_end": 807,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "race-condition",
+          "description": "Pending STT transcript edit race: update_transcript allows editing while memo['transcript'] is None, and upload transcription completion (line 1510) calls m.update(rawTranscript=..., transcript=...) unconditionally, overwriting concurrent edits.",
+          "keywords": [
+            "pending",
+            "transcript",
+            "None",
+            "update_transcript",
+            "overwrite",
+            "rawTranscript",
+            "race"
+          ],
+          "extra_spans": [
+            {
+              "path": "anvil_serving/scribe/service.py",
+              "line_start": 1508,
+              "line_end": 1513,
+              "side": "RIGHT"
+            }
+          ]
+        },
+        {
+          "id": "D2",
+          "path": "anvil_serving/scribe/service.py",
+          "line_start": 832,
+          "line_end": 842,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "consistency",
+          "description": "Orphaned pending idempotency receipts (not in in_flight) are marked status='failed' (500) instead of first reconciling whether memo['outputs'] already committed an output with matching idempotencyKey.",
+          "keywords": [
+            "pending",
+            "idempotency",
+            "reconcile",
+            "outputs",
+            "failed",
+            "orphaned",
+            "committed"
+          ],
+          "extra_spans": [
+            {
+              "path": "anvil_serving/scribe/service.py",
+              "line_start": 822,
+              "line_end": 827,
+              "side": "RIGHT"
+            },
+            {
+              "path": "anvil_serving/scribe/service.py",
+              "line_start": 1042,
+              "line_end": 1046,
+              "side": "RIGHT"
+            }
+          ]
+        },
+        {
+          "id": "D3",
+          "path": "anvil_serving/scribe/service.py",
+          "line_start": 865,
+          "line_end": 876,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "atomicity",
+          "description": "delete_output writes the memo without the deleted output before pruning matching idempotency receipts from jobs, leaving a dangling succeeded receipt pointing to a deleted output on crash.",
+          "keywords": [
+            "delete_output",
+            "order",
+            "receipt",
+            "jobs",
+            "dangling",
+            "crash",
+            "outputId"
+          ]
+        },
+        {
+          "id": "D4",
+          "path": "anvil_serving/scribe/service.py",
+          "line_start": 914,
+          "line_end": 920,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "data-loss",
+          "description": "_read_profiles_doc catches corrupt/unreadable profiles.json and returns {} instead of failing closed, causing subsequent profile/target saves to overwrite custom profiles.",
+          "keywords": [
+            "_read_profiles_doc",
+            "corrupt",
+            "unreadable",
+            "silent",
+            "overwrite",
+            "data",
+            "profiles"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/anvil-serving",
+        "pr_number": 854,
+        "public_url": "https://github.com/fakoli/anvil-serving/pull/854",
+        "diff_chars": 95338,
+        "changed_files": 5,
+        "fix_sha": "a5ee77303bd7440e1c457188ed88d7140d5bf774"
+      }
+    },
+    {
+      "case_id": "hyperflare-pr1-prefill-wakeup-dupheader",
+      "is_clean_control": false,
+      "source": "local",
+      "language": "rust",
+      "repo_path": "repos/hyperflare-pr1-prefill-wakeup-dupheader",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "3d1614ccf524c9ab3f326335c1611d498ef89136",
+      "head_sha": "7443752a55bdcc1650eb5644e6a479e4dd54cb8e",
+      "title": "Add prefill-only KV handoff and ordered selene announce barrier",
+      "expected_defects": [
+        {
+          "id": "D1",
+          "path": "selene/src/pool/lookup.rs",
+          "line_start": 217,
+          "line_end": 230,
+          "severity": "blocker",
+          "side": "RIGHT",
+          "category": "concurrency",
+          "description": "AnnounceTicket::wait constructs 'let notified = self.inner.notify.notified()' without pinning and calling '.enable()' before reading 'self.inner.get()', causing a lost-wakeup race when set() + notify_waiters() runs before await.",
+          "keywords": [
+            "enable",
+            "pin",
+            "notified",
+            "wakeup",
+            "race",
+            "lost",
+            "notify_waiters",
+            "AnnounceTicket"
+          ]
+        },
+        {
+          "id": "D2",
+          "path": "helios/src/server/http.rs",
+          "line_start": 140,
+          "line_end": 157,
+          "severity": "should_fix",
+          "side": "RIGHT",
+          "category": "validation",
+          "description": "parse_prefill_only_header calls headers.get('x-flare-prefill-only') instead of get_all(), silently accepting multiple conflicting 'x-flare-prefill-only' headers instead of returning HTTP 400.",
+          "keywords": [
+            "get_all",
+            "duplicate",
+            "multiple",
+            "header",
+            "x-flare-prefill-only",
+            "conflicting"
+          ]
+        }
+      ],
+      "metadata": {
+        "repository": "fakoli/hyperflare-inference",
+        "pr_number": 1,
+        "public_url": "https://github.com/fakoli/hyperflare-inference/pull/1",
+        "diff_chars": 78064,
+        "changed_files": 23,
+        "fix_sha": "bb1ab0dea3255acee3c0f11a50b1d265bb016df5"
+      }
+    },
+    {
+      "case_id": "anvil-pr342-clean-nesting-bound-tests",
+      "is_clean_control": true,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-pr342-clean-nesting-bound-tests",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "9bf3c88199b4cd9026612559ab27fea9d807fbfe",
+      "head_sha": "28c889dafef72c64f231b609cc29a92efe973fb2",
+      "title": "test(migrate-workspace): pin the shapes the last review left, and say \"non-empty\"",
+      "expected_defects": [],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 342,
+        "public_url": "https://github.com/fakoli/anvil/pull/342",
+        "diff_chars": 11316,
+        "changed_files": 5
+      }
+    },
+    {
+      "case_id": "anvil-pr337-clean-changelog-0627",
+      "is_clean_control": true,
+      "source": "local",
+      "language": "markdown",
+      "repo_path": "repos/anvil-pr337-clean-changelog-0627",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "2b046cde6bf4a685a9b0d94e6e8ca3fb14c06837",
+      "head_sha": "35ff40fd3a3e2251613719f7602d88bcb3feb534",
+      "title": "docs(changelog): move nine entries that shipped in 0.6.27 into its section",
+      "expected_defects": [],
+      "metadata": {
+        "repository": "fakoli/anvil",
+        "pr_number": 337,
+        "public_url": "https://github.com/fakoli/anvil/pull/337",
+        "diff_chars": 12289,
+        "changed_files": 2
+      }
+    },
+    {
+      "case_id": "anvil-serving-pr814-clean-heartbeat-budget",
+      "is_clean_control": true,
+      "source": "local",
+      "language": "python",
+      "repo_path": "repos/anvil-serving-pr814-clean-heartbeat-budget",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "f03cab0ecdb786a43f57a16ce3f8eb8cd3e4ddfb",
+      "head_sha": "337ccba2da3d246ed49d2ac16d317ec5fb95cae6",
+      "title": "Give the startup-deadline heartbeat test room for a scheduler stall",
+      "expected_defects": [],
+      "metadata": {
+        "repository": "fakoli/anvil-serving",
+        "pr_number": 814,
+        "public_url": "https://github.com/fakoli/anvil-serving/pull/814",
+        "diff_chars": 1147,
+        "changed_files": 1
+      }
+    },
+    {
+      "case_id": "anvil-extensions-pr17-clean-release-verify-env",
+      "is_clean_control": true,
+      "source": "local",
+      "language": "shell",
+      "repo_path": "repos/anvil-extensions-pr17-clean-release-verify-env",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "6e0617536ba7ea1ae22b533884429e44c91ee227",
+      "head_sha": "888b6b402e57e02efe59e73ecf50f95b517795a3",
+      "title": "Add anvil-v0.9.2 release notes",
+      "expected_defects": [],
+      "metadata": {
+        "repository": "fakoli/anvil-extensions",
+        "pr_number": 17,
+        "public_url": "https://github.com/fakoli/anvil-extensions/pull/17",
+        "diff_chars": 3205,
+        "changed_files": 2
+      }
+    },
+    {
+      "case_id": "anvil-scribe-pr5-clean-healthz-404-fallback",
+      "is_clean_control": true,
+      "source": "local",
+      "language": "rust",
+      "repo_path": "repos/anvil-scribe-pr5-clean-healthz-404-fallback",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "5c8675536b3ba236345299f3c96811754cd1ee52",
+      "head_sha": "96852cb97eb69b08721500f5088e49f0289bd587",
+      "title": "Allow path-mounted Scribe proxies when /healthz returns 404",
+      "expected_defects": [],
+      "metadata": {
+        "repository": "fakoli/anvil-scribe",
+        "pr_number": 5,
+        "public_url": "https://github.com/fakoli/anvil-scribe/pull/5",
+        "diff_chars": 1044,
+        "changed_files": 1
+      }
+    },
+    {
+      "case_id": "repo-graph-pr6-clean-plugin-manifest",
+      "is_clean_control": true,
+      "source": "local",
+      "language": "json",
+      "repo_path": "repos/repo-graph-pr6-clean-plugin-manifest",
+      "base_ref": "main",
+      "head_ref": "HEAD",
+      "base_sha": "949db2f35a667ac877faebe81b887775e7937038",
+      "head_sha": "f8699332cf7335b135ba1d13db6fb0cf790e53c6",
+      "title": "feat(antigravity): add native Antigravity plugin manifest",
+      "expected_defects": [],
+      "metadata": {
+        "repository": "fakoli/repo-graph",
+        "pr_number": 6,
+        "public_url": "https://github.com/fakoli/repo-graph/pull/6",
+        "diff_chars": 724,
+        "changed_files": 1
+      }
+    }
+  ],
+  "corpus_digest": "1d219d27f3bef4ecb45f9844c5ac5c81fa02e04fd904c949f6523d80f1b66dec"
+}

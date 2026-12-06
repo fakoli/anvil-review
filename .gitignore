@@ -6,3 +6,4 @@ build/
 *.egg-info/
 .venv/
 .anvil-review-cases/
+benchmarks/repos/
