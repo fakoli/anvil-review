@@ -1389,3 +1389,221 @@ def test_defect_span_validation_and_multi_hunk_matching() -> None:
     assert res.fp == 0
     assert res.fn == 0
     assert res.matched_pairs == [(0, "D1")]
+
+
+def test_adjudicate_unmatched_cross_family_judge_and_fail_closed(tmp_path: Path) -> None:
+    d_bug = EvalCase(
+        case_id="defect-with-extra",
+        is_clean_control=False,
+        source="local",
+        language="python",
+        title="Add parser",
+        fixtures={
+            "base_files": {"src/app.py": "def parse(x):\n    return x\n"},
+            "head_files": {"src/app.py": "def parse(x):\n    return x\n"},
+        },
+        expected_defects=[
+            ExpectedDefect(id="D1", path="src/app.py", line_start=1, line_end=2, severity="blocker")
+        ],
+    )
+    d_fp = EvalCase(
+        case_id="defect-with-fp",
+        is_clean_control=False,
+        source="local",
+        language="python",
+        title="Update helper",
+        fixtures={
+            "base_files": {"src/helper.py": "def run():\n    return 1\n"},
+            "head_files": {"src/helper.py": "def run():\n    return 2\n"},
+        },
+        expected_defects=[
+            ExpectedDefect(id="D1", path="src/helper.py", line_start=1, line_end=2, severity="should_fix")
+        ],
+    )
+    c_clean = EvalCase(
+        case_id="clean-with-fp",
+        is_clean_control=True,
+        source="local",
+        language="python",
+        title="Clean change",
+        fixtures={
+            "base_files": {"src/clean.py": "X = 1\n"},
+            "head_files": {"src/clean.py": "X = 2\n"},
+        },
+        expected_defects=[],
+    )
+    manifest = CorpusManifest(corpus_id="adj-test", version="1.0", cases=[d_bug, d_fp, c_clean])
+
+    def _runner(case: EvalCase, _prof: EvalProfile) -> dict[str, Any]:
+        if case.case_id == "defect-with-extra":
+            return {
+                "status": "completed",
+                "duration_s": 5.0,
+                "stage_models": {"verifier_judge": "claude-opus-5-5"},
+                "verification_report": {
+                    "verified_findings": [
+                        {"path": "src/app.py", "line_start": 1, "line_end": 2, "side": "RIGHT", "severity": "blocker", "title": "Expected bug"},
+                        {"path": "src/app.py", "line_start": 2, "line_end": 2, "side": "RIGHT", "severity": "should_fix", "title": "Real extra bug", "evidence": "bad return", "why_it_matters": "crashes caller", "suggested_fix": "fix it"},
+                    ]
+                },
+            }
+        if case.case_id == "defect-with-fp":
+            return {
+                "status": "completed",
+                "duration_s": 5.0,
+                "stage_models": {"verifier_judge": "claude-opus-5-5"},
+                "verification_report": {
+                    "verified_findings": [
+                        {"path": "src/helper.py", "line_start": 99, "line_end": 100, "side": "RIGHT", "severity": "should_fix", "title": "Bogus claim"},
+                    ]
+                },
+            }
+        return {
+            "status": "completed",
+            "duration_s": 3.0,
+            "stage_models": {"verifier_judge": "claude-opus-5-5"},
+            "verification_report": {
+                "verified_findings": [
+                    {"path": "src/clean.py", "line_start": 1, "line_end": 1, "side": "RIGHT", "severity": "should_fix", "title": "Clean FP"},
+                ]
+            },
+        }
+
+    judge_calls: list[str] = []
+
+    def _judge_fn(_sys: str, user: str) -> str:
+        judge_calls.append(user)
+        if "Case ID: defect-with-extra" in user:
+            return json.dumps(
+                {
+                    "verdicts": [
+                        {"finding_index": 1, "verdict": "valid_unannotated_defect", "reason": "Confirmed bug"}
+                    ]
+                }
+            )
+        if "Case ID: defect-with-fp" in user:
+            return json.dumps(
+                {
+                    "verdicts": [
+                        {"finding_index": 0, "verdict": "false_positive", "reason": "Not a bug"}
+                    ]
+                }
+            )
+        raise AssertionError("Clean control must never be sent to adjudicator")
+
+    mock_judge = MockHarness(responder=_judge_fn)
+    out = run_evaluation(
+        manifest,
+        profile="single_pass",
+        review_harness="claude",
+        review_model="claude-opus-5-5",
+        judge_harness="mock",
+        judge_model="gpt-6-astra",
+        judge_effort="medium",
+        adjudicate_unmatched=True,
+        judge_harness_instance=mock_judge,
+        review_runner=_runner,
+        out_dir=tmp_path / "out",
+    )
+    assert len(judge_calls) == 2
+    sel = out["selected_profile"]
+    # TP=1 (matched D1 on defect-with-extra; missed D1 on defect-with-fp -> FN=1)
+    # raw_fp=3 (extra on defect-with-extra, bogus on defect-with-fp, clean FP on clean-with-fp)
+    # valid_extra=1 -> confirmed fp=2 -> strict_precision=25%, adjudicated precision=(1+1)/(2+2)=50%, recall=50%
+    assert sel["tp"] == 1
+    assert sel["adjudicated_valid_extra"] == 1
+    assert sel["raw_fp"] == 3
+    assert sel["fp"] == 2
+    assert sel["fn"] == 1
+    assert sel["strict_precision_pct"] == 25
+    assert sel["precision_pct"] == 50
+    assert sel["recall_pct"] == 50
+    assert sel["clean_pr_fpr_pct"] == 100
+    assert sel["adjudication_calls"] == 2
+    assert sel["adjudication_errors"] == []
+    assert sel["judge_effort"] == "medium"
+
+    # Fail-closed when judge exits non-zero, returns malformed output, or omits index
+    class _FailingJudge(MockHarness):
+        def run(self, **kwargs: Any) -> HarnessResult:
+            if "defect-with-extra" in kwargs["prompt"]:
+                return HarnessResult(
+                    harness="mock", model="gpt-6-astra", command=["mock"], exit_code=2, stdout="", stderr="token Bearer sk_test_1234567890abcdef failed", duration_s=0.1, resolved_model="gpt-6-astra"
+                )
+            return HarnessResult(
+                harness="mock", model="gpt-6-astra", command=["mock"], exit_code=0, stdout="{not valid json", stderr="", duration_s=0.1, resolved_model="gpt-6-astra"
+            )
+
+    out_fail = run_evaluation(
+        manifest,
+        profile="single_pass",
+        review_harness="claude",
+        review_model="claude-opus-5-5",
+        judge_harness="mock",
+        judge_model="gpt-6-astra",
+        adjudicate_unmatched=True,
+        judge_harness_instance=_FailingJudge(),
+        review_runner=_runner,
+        out_dir=tmp_path / "out-fail",
+    )
+    sel_fail = out_fail["selected_profile"]
+    assert sel_fail["adjudicated_valid_extra"] == 0
+    assert sel_fail["fp"] == 3
+    assert sel_fail["precision_pct"] == 25
+    assert sel_fail["resolved_judge_model"] == "gpt-6-astra"
+    assert len(sel_fail["adjudication_errors"]) == 2
+    assert "exited with code 2" in sel_fail["adjudication_errors"][0]
+    assert "sk_test_" not in "\n".join(sel_fail["adjudication_errors"])
+
+
+def test_adjudicate_unmatched_validation_guards(tmp_path: Path) -> None:
+    c = EvalCase(
+        case_id="c1",
+        is_clean_control=False,
+        source="local",
+        language="python",
+        title="t",
+        fixtures={"base_files": {"a.py": "x=1\n"}, "head_files": {"a.py": "x=2\n"}},
+        expected_defects=[ExpectedDefect(id="D1", path="a.py", line_start=1, line_end=1)],
+    )
+    manifest = CorpusManifest(corpus_id="v", version="1.0", cases=[c])
+
+    # Self-judging rejected
+    with pytest.raises(EvalConfigError, match="Self-judging configuration rejected"):
+        run_evaluation(
+            manifest,
+            profile="single_pass",
+            review_harness="claude",
+            review_model="claude-opus-5-5",
+            judge_harness="claude",
+            judge_model="claude-sonnet-4",
+            adjudicate_unmatched=True,
+            out_dir=tmp_path / "o1",
+        )
+
+    # Non-mock judge without explicit judge_model rejected unless allow_default_model=True
+    with pytest.raises(EvalConfigError, match="requires explicit judge_model"):
+        run_evaluation(
+            manifest,
+            profile="single_pass",
+            review_harness="claude",
+            review_model="claude-opus-5-5",
+            judge_harness="codex",
+            adjudicate_unmatched=True,
+            out_dir=tmp_path / "o2",
+        )
+
+    # Mock judge instance rejected with status="measured"
+    with pytest.raises(EvalConfigError, match="status='measured' is not allowed"):
+        run_evaluation(
+            manifest,
+            profile="single_pass",
+            review_harness="claude",
+            review_model="claude-opus-5-5",
+            judge_harness="mock",
+            judge_model="gpt-6-astra",
+            adjudicate_unmatched=True,
+            judge_harness_instance=MockHarness(),
+            status="measured",
+            out_dir=tmp_path / "o3",
+        )

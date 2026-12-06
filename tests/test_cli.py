@@ -1530,6 +1530,11 @@ def test_cli_model_pinning_flags_envvars_and_fail_closed_exit_codes(
             "verifier_judge=high",
             "--judge-harness",
             "codex",
+            "--judge-model",
+            "gpt-6-astra",
+            "--judge-effort",
+            "medium",
+            "--adjudicate-unmatched",
             "--json",
         ]
     )
@@ -1539,5 +1544,9 @@ def test_cli_model_pinning_flags_envvars_and_fail_closed_exit_codes(
     assert captured_eval["harness_models"]["codex"] == "env-codex-model"
     assert captured_eval["stage_models"] == {"verifier_judge": "eval-judge-pin"}
     assert captured_eval["stage_efforts"] == {"verifier_judge": "high"}
+    assert captured_eval["judge_harness"] == "codex"
+    assert captured_eval["judge_model"] == "gpt-6-astra"
+    assert captured_eval["judge_effort"] == "medium"
+    assert captured_eval["adjudicate_unmatched"] is True
     assert captured_eval["allow_default_model"] is False
 

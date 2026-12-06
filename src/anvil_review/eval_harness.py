@@ -33,6 +33,7 @@ from .pipeline import (
     validate_explicit_stage_models,
 )
 from .prompts import DEEP_SPECIALISTS, LIGHT_SPECIALISTS, STANDARD_SPECIALISTS
+from .redact import redact_text
 from .verify import VALID_SEVERITIES, VALID_SIDES
 
 
@@ -1541,12 +1542,43 @@ def _is_mock_harness_instance(inst: Any) -> bool:
     return isinstance(inst, MockHarness) or _norm_opt_str(getattr(inst, "name", None)) == "mock"
 
 
+VALID_ADJUDICATION_VERDICTS: tuple[str, str] = (
+    "valid_unannotated_defect",
+    "false_positive",
+)
+
+ADJUDICATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "finding_index": {"type": "integer", "minimum": 0},
+                    "verdict": {
+                        "type": "string",
+                        "enum": list(VALID_ADJUDICATION_VERDICTS),
+                    },
+                    "reason": {"type": "string"},
+                },
+                "required": ["finding_index", "verdict", "reason"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["verdicts"],
+    "additionalProperties": False,
+}
+
+
 def _detect_mock_execution(
     *,
     review_harness: str,
     stage_harnesses: Mapping[str, str] | None,
     judge_harness: str | None,
     harness_instances: Mapping[str, ReviewHarness] | None,
+    judge_harness_instance: ReviewHarness | None = None,
     uses_review_runner: bool,
 ) -> bool:
     if uses_review_runner:
@@ -1559,6 +1591,8 @@ def _detect_mock_execution(
         return True
     if any(_is_mock_harness_instance(inst) for inst in (harness_instances or {}).values()):
         return True
+    if judge_harness_instance is not None and _is_mock_harness_instance(judge_harness_instance):
+        return True
     return False
 
 
@@ -1569,6 +1603,7 @@ def _resolve_status(
     stage_harnesses: Mapping[str, str] | None,
     judge_harness: str | None,
     harness_instances: Mapping[str, ReviewHarness] | None,
+    judge_harness_instance: ReviewHarness | None = None,
     uses_review_runner: bool,
 ) -> tuple[str, bool]:
     is_mock = _detect_mock_execution(
@@ -1576,6 +1611,7 @@ def _resolve_status(
         stage_harnesses=stage_harnesses,
         judge_harness=judge_harness,
         harness_instances=harness_instances,
+        judge_harness_instance=judge_harness_instance,
         uses_review_runner=uses_review_runner,
     )
     if status is not None:
@@ -1588,6 +1624,197 @@ def _resolve_status(
             )
         return cleaned, False
     return ("mock" if is_mock else "measured"), True
+
+
+def _build_adjudication_prompt(
+    case: EvalCase,
+    unmatched_items: Sequence[tuple[int, Mapping[str, Any]]],
+    *,
+    base_ref: str,
+    head_ref: str,
+) -> tuple[str, str]:
+    system_prompt = (
+        "You are an independent offline evaluation adjudicator auditing candidate code-review findings.\n"
+        "For each candidate finding below, inspect the actual repository files at the checked-out HEAD "
+        f"and `git diff {base_ref}..{head_ref}` directly (do not trust the finding summary unverified).\n"
+        "Classify each candidate finding strictly into one of two verdicts:\n"
+        "- `valid_unannotated_defect`: A concrete, demonstrable, non-trivial defect (correctness bug, "
+        "crash/null-deref, security/fail-open flaw, data loss/corruption, race condition, resource/file-descriptor leak, "
+        "or broken runtime API/state contract) that actually exists in the code changed or exposed by "
+        f"`git diff {base_ref}..{head_ref}` at the cited location.\n"
+        "- `false_positive`: Anything else — including false or misread code claims, unreachable scenarios, "
+        "intentional documented behavior, pre-existing untouched code unrelated to the diff, documentation/changelog/"
+        "comment nits, test-only suggestions, style/refactor preferences, speculative defensive hardening, or duplicates "
+        "of another finding for the same root cause.\n"
+        "Emit ONLY valid JSON conforming to the provided schema."
+    )
+    rendered_candidates: list[dict[str, Any]] = []
+    for f_idx, item in unmatched_items:
+        rendered_candidates.append(
+            {
+                "finding_index": int(f_idx),
+                "severity": str(item.get("severity") or ""),
+                "category": str(item.get("category") or ""),
+                "path": str(item.get("path") or ""),
+                "line_start": item.get("line_start"),
+                "line_end": item.get("line_end"),
+                "title": redact_text(str(item.get("title") or "")),
+                "evidence": redact_text(str(item.get("evidence") or "")),
+                "why_it_matters": redact_text(str(item.get("why_it_matters") or "")),
+                "suggested_fix": redact_text(str(item.get("suggested_fix") or "")),
+            }
+        )
+    user_prompt = (
+        f"Case ID: {case.case_id}\n"
+        f"Git diff range: {base_ref}..{head_ref}\n"
+        f"PR Title: {redact_text(case.title)}\n\n"
+        "Verify each unmatched finding below against the repository source files and diff, then return "
+        "`{\"verdicts\": [{\"finding_index\": ..., \"verdict\": ..., \"reason\": ...}]}` covering every "
+        "finding_index once.\n\n"
+        f"{json.dumps(rendered_candidates, indent=2)}\n"
+    )
+    return system_prompt, user_prompt
+
+
+def _parse_adjudication_response(
+    stdout: str,
+    expected_indices: Sequence[int],
+) -> tuple[dict[int, tuple[str, str]], list[str]]:
+    errors: list[str] = []
+    text = (stdout or "").strip()
+    if not text:
+        return {}, ["Adjudicator returned empty output"]
+
+    parsed: dict[str, Any] | None = None
+    try:
+        raw_obj = json.loads(text)
+        if isinstance(raw_obj, dict):
+            parsed = raw_obj
+    except json.JSONDecodeError:
+        parsed = None
+
+    if parsed is None:
+        decoder = json.JSONDecoder()
+        idx = 0
+        while idx < len(text):
+            brace = text.find("{", idx)
+            if brace == -1:
+                break
+            try:
+                candidate, end_idx = decoder.raw_decode(text, brace)
+            except json.JSONDecodeError:
+                idx = brace + 1
+                continue
+            if isinstance(candidate, dict) and isinstance(candidate.get("verdicts"), list):
+                parsed = candidate
+                break
+            idx = end_idx
+
+    if parsed is None or not isinstance(parsed.get("verdicts"), list):
+        return {}, ["Adjudicator output did not contain a valid JSON object with 'verdicts'"]
+
+    expected_set = set(expected_indices)
+    out: dict[int, tuple[str, str]] = {}
+    for entry in parsed["verdicts"]:
+        if not isinstance(entry, Mapping):
+            errors.append("Adjudicator emitted non-object verdict entry")
+            continue
+        f_idx = entry.get("finding_index")
+        if not _is_strict_int(f_idx) or f_idx not in expected_set:
+            errors.append(f"Adjudicator emitted unexpected finding_index={f_idx!r}")
+            continue
+        if f_idx in out:
+            continue
+        verdict = entry.get("verdict")
+        reason = redact_text(str(entry.get("reason") or "").strip())[:400]
+        if verdict not in VALID_ADJUDICATION_VERDICTS:
+            errors.append(f"Invalid adjudication verdict {verdict!r} for index {f_idx}")
+            continue
+        out[f_idx] = (str(verdict), reason or f"Classified as {verdict}.")
+
+    for expected_idx in expected_indices:
+        if expected_idx not in out:
+            errors.append(f"Adjudicator omitted finding_index={expected_idx}")
+    return out, errors
+
+
+def _adjudicate_unmatched_findings(
+    *,
+    case: EvalCase,
+    unmatched_items: Sequence[tuple[int, Mapping[str, Any]]],
+    repo_path: Path,
+    base_ref: str,
+    head_ref: str,
+    judge_harness: ReviewHarness,
+    judge_model: str | None,
+    judge_effort: str | None,
+    timeout_s: int,
+) -> tuple[list[dict[str, Any]], int, str | None, list[str]]:
+    expected_indices = [idx for idx, _ in unmatched_items]
+    system_prompt, user_prompt = _build_adjudication_prompt(
+        case,
+        unmatched_items,
+        base_ref=base_ref,
+        head_ref=head_ref,
+    )
+    try:
+        res = judge_harness.run(
+            prompt=user_prompt,
+            system_prompt=system_prompt,
+            cwd=repo_path,
+            timeout_s=timeout_s,
+            model=judge_model,
+            effort=judge_effort,
+            json_schema=ADJUDICATION_SCHEMA,
+        )
+    except Exception as exc:
+        err = redact_text(f"{case.case_id}: adjudicator invocation failed: {exc}")[:240]
+        verdicts = [
+            {
+                "finding_index": idx,
+                "verdict": "false_positive",
+                "reason": "Fail-closed: adjudicator invocation error.",
+            }
+            for idx in expected_indices
+        ]
+        return verdicts, 0, None, [err]
+
+    resolved_model = res.resolved_model.strip() if isinstance(res.resolved_model, str) and res.resolved_model.strip() else None
+    if res.exit_code != 0:
+        detail = redact_text((res.stderr or res.stdout or "").strip())[:180]
+        err = redact_text(
+            f"{case.case_id}: adjudicator exited with code {res.exit_code}: {detail}"
+        )[:240]
+        verdicts = [
+            {
+                "finding_index": idx,
+                "verdict": "false_positive",
+                "reason": f"Fail-closed: adjudicator exited with code {res.exit_code}.",
+            }
+            for idx in expected_indices
+        ]
+        return verdicts, 0, resolved_model, [err]
+
+    parsed_map, parse_errors = _parse_adjudication_response(res.stdout, expected_indices)
+    errors = [redact_text(f"{case.case_id}: {msg}")[:240] for msg in parse_errors]
+    verdicts: list[dict[str, Any]] = []
+    valid_extra = 0
+    for idx in expected_indices:
+        if idx in parsed_map:
+            verdict, reason = parsed_map[idx]
+        else:
+            verdict = "false_positive"
+            reason = "Fail-closed: adjudicator omitted or invalidated verdict."
+        if verdict == "valid_unannotated_defect":
+            valid_extra += 1
+        verdicts.append(
+            {
+                "finding_index": idx,
+                "verdict": verdict,
+                "reason": reason,
+            }
+        )
+    return verdicts, valid_extra, resolved_model, errors
 
 
 ReviewRunner = Callable[[EvalCase, EvalProfile], Mapping[str, Any]]
@@ -1636,6 +1863,9 @@ def run_evaluation(
     allow_default_model: bool = False,
     judge_harness: str | None = None,
     judge_model: str | None = None,
+    judge_effort: str | None = None,
+    adjudicate_unmatched: bool = False,
+    judge_harness_instance: ReviewHarness | None = None,
     independent_judge: bool = True,
     uses_llm_judge: bool | None = None,
     scored_severities: Sequence[str] = DEFAULT_SCORED_SEVERITIES,
@@ -1673,6 +1903,8 @@ def run_evaluation(
     try:
         clean_review_model = validate_model_name(review_model, field_name="review_model")
         clean_effort = validate_effort_name(effort, field_name="effort")
+        clean_judge_model = validate_model_name(judge_model, field_name="judge_model")
+        clean_judge_effort = validate_effort_name(judge_effort, field_name="judge_effort")
     except ValueError as exc:
         raise EvalConfigError(str(exc)) from exc
     clean_harness_models = _clean_optional_token_map(
@@ -1685,16 +1917,39 @@ def run_evaluation(
         stage_efforts, field_name="stage_efforts", validator=validate_effort_name
     )
 
+    resolved_judge_name = judge_harness or (
+        getattr(judge_harness_instance, "name", None)
+        if judge_harness_instance is not None
+        else None
+    )
+    if adjudicate_unmatched and not resolved_judge_name:
+        raise EvalConfigError(
+            "adjudicate_unmatched=True requires judge_harness (or judge_harness_instance)"
+        )
+    if adjudicate_unmatched:
+        judge_is_mock = (
+            _norm_opt_str(resolved_judge_name) == "mock"
+            or (
+                judge_harness_instance is not None
+                and _is_mock_harness_instance(judge_harness_instance)
+            )
+        )
+        if not allow_default_model and not judge_is_mock and clean_judge_model is None:
+            raise EvalConfigError(
+                "adjudicate_unmatched=True requires explicit judge_model "
+                "(or allow_default_model=True)"
+            )
+
     validate_judge_independence(
         review_harness=review_harness,
         review_model=clean_review_model,
         harness_models=clean_harness_models,
         stage_harnesses=stage_harnesses,
         stage_models=clean_stage_models,
-        judge_harness=judge_harness,
-        judge_model=judge_model,
+        judge_harness=resolved_judge_name,
+        judge_model=clean_judge_model,
         independent_judge=independent_judge,
-        uses_llm_judge=uses_llm_judge,
+        uses_llm_judge=bool(uses_llm_judge or adjudicate_unmatched),
         harness_instances=harness_instances,
     )
 
@@ -1717,12 +1972,21 @@ def run_evaluation(
         except ValueError as exc:
             raise EvalConfigError(str(exc)) from exc
 
+    active_judge_harness: ReviewHarness | None = None
+    if adjudicate_unmatched:
+        active_judge_harness = (
+            judge_harness_instance
+            if judge_harness_instance is not None
+            else get_harness(str(resolved_judge_name))
+        )
+
     effective_status, status_is_auto = _resolve_status(
         status=status,
         review_harness=review_harness,
         stage_harnesses=stage_harnesses,
-        judge_harness=judge_harness,
+        judge_harness=resolved_judge_name,
         harness_instances=harness_instances,
+        judge_harness_instance=judge_harness_instance,
         uses_review_runner=review_runner is not None,
     )
     should_probe = (
@@ -1732,24 +1996,30 @@ def run_evaluation(
             effective_status == "measured"
             and harness_factory is None
             and harness_instances is None
+            and judge_harness_instance is None
         )
     )
     versions = _collect_harness_versions(
         review_harness=review_harness,
         stage_harnesses=stage_harnesses,
-        judge_harness=judge_harness,
+        judge_harness=resolved_judge_name,
         probe_versions=should_probe,
         explicit_versions=harness_versions,
     )
 
     total_tp = 0
     total_fp = 0
+    total_raw_fp = 0
+    total_valid_extra = 0
     total_fn = 0
     clean_fp_prs = 0
     clean_fp_findings = 0
     failed_cases = 0
     skipped_cases = 0
     total_stage_calls = 0
+    adjudication_calls = 0
+    adjudication_errors: list[str] = []
+    observed_judge_models: set[str] = set()
     dropped_judge_total = 0
     dropped_det_total = 0
     suppressed_total = 0
@@ -1769,9 +2039,20 @@ def run_evaluation(
 
         for case in resolved_manifest.cases:
             case_dir: Path | None = None
+            case_repo_path: Path | None = None
+            case_base_ref = case.base_sha or case.base_ref
+            case_head_ref = case.head_sha or case.head_ref
             started = time.monotonic()
             if review_runner is not None:
                 raw_result = dict(review_runner(case, resolved_profile))
+                if adjudicate_unmatched and not case.is_clean_control and (case.repo_path or case.fixtures or case.diff_text):
+                    case_scratch = (repos_root / case.case_id).resolve()
+                    if case_scratch.is_relative_to(repos_root):
+                        case_repo_path, case_base_ref, case_head_ref, _ = _resolve_case_repo(
+                            case,
+                            base_dir=resolved_manifest.base_dir,
+                            scratch_root=case_scratch,
+                        )
             else:
                 case_scratch = (repos_root / case.case_id).resolve()
                 if not case_scratch.is_relative_to(repos_root):
@@ -1783,6 +2064,9 @@ def run_evaluation(
                     base_dir=resolved_manifest.base_dir,
                     scratch_root=case_scratch,
                 )
+                case_repo_path = repo_path
+                case_base_ref = base_ref
+                case_head_ref = head_ref
                 case_dir = (eval_out_root / case.case_id).resolve()
                 if not case_dir.is_relative_to(eval_out_root):
                     raise EvalConfigError(
@@ -1805,10 +2089,10 @@ def run_evaluation(
                         harness_models=clean_harness_models,
                         stage_harnesses=stage_harnesses,
                         stage_models=clean_stage_models,
-                        judge_harness=judge_harness,
-                        judge_model=judge_model,
+                        judge_harness=resolved_judge_name,
+                        judge_model=clean_judge_model,
                         independent_judge=independent_judge,
-                        uses_llm_judge=uses_llm_judge,
+                        uses_llm_judge=bool(uses_llm_judge or adjudicate_unmatched),
                         harness_instances=case_instances,
                     )
                     if any(_is_mock_harness_instance(inst) for inst in case_instances.values()):
@@ -1905,8 +2189,39 @@ def run_evaluation(
                 defect_matcher=defect_matcher,
                 case=case,
             )
+            raw_fp = match_res.fp
+            valid_extra = 0
+            case_adjudications: list[dict[str, Any]] = []
+            if (
+                adjudicate_unmatched
+                and active_judge_harness is not None
+                and not case.is_clean_control
+                and match_res.unmatched_finding_indices
+            ):
+                unmatched_items = [
+                    (idx, predicted[idx]) for idx in match_res.unmatched_finding_indices
+                ]
+                adjudication_calls += 1
+                case_adjudications, valid_extra, obs_j_model, adj_errs = _adjudicate_unmatched_findings(
+                    case=case,
+                    unmatched_items=unmatched_items,
+                    repo_path=case_repo_path or tmp_root,
+                    base_ref=case_base_ref,
+                    head_ref=case_head_ref,
+                    judge_harness=active_judge_harness,
+                    judge_model=clean_judge_model,
+                    judge_effort=clean_judge_effort,
+                    timeout_s=timeout_s,
+                )
+                if obs_j_model:
+                    observed_judge_models.add(obs_j_model)
+                adjudication_errors.extend(adj_errs)
+
+            confirmed_fp = raw_fp - valid_extra
             total_tp += match_res.tp
-            total_fp += match_res.fp
+            total_raw_fp += raw_fp
+            total_valid_extra += valid_extra
+            total_fp += confirmed_fp
             total_fn += match_res.fn
 
             fp_on_clean = case.is_clean_control and len(predicted) > 0
@@ -1920,7 +2235,9 @@ def run_evaluation(
                     "is_clean_control": case.is_clean_control,
                     "status": case_status,
                     "tp": match_res.tp,
-                    "fp": match_res.fp,
+                    "fp": confirmed_fp,
+                    "raw_fp": raw_fp,
+                    "adjudicated_valid_extra": valid_extra,
                     "fn": match_res.fn,
                     "predicted_count": len(predicted),
                     "expected_count": len(case.expected_defects),
@@ -1933,6 +2250,7 @@ def run_evaluation(
                     ],
                     "missed_defects": match_res.missed_defect_ids,
                     "unmatched_finding_indices": match_res.unmatched_finding_indices,
+                    "adjudications": case_adjudications,
                     "dropped_by_stage": dropped_info,
                 }
             )
@@ -1940,9 +2258,19 @@ def run_evaluation(
     if failed_cases == len(resolved_manifest.cases) > 0 and effective_status == "measured":
         effective_status = "failed"
 
-    precision_pct = _round_pct(total_tp, total_tp + total_fp)
+    strict_precision_pct = _round_pct(total_tp, total_tp + total_raw_fp)
+    precision_num = total_tp + total_valid_extra
+    precision_den = precision_num + total_fp
+    precision_pct = _round_pct(precision_num, precision_den)
     recall_pct = _round_pct(total_tp, total_tp + total_fn)
-    f1_pct = _round_pct(2 * total_tp, 2 * total_tp + total_fp + total_fn)
+    if total_valid_extra == 0:
+        f1_pct = _round_pct(2 * total_tp, 2 * total_tp + total_fp + total_fn)
+    elif precision_den > 0 and (total_tp + total_fn) > 0 and precision_num > 0 and total_tp > 0:
+        p_exact = precision_num / precision_den
+        r_exact = total_tp / (total_tp + total_fn)
+        f1_pct = int(round(100.0 * (2.0 * p_exact * r_exact) / (p_exact + r_exact)))
+    else:
+        f1_pct = 0
     clean_pr_fpr_pct = _round_pct(
         clean_fp_prs, resolved_manifest.clean_control_count
     )
@@ -1960,6 +2288,13 @@ def run_evaluation(
             ordered_models[0] if len(ordered_models) == 1 else ordered_models
         )
 
+    ordered_judge_models = sorted(observed_judge_models)
+    resolved_judge_model_summary: str | list[str] | None = (
+        ordered_judge_models[0]
+        if len(ordered_judge_models) == 1
+        else (ordered_judge_models if ordered_judge_models else None)
+    )
+
     selected_summary = {
         "profile": resolved_profile.name,
         "pipeline_tier": resolved_profile.pipeline_tier,
@@ -1974,9 +2309,15 @@ def run_evaluation(
         "stage_efforts": clean_stage_efforts,
         "resolved_stage_models": resolved_stage_models_summary,
         "allow_default_model": allow_default_model,
-        "judge_harness": judge_harness,
-        "judge_model": judge_model,
+        "judge_harness": resolved_judge_name,
+        "judge_model": clean_judge_model,
+        "judge_effort": clean_judge_effort,
+        "adjudicate_unmatched": bool(adjudicate_unmatched),
+        "resolved_judge_model": resolved_judge_model_summary,
+        "adjudication_calls": adjudication_calls,
+        "adjudication_errors": adjudication_errors,
         "precision_pct": precision_pct,
+        "strict_precision_pct": strict_precision_pct,
         "recall_pct": recall_pct,
         "f1_pct": f1_pct,
         "clean_pr_fpr_pct": clean_pr_fpr_pct,
@@ -1985,6 +2326,8 @@ def run_evaluation(
         "stage_call_count": total_stage_calls,
         "avg_stage_calls_per_case": avg_stage_calls,
         "tp": total_tp,
+        "adjudicated_valid_extra": total_valid_extra,
+        "raw_fp": total_raw_fp,
         "fp": total_fp,
         "fn": total_fn,
         "clean_control_false_positive_prs": clean_fp_prs,
@@ -2125,6 +2468,9 @@ def run_ablation(
     allow_default_model: bool = False,
     judge_harness: str | None = None,
     judge_model: str | None = None,
+    judge_effort: str | None = None,
+    adjudicate_unmatched: bool = False,
+    judge_harness_instance: ReviewHarness | None = None,
     independent_judge: bool = True,
     uses_llm_judge: bool | None = None,
     scored_severities: Sequence[str] = DEFAULT_SCORED_SEVERITIES,
@@ -2163,6 +2509,8 @@ def run_ablation(
     try:
         clean_review_model = validate_model_name(review_model, field_name="review_model")
         clean_effort = validate_effort_name(effort, field_name="effort")
+        clean_judge_model = validate_model_name(judge_model, field_name="judge_model")
+        clean_judge_effort = validate_effort_name(judge_effort, field_name="judge_effort")
     except ValueError as exc:
         raise EvalConfigError(str(exc)) from exc
     clean_harness_models = _clean_optional_token_map(
@@ -2175,16 +2523,39 @@ def run_ablation(
         stage_efforts, field_name="stage_efforts", validator=validate_effort_name
     )
 
+    resolved_judge_name = judge_harness or (
+        getattr(judge_harness_instance, "name", None)
+        if judge_harness_instance is not None
+        else None
+    )
+    if adjudicate_unmatched and not resolved_judge_name:
+        raise EvalConfigError(
+            "adjudicate_unmatched=True requires judge_harness (or judge_harness_instance)"
+        )
+    if adjudicate_unmatched:
+        judge_is_mock = (
+            _norm_opt_str(resolved_judge_name) == "mock"
+            or (
+                judge_harness_instance is not None
+                and _is_mock_harness_instance(judge_harness_instance)
+            )
+        )
+        if not allow_default_model and not judge_is_mock and clean_judge_model is None:
+            raise EvalConfigError(
+                "adjudicate_unmatched=True requires explicit judge_model "
+                "(or allow_default_model=True)"
+            )
+
     validate_judge_independence(
         review_harness=review_harness,
         review_model=clean_review_model,
         harness_models=clean_harness_models,
         stage_harnesses=stage_harnesses,
         stage_models=clean_stage_models,
-        judge_harness=judge_harness,
-        judge_model=judge_model,
+        judge_harness=resolved_judge_name,
+        judge_model=clean_judge_model,
         independent_judge=independent_judge,
-        uses_llm_judge=uses_llm_judge,
+        uses_llm_judge=bool(uses_llm_judge or adjudicate_unmatched),
         harness_instances=harness_instances,
     )
 
@@ -2214,8 +2585,9 @@ def run_ablation(
         status=status,
         review_harness=review_harness,
         stage_harnesses=stage_harnesses,
-        judge_harness=judge_harness,
+        judge_harness=resolved_judge_name,
         harness_instances=harness_instances,
+        judge_harness_instance=judge_harness_instance,
         uses_review_runner=review_runner is not None,
     )
     should_probe = (
@@ -2225,12 +2597,13 @@ def run_ablation(
             effective_status == "measured"
             and harness_factory is None
             and harness_instances is None
+            and judge_harness_instance is None
         )
     )
     versions = _collect_harness_versions(
         review_harness=review_harness,
         stage_harnesses=stage_harnesses,
-        judge_harness=judge_harness,
+        judge_harness=resolved_judge_name,
         probe_versions=should_probe,
         explicit_versions=harness_versions,
     )
@@ -2251,8 +2624,11 @@ def run_ablation(
             stage_models=clean_stage_models,
             stage_efforts=clean_stage_efforts,
             allow_default_model=allow_default_model,
-            judge_harness=judge_harness,
-            judge_model=judge_model,
+            judge_harness=resolved_judge_name,
+            judge_model=clean_judge_model,
+            judge_effort=clean_judge_effort,
+            adjudicate_unmatched=adjudicate_unmatched,
+            judge_harness_instance=judge_harness_instance,
             independent_judge=independent_judge,
             uses_llm_judge=uses_llm_judge,
             scored_severities=scored_severities,

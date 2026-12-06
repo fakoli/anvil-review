@@ -407,6 +407,8 @@ def test_judge_severity_calibration_and_branch_dominance_prompts() -> None:
     assert "documentation/README/changelog" in judge_sys
     assert 'findings: []` and `recommendation: "Approve"`' in judge_sys
     assert "broken definition/logic site" in judge_sys
+    assert "fail-open or error-handling defects" in judge_sys
+    assert "unchanged line" in judge_sys
 
     for stage in ("correctness_invariants", "code_correctness"):
         assert "branch-dominance / masked assertions" in _SYSTEM_PROMPTS[stage]

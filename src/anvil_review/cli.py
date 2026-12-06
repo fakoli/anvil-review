@@ -500,6 +500,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument("--judge-harness", default=None, help="Optional evaluation judge harness")
     p_eval.add_argument("--judge-model", default=None, help="Optional evaluation judge model")
+    p_eval.add_argument("--judge-effort", default=None, help="Optional evaluation judge reasoning/effort level")
+    p_eval.add_argument(
+        "--adjudicate-unmatched",
+        action="store_true",
+        help="Use an independent cross-family judge harness to adjudicate unmatched defect-PR findings",
+    )
     p_eval.add_argument(
         "--no-independent-judge",
         action="store_true",
@@ -976,6 +982,8 @@ def _handle_eval(args: argparse.Namespace) -> int:
         "allow_default_model": allow_default_model,
         "judge_harness": args.judge_harness,
         "judge_model": args.judge_model,
+        "judge_effort": args.judge_effort,
+        "adjudicate_unmatched": args.adjudicate_unmatched,
         "independent_judge": not args.no_independent_judge,
         "out_dir": args.out_dir,
         "sandbox_backend": args.sandbox_backend,
