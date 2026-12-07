@@ -182,6 +182,23 @@ def _validate_nonempty_path_arg(value: str | Path, *, flag_name: str) -> Path:
         raise HostProtocolError(f"Failed to resolve {flag_name}: {exc}") from exc
 
 
+def _assert_host_dir_disjoint(
+    host_path: Path,
+    *,
+    repo_path: Path,
+    out_path: Path,
+    action_desc: str,
+) -> None:
+    if host_path == repo_path or host_path.is_relative_to(repo_path) or repo_path.is_relative_to(host_path):
+        raise HostProtocolError(
+            f"Refusing to {action_desc} --host-dir inside or enclosing --repo: {host_path}"
+        )
+    if host_path == out_path or out_path.is_relative_to(host_path):
+        raise HostProtocolError(
+            f"Refusing to {action_desc} --host-dir equal to or enclosing --out: {host_path}"
+        )
+
+
 def resolve_host_dir(
     *,
     repo: str | Path,
@@ -223,25 +240,61 @@ def cleanup_host_dir(
     repo: str | Path,
     out_dir: str | Path,
 ) -> bool:
-    """Delete ``<host-dir>`` safely on completion or terminal failure."""
+    """Delete ``<host-dir>`` session artifacts safely on completion or terminal failure."""
+    if isinstance(host_dir, str):
+        if not host_dir.strip() or "\x00" in host_dir:
+            raise HostProtocolError(f"Invalid path for --host-dir: {host_dir!r}")
+        raw_host = Path(host_dir)
+    elif isinstance(host_dir, Path):
+        raw_host_str = str(host_dir)
+        if not raw_host_str.strip() or "\x00" in raw_host_str:
+            raise HostProtocolError(f"Invalid path for --host-dir: {raw_host_str!r}")
+        raw_host = host_dir
+    else:
+        raise HostProtocolError(
+            f"--host-dir must be a path or string, got {type(host_dir).__name__}"
+        )
+
     host_path = _validate_nonempty_path_arg(host_dir, flag_name="--host-dir")
     repo_path = _validate_nonempty_path_arg(repo, flag_name="--repo")
     out_path = _validate_nonempty_path_arg(out_dir, flag_name="--out")
-    if host_path == repo_path or host_path.is_relative_to(repo_path) or repo_path.is_relative_to(host_path):
-        raise HostProtocolError(
-            f"Refusing to delete --host-dir inside or enclosing --repo: {host_path}"
-        )
-    if host_path == out_path or out_path.is_relative_to(host_path):
-        raise HostProtocolError(
-            f"Refusing to delete --host-dir equal to or enclosing --out: {host_path}"
-        )
-    if not host_path.exists() and not host_path.is_symlink():
+    _assert_host_dir_disjoint(
+        host_path,
+        repo_path=repo_path,
+        out_path=out_path,
+        action_desc="delete",
+    )
+
+    if raw_host.is_symlink():
+        try:
+            raw_host.unlink()
+        except OSError as exc:
+            raise HostProtocolError(f"Failed to unlink host symlink {raw_host}: {exc}") from exc
+        return True
+
+    if not host_path.exists():
         return False
     try:
-        if host_path.is_symlink() or host_path.is_file():
+        if host_path.is_file():
             host_path.unlink()
-        else:
-            shutil.rmtree(host_path)
+            return True
+        session_marker = host_path / "session.json"
+        if not session_marker.is_file() and any(host_path.iterdir()):
+            raise HostProtocolError(
+                f"Refusing to delete non-empty directory without session.json: {host_path}"
+            )
+        for name in ("session.json",):
+            entry = host_path / name
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink()
+        for subdir in ("tasks", "answers", "cache"):
+            sub_path = host_path / subdir
+            if sub_path.is_symlink() or sub_path.is_file():
+                sub_path.unlink()
+            elif sub_path.is_dir():
+                shutil.rmtree(sub_path)
+        if not any(host_path.iterdir()):
+            host_path.rmdir()
     except OSError as exc:
         raise HostProtocolError(f"Failed to delete host directory {host_path}: {exc}") from exc
     return True
@@ -743,6 +796,13 @@ class HostSession:
         return self.host_dir / "cache"
 
     def _ensure_layout(self) -> None:
+        if self.host_dir.exists() and not (self.host_dir / "session.json").is_file():
+            allowed = {"tasks", "answers", "cache"}
+            unexpected = [p.name for p in self.host_dir.iterdir() if p.name not in allowed]
+            if unexpected:
+                raise HostProtocolError(
+                    f"Refusing to initialize non-empty --host-dir with unrelated files: {self.host_dir}"
+                )
         for path in (self.host_dir, self.tasks_dir, self.answers_dir, self.cache_dir):
             _ensure_not_symlink(path, label=path.name)
             try:
@@ -969,8 +1029,6 @@ class HostSession:
                 f"Missing host answer body file for stage {key.stage!r}: {answer_md_path}"
             )
         if body_exists and not meta_exists:
-            # Read body to surface symlink/IO/empty issues clearly too.
-            _ = _read_text_strict(answer_md_path, label=f"answers/{key.stage}.md")
             raise HostProtocolError(
                 f"Missing host answer metadata file for stage {key.stage!r}: {answer_json_path}"
             )
@@ -1031,6 +1089,7 @@ class HostSession:
                 )
 
         raw_effort = meta.get("effort")
+        declared_effort: str | None = None
         if raw_effort is not None:
             try:
                 declared_effort = validate_effort_name(
@@ -1038,11 +1097,11 @@ class HostSession:
                 )
             except ValueError as exc:
                 raise HostProtocolError(str(exc)) from exc
-            if key.effort is not None and declared_effort != key.effort:
-                raise HostProtocolError(
-                    f"Host effort mismatch for stage {key.stage!r}: "
-                    f"expected {key.effort!r}, got {declared_effort!r}"
-                )
+        if key.effort is not None and declared_effort != key.effort:
+            raise HostProtocolError(
+                f"Host effort mismatch for stage {key.stage!r}: "
+                f"expected {key.effort!r}, got {declared_effort!r}"
+            )
 
         duration_raw = meta.get("duration_s", 0.0)
         if isinstance(duration_raw, bool) or not isinstance(duration_raw, (int, float)):
@@ -1117,6 +1176,26 @@ class HostSession:
         json_schema: dict[str, Any] | str | None = None,
     ) -> HostStageResolution:
         """Resolve one stage from ``cache/`` or ``answers/``, issuing ``tasks/`` if pending/stale."""
+        if stage not in self.binding.planned_stages:
+            raise HostProtocolError(
+                f"Stage {stage!r} is not in session planned_stages {self.binding.planned_stages!r}"
+            )
+        expected_harness = self.binding.stage_harnesses.get(stage)
+        if harness_name != expected_harness:
+            raise HostProtocolError(
+                f"Harness mismatch for stage {stage!r}: expected {expected_harness!r}, got {harness_name!r}"
+            )
+        expected_model = self.binding.stage_models.get(stage)
+        if model != expected_model:
+            raise HostProtocolError(
+                f"Model mismatch for stage {stage!r}: expected {expected_model!r}, got {model!r}"
+            )
+        expected_effort = self.binding.stage_efforts.get(stage)
+        if effort != expected_effort:
+            raise HostProtocolError(
+                f"Effort mismatch for stage {stage!r}: expected {expected_effort!r}, got {effort!r}"
+            )
+
         task_md = format_host_task_markdown(
             system_prompt=system_prompt,
             user_prompt=user_prompt,

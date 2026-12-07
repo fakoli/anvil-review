@@ -168,11 +168,28 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
     nested_parent = tmp_path / "case-parent"
     with pytest.raises(HostProtocolError, match="enclose --out"):
         resolve_host_dir(repo=repo, out_dir=nested_parent / "out", host_dir=nested_parent)
-    separate_out = tmp_path.parent / "separate-out"
+    encl_parent = tmp_path / "encl"
+    encl_repo = encl_parent / "repo"
+    encl_repo.mkdir(parents=True)
     with pytest.raises(HostProtocolError, match="enclose --repo"):
-        resolve_host_dir(repo=repo, out_dir=separate_out, host_dir=tmp_path)
+        resolve_host_dir(repo=encl_repo, out_dir=out_dir, host_dir=encl_parent)
     with pytest.raises(HostProtocolError, match="enclosing --repo"):
-        cleanup_host_dir(tmp_path, repo=repo, out_dir=separate_out)
+        cleanup_host_dir(encl_parent, repo=encl_repo, out_dir=out_dir)
+
+    # Populated non-session directory and symlinked host_dir stay safe on cleanup.
+    foreign_dir = tmp_path / "foreign"
+    foreign_dir.mkdir()
+    foreign_file = foreign_dir / "keep.txt"
+    foreign_file.write_text("keep", encoding="utf-8")
+    with pytest.raises(HostProtocolError, match="session.json"):
+        cleanup_host_dir(foreign_dir, repo=repo, out_dir=out_dir)
+    assert foreign_file.is_file()
+
+    sym_cleanup = tmp_path / "sym-cleanup"
+    sym_cleanup.symlink_to(foreign_dir)
+    assert cleanup_host_dir(sym_cleanup, repo=repo, out_dir=out_dir) is True
+    assert not sym_cleanup.is_symlink()
+    assert foreign_file.is_file()
 
     # Empty / whitespace / NUL paths are refused.
     for bad in ("", "   ", "bad\x00path"):
@@ -223,7 +240,13 @@ def test_task_formatting_puts_role_and_canonical_schema_before_diff(tmp_path: Pa
     repo, base_sha, head_sha = _init_repo(tmp_path)
     out_dir = tmp_path / "out"
     host_dir = resolve_host_dir(repo=repo, out_dir=out_dir)
-    binding = _make_binding(repo, out_dir, base_sha, head_sha)
+    binding = _make_binding(
+        repo,
+        out_dir,
+        base_sha,
+        head_sha,
+        stage_efforts={"correctness_invariants": "medium", "verifier_judge": "high"},
+    )
     session = HostSession(host_dir=host_dir, repo=repo, out_dir=out_dir, binding=binding)
     session.initialize()
 
@@ -274,7 +297,13 @@ def test_session_binding_mismatches_and_unsafe_stage_names(tmp_path: Path) -> No
     repo, base_sha, head_sha = _init_repo(tmp_path)
     out_dir = tmp_path / "out"
     host_dir = resolve_host_dir(repo=repo, out_dir=out_dir)
-    binding = _make_binding(repo, out_dir, base_sha, head_sha)
+    binding = _make_binding(
+        repo,
+        out_dir,
+        base_sha,
+        head_sha,
+        stage_efforts={"correctness_invariants": "medium", "verifier_judge": "high"},
+    )
     HostSession(host_dir=host_dir, repo=repo, out_dir=out_dir, binding=binding).initialize()
 
     # Exact same binding resumes cleanly.
@@ -332,7 +361,13 @@ def test_answer_validation_errors_and_stale_detection(tmp_path: Path) -> None:
     repo, base_sha, head_sha = _init_repo(tmp_path)
     out_dir = tmp_path / "out"
     host_dir = resolve_host_dir(repo=repo, out_dir=out_dir)
-    binding = _make_binding(repo, out_dir, base_sha, head_sha)
+    binding = _make_binding(
+        repo,
+        out_dir,
+        base_sha,
+        head_sha,
+        stage_efforts={"correctness_invariants": "medium", "verifier_judge": "high"},
+    )
     session = HostSession(host_dir=host_dir, repo=repo, out_dir=out_dir, binding=binding)
     session.initialize()
 
@@ -373,7 +408,7 @@ def test_answer_validation_errors_and_stale_detection(tmp_path: Path) -> None:
     # 2. Missing answer body when metadata matches sha -> HostProtocolError.
     ans_md.unlink()
     ans_json.write_text(
-        json.dumps({"model": "claude-opus-5-5", "prompt_sha256": expected_sha}),
+        json.dumps({"model": "claude-opus-5-5", "effort": "medium", "prompt_sha256": expected_sha}),
         encoding="utf-8",
     )
     with pytest.raises(HostProtocolError, match="Missing host answer body"):
@@ -414,7 +449,7 @@ def test_answer_validation_errors_and_stale_detection(tmp_path: Path) -> None:
             user_prompt=user_prompt,
         )
 
-    # 4b. Effort mismatch -> HostProtocolError.
+    # 4b. Effort mismatch or omitted effort -> HostProtocolError.
     ans_json.write_text(
         json.dumps(
             {
@@ -430,7 +465,25 @@ def test_answer_validation_errors_and_stale_detection(tmp_path: Path) -> None:
             stage="correctness_invariants",
             harness_name="host",
             model="claude-opus-5-5",
-            effort="high",
+            effort="medium",
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+        )
+    ans_json.write_text(
+        json.dumps(
+            {
+                "model": "claude-opus-5-5",
+                "prompt_sha256": expected_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(HostProtocolError, match="effort mismatch"):
+        session.resolve_stage(
+            stage="correctness_invariants",
+            harness_name="host",
+            model="claude-opus-5-5",
+            effort="medium",
             system_prompt=sys_prompt,
             user_prompt=user_prompt,
         )
@@ -453,6 +506,7 @@ def test_answer_validation_errors_and_stale_detection(tmp_path: Path) -> None:
             {
                 "stage": "correctness_invariants",
                 "model": "claude-opus-5-5",
+                "effort": "medium",
                 "prompt_sha256": expected_sha,
                 "duration_s": 1.25,
                 "telemetry": {"input_tokens": 1200, "output_tokens": 300, "turn_count": 2},
@@ -600,7 +654,13 @@ def test_cleanup_removes_host_dir_and_preserves_case_out_dir(tmp_path: Path) -> 
     case_marker.write_text('{"ok": true}\n', encoding="utf-8")
 
     host_dir = resolve_host_dir(repo=repo, out_dir=out_dir)
-    binding = _make_binding(repo, out_dir, base_sha, head_sha)
+    binding = _make_binding(
+        repo,
+        out_dir,
+        base_sha,
+        head_sha,
+        stage_efforts={"correctness_invariants": "medium", "verifier_judge": "high"},
+    )
     session = HostSession(host_dir=host_dir, repo=repo, out_dir=out_dir, binding=binding)
     session.initialize()
     assert (host_dir / "session.json").is_file()
