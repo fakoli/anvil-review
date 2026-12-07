@@ -216,18 +216,20 @@ doc = "docs/contracts.md"
 
 ### M7 — Verifiable `contract_ref` Citations (`prompts.py`, `verify.py`)
 
-- **Files:** `src/anvil_review/prompts.py`, `src/anvil_review/verify.py`, `src/anvil_review/render.py`, [api-reference.md](api-reference.md).
+- **Files:** `src/anvil_review/prompts.py`, `src/anvil_review/verify.py`, `src/anvil_review/render.py`, `src/anvil_review/github_publisher.py`, `src/anvil_review/models.py`, [api-reference.md](api-reference.md).
 - **Design:**
-  - Add optional `contract_ref: str | None = None` (e.g., `"docs/contracts.md#3-blind-separation-of-duties"`) to `JUDGE_VERDICT_SCHEMA` and `Finding`.
-  - In Stage 4 (`verify_judge_verdict`), deterministically check that any non-empty `contract_ref` path exists at `base_sha` (and strip/downgrade hallucinated doc paths before rendering Case Files or PR comments).
+  - Add `contract_ref: str | None = None` (e.g., `"docs/contracts.md#3-blind-separation-of-duties"`) to `Finding` and `"contract_ref": {"type": ["string", "null"]}` to `JUDGE_VERDICT_SCHEMA` (`required` + `properties` for strict OpenAI/Codex `--output-schema` parity, while `parse_judge_verdict` treats omitted/blank `contract_ref` as optional `None`).
+  - In Stage 4 (`verify_judge_verdict`), deterministically check that any non-empty `contract_ref` path (with optional `^[A-Za-z0-9._-]+$` `#anchor`) exists as a regular non-symlink blob at `base_sha` (stripping invalid or head-only citations to `None` with a `stripped_invalid_contract_ref` note without dropping valid code findings, before escaping/sanitizing in Case Files and GitHub PR comments).
 
 ### M8 — Optional Stage 0.5 Charter & Scope Early-Stop Gate
 
-- **Files:** `src/anvil_review/policy.py`, `src/anvil_review/prompts.py`, `src/anvil_review/pipeline.py`, `src/anvil_review/models.py`.
+- **Files:** `src/anvil_review/policy.py`, `src/anvil_review/prompts.py`, `src/anvil_review/pipeline.py`, `src/anvil_review/models.py`, `src/anvil_review/render.py`.
 - **Design:**
-  - Add opt-in `[charter_gate]` (`enabled = false` by default, or enabled for `deep` / external fork PRs) running a single lightweight gate **before** Stage 2 when `charter_doc` defines explicit scope rules or non-goals:
-    - Evaluates **scope alignment** (against `base_sha` charter/non-goals), **bundling/separability** (whether an out-of-scope change is mixed with a clean, independently valuable fix), and **surface cost** (`> N` subsystems or unrequested API churn).
-    - Can short-circuit the round cleanly (`recommendation = "Comment"`, `status_reason = "charter_gate_stopped"`) with an actionable split recommendation *before* spending 4+ specialist/judge LLM calls.
+  - Add opt-in `[charter_gate]` (`enabled = false` by default, configurable `tiers = ["light", "standard", "deep"]`, optional `max_subsystems`) running a single blind Stage 0.5 gate (`CHARTER_GATE_SCHEMA`, `charter_gate`) **before** Stage 1/2/3:
+    - Evaluates **scope alignment** (against `base_sha` charter/contract docs), **bundling/separability**, and **surface cost** (`subsystems_touched`), verifying any emitted `contract_refs` strictly against `base_sha` regular blobs.
+    - Can short-circuit the round cleanly (`status = "completed"`, `recommendation = "Comment"`, `status_reason = "charter_gate_stopped"`) with an actionable split recommendation and rendered `Charter & Scope Gate` banner *before* spending Stage 1/2/3 LLM calls, and **fails open** into normal Stage 1/2/3 review on non-sandbox/non-cancel stage errors or malformed output.
+
+> **v2.2.0 Implementation Status:** Milestones **M6–M8** (base-SHA `[policy_docs]` / `[[contract_docs]]`, verifiable `contract_ref` citations, and opt-in blind Stage 0.5 `charter_gate` early-stop gate) are implemented and verified across the offline core and `[github]` unit suites, deterministic `validate`, and incremental `anvil-review` dogfood reviews.
 
 ---
 

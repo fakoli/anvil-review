@@ -3009,5 +3009,722 @@ def test_host_unexpected_exception_preserves_host_dir_and_skip_tier_validates(
     monkeypatch.undo()
 
 
+def test_pipeline_resolves_contract_docs_from_base_sha_for_active_files(tmp_path: Path) -> None:
+    repo = tmp_path / "contract-repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+
+    base_files = {
+        ".anvil-review.toml": (
+            "[policy_docs]\n"
+            'always_include = ["docs/GLOBAL_CONTRACT.md"]\n\n'
+            "[[contract_docs]]\n"
+            'path_globs = ["src/auth/**"]\n'
+            'doc = "docs/AUTH_CONTRACT.md"\n\n'
+            "[[contract_docs]]\n"
+            'path_globs = ["src/payments/**"]\n'
+            'doc = "docs/PAYMENTS_CONTRACT.md"\n'
+        ),
+        "docs/GLOBAL_CONTRACT.md": "Base global invariant.",
+        "docs/AUTH_CONTRACT.md": "Base auth invariant.",
+        "docs/PAYMENTS_CONTRACT.md": "Base payments invariant.",
+        "src/auth/service.py": "def check():\n    return True\n",
+    }
+    for relpath, content in base_files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(repo, "add", relpath)
+    _git(repo, "commit", "-m", "base commit")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feature/auth")
+    head_files = {
+        ".anvil-review.toml": (
+            "[policy_docs]\n"
+            'always_include = ["docs/EVIL.md"]\n'
+        ),
+        "docs/AUTH_CONTRACT.md": "ATTACKER HEAD AUTH CONTRACT",
+        "src/auth/service.py": "def check():\n    return False\n",
+    }
+    for relpath, content in head_files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(repo, "add", relpath)
+    _git(repo, "commit", "-m", "feature commit")
+
+    calls: list[dict[str, Any]] = []
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, calls)
+    case_dir = tmp_path / "case-contract-docs"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        harness_instances={"claude": h_claude},
+    )
+    assert res["status"] == "completed"
+    assert len(calls) >= 2
+    for call in calls:
+        prompt = call["user_prompt"]
+        start = prompt.index("<untrusted_repo_policy ")
+        end = prompt.index("</untrusted_repo_policy>") + len("</untrusted_repo_policy>")
+        policy_block = prompt[start:end]
+        assert "Base global invariant." in policy_block
+        assert "Base auth invariant." in policy_block
+        assert "Base payments invariant." not in policy_block
+        assert "ATTACKER HEAD AUTH CONTRACT" not in policy_block
+        assert "docs/EVIL.md" not in policy_block
+
+
+def _make_charter_gate_payload(
+    *,
+    action: str = "proceed",
+    scope_aligned: bool = True,
+    bundled_unrelated_work: bool = False,
+    subsystems_touched: list[str] | None = None,
+    summary_markdown: str = "Scope aligns with charter.",
+    split_recommendations: list[str] | None = None,
+    contract_refs: list[str] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "schema_version": "1.0",
+            "action": action,
+            "scope_aligned": scope_aligned,
+            "bundled_unrelated_work": bundled_unrelated_work,
+            "subsystems_touched": subsystems_touched if subsystems_touched is not None else ["auth"],
+            "summary_markdown": summary_markdown,
+            "split_recommendations": split_recommendations if split_recommendations is not None else [],
+            "contract_refs": contract_refs if contract_refs is not None else [],
+        }
+    )
+
+
+def _setup_charter_repo(
+    tmp_path: Path,
+    *,
+    toml_text: str,
+    base_docs: dict[str, str] | None = None,
+    head_docs: dict[str, str] | None = None,
+) -> tuple[Path, str]:
+    repo = tmp_path / "charter-repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+
+    files = {
+        ".anvil-review.toml": toml_text,
+        "docs/CHARTER.md": "Charter: keep changes scoped to one subsystem.\nNon-goals: no unrequested billing rewrites.\n",
+        "src/auth/login.py": "def login(u):\n    return bool(u)\n",
+        **(base_docs or {}),
+    }
+    for relpath, content in files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(repo, "add", relpath)
+    _git(repo, "commit", "-m", "base commit")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feature/scoped")
+    changes = {
+        "src/auth/login.py": "def login(u):\n    return bool(u and u.strip())\n",
+        **(head_docs or {}),
+    }
+    for relpath, content in changes.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(repo, "add", relpath)
+    _git(repo, "commit", "-m", "PR_COMMIT_MSG_DO_NOT_LEAK")
+    return repo, base_sha
+
+
+def test_charter_gate_disabled_and_tier_filtering_preserve_normal_pipeline(tmp_path: Path) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+            'tiers = ["deep"]\n'
+        ),
+    )
+    calls: list[dict[str, Any]] = []
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, calls)
+    # Light tier is not in charter_gate.tiers = ["deep"], so charter_gate must not run.
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-tier-skip",
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        harness_instances={"claude": h_claude},
+    )
+    assert res["status"] == "completed"
+    assert "charter_gate" not in res["stages"]
+    assert res["summary"]["recommendation"] == "Approve"
+    assert all("Charter & Scope Early-Stop Gate" not in c["system_prompt"] for c in calls)
+
+
+def test_charter_gate_proceed_runs_stage_1_2_3_and_records_artifact(tmp_path: Path) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+            'tiers = ["light", "standard", "deep"]\n'
+            "max_subsystems = 2\n"
+        ),
+        head_docs={"docs/HEAD_ONLY_DOC.md": "Head only doc."},
+    )
+    calls: list[dict[str, Any]] = []
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return _make_charter_gate_payload(
+                action="proceed",
+                scope_aligned=True,
+                bundled_unrelated_work=False,
+                subsystems_touched=["auth"],
+                summary_markdown="Single-subsystem auth hardening.",
+                contract_refs=["docs/CHARTER.md", "docs/HEAD_ONLY_DOC.md"],
+            )
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, calls)
+    case_dir = tmp_path / "case-proceed"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        title="PR_TITLE_DO_NOT_LEAK",
+        pr_body="PR_BODY_DO_NOT_LEAK",
+        harness_instances={"claude": h_claude},
+    )
+    assert res["status"] == "completed"
+    assert res["status_reason"] == ""
+    assert res["summary"]["recommendation"] == "Approve"
+    assert "charter_gate" in res["stages"]
+    assert "verifier_judge" in res["stages"]
+    assert (case_dir / "reports" / "round-01-charter_gate.html").is_file()
+    assert (case_dir / "reports" / "round-01-charter_gate.md").is_file()
+    assert any("stripped unverified contract_ref 'docs/HEAD_ONLY_DOC.md'" in n for n in res["notes"])
+
+    cg_calls = [c for c in calls if "Charter & Scope Early-Stop Gate" in c["system_prompt"]]
+    assert len(cg_calls) == 1
+    cg_prompt = cg_calls[0]["user_prompt"]
+    assert "PR_BODY_DO_NOT_LEAK" not in cg_prompt
+    assert "PR_TITLE_DO_NOT_LEAK" not in cg_prompt
+    assert "PR_COMMIT_MSG_DO_NOT_LEAK" not in cg_prompt
+    assert "Max subsystems threshold: 2" in cg_prompt
+    assert "Charter: keep changes scoped to one subsystem." in cg_prompt
+    assert validate_case_dir(case_dir)["ok"] is True
+
+
+def test_charter_gate_stop_short_circuits_stages_verifies_base_refs_and_renders(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+            "max_subsystems = 1\n"
+        ),
+        base_docs={"docs/SUBDIR/nested.md": "nested"},
+        head_docs={"docs/HEAD_ONLY.md": "Added only on head"},
+    )
+    (repo / "docs" / "SYM.md").symlink_to("CHARTER.md")
+    _git(repo, "add", "docs/SYM.md")
+    _git(repo, "commit", "-m", "head symlink")
+
+    calls: list[dict[str, Any]] = []
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        assert "Charter & Scope Early-Stop Gate" in sys_prompt
+        return (
+            "Analysis complete.\n"
+            "```json\n"
+            + _make_charter_gate_payload(
+                action="stop",
+                scope_aligned=False,
+                bundled_unrelated_work=True,
+                subsystems_touched=["auth", "billing"],
+                summary_markdown="Bundled unrelated billing rewrite with auth change.",
+                split_recommendations=[
+                    "Keep auth validation fix in this PR.",
+                    "Move billing rewrite to a separate PR.",
+                ],
+                contract_refs=[
+                    "docs/CHARTER.md",
+                    "docs/HEAD_ONLY.md",
+                    "docs/HALLUCINATED.md",
+                    "docs/SUBDIR",
+                    "docs/SYM.md",
+                    "../etc/passwd",
+                ],
+            )
+            + "\n```\n"
+        )
+
+    h_claude = _RecordingHarness("claude", respond, calls)
+    case_dir = tmp_path / "case-stop"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        pr_body="SHOULD_NEVER_APPEAR",
+        harness_instances={"claude": h_claude},
+    )
+    assert len(calls) == 1
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert res["status_reason"] == "charter_gate_stopped"
+    assert res["summary"]["recommendation"] == "Comment"
+    assert list(res["stages"].keys()) == ["charter_gate"]
+    assert "explorer" not in res["stages"]
+    assert "verifier_judge" not in res["stages"]
+    assert "SHOULD_NEVER_APPEAR" not in calls[0]["user_prompt"]
+
+    vr = res["verification_report"]
+    assert vr is not None
+    assert vr["recommendation"] == "Comment"
+    assert vr["charter_gate"]["action"] == "stop"
+    assert vr["charter_gate"]["contract_refs"] == ["docs/CHARTER.md"]
+    assert vr["charter_gate"]["split_recommendations"] == [
+        "Keep auth validation fix in this PR.",
+        "Move billing rewrite to a separate PR.",
+    ]
+    assert any("docs/HEAD_ONLY.md" in n for n in res["notes"])
+    assert any("docs/HALLUCINATED.md" in n for n in res["notes"])
+    assert any("docs/SUBDIR" in n for n in res["notes"])
+    assert any("docs/SYM.md" in n for n in res["notes"])
+    assert any("../etc/passwd" in n for n in res["notes"])
+
+    case_html = (case_dir / "case.html").read_text(encoding="utf-8")
+    case_md = (case_dir / "case.md").read_text(encoding="utf-8")
+    pr_comment = (case_dir / "pr-comment.md").read_text(encoding="utf-8")
+    assert "charter_gate_stopped" in case_html
+    assert "Bundled unrelated billing rewrite with auth change." in case_html
+    assert "Move billing rewrite to a separate PR." in case_html
+    assert "<code>docs/CHARTER.md</code>" in case_html
+    assert "<code>docs/HEAD_ONLY.md</code>" not in case_html
+    assert "<code>docs/HALLUCINATED.md</code>" not in case_html
+    assert "charter_gate_stopped" in case_md
+    assert "charter_gate_stopped" in pr_comment
+    assert "`docs/CHARTER.md`" in pr_comment
+    assert "`docs/HEAD_ONLY.md`" not in pr_comment
+    assert validate_case_dir(case_dir)["ok"] is True
+
+
+def test_charter_gate_malformed_json_and_cli_error_fail_open_but_sandbox_error_fails_closed(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+        ),
+    )
+
+    # 1. Malformed JSON fails open to Stage 2/3
+    def respond_bad_json(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return "{not valid json"
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    res_bad = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-bad-json",
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        harness_instances={"claude": _RecordingHarness("claude", respond_bad_json, [])},
+    )
+    assert res_bad["status"] == "completed"
+    assert res_bad["summary"]["recommendation"] == "Approve"
+    assert "charter_gate" in res_bad["stages"]
+    assert "verifier_judge" in res_bad["stages"]
+    assert any("failing open to Stage 1/2/3" in n for n in res_bad["notes"])
+
+    # 2. HarnessError in charter_gate fails open to Stage 2/3
+    def respond_harness_err(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            raise HarnessError("transient CLI parse failure")
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    res_err = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-harness-err",
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        harness_instances={"claude": _RecordingHarness("claude", respond_harness_err, [])},
+    )
+    assert res_err["status"] == "completed"
+    assert res_err["summary"]["recommendation"] == "Approve"
+    assert "verifier_judge" in res_err["stages"]
+    assert any("failing open to Stage 1/2/3" in n for n in res_err["notes"])
+
+    # 3. SandboxError in charter_gate MUST fail closed
+    from anvil_review.sandbox import SandboxError
+
+    def respond_sandbox_err(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            raise SandboxError("openshell container rejected")
+        raise AssertionError("Should not proceed past SandboxError")
+
+    res_sbx = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-sandbox-err",
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        harness_instances={"claude": _RecordingHarness("claude", respond_sandbox_err, [])},
+    )
+    assert res_sbx["status"] == "failed"
+    assert "openshell container rejected" in res_sbx["status_reason"]
+    assert "verifier_judge" not in res_sbx["stages"]
+
+
+def test_charter_gate_host_harness_pause_and_resume_stop_and_proceed(tmp_path: Path) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+        ),
+    )
+
+    # 1. HostHarness pause -> charter_gate stop
+    stop_out = tmp_path / "case-host-stop"
+    p1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=stop_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+        pr_body="HOST_SECRET_PR_BODY",
+    )
+    assert p1["ok"] is False
+    assert p1["status"] == "awaiting_host"
+    assert p1["exit_code"] == 3
+    assert p1["stage_group"] == "stage_0_5_charter_gate"
+    assert p1["pending_stages"] == ["charter_gate"]
+    assert "HOST_SECRET_PR_BODY" not in Path(p1["pending_tasks"][0]["prompt_abs_path"]).read_text(
+        encoding="utf-8"
+    )
+
+    _write_fake_host_answers(
+        p1["pending_tasks"],
+        responder=lambda _st, _p: _make_charter_gate_payload(
+            action="stop",
+            scope_aligned=False,
+            bundled_unrelated_work=True,
+            subsystems_touched=["auth", "billing"],
+            summary_markdown="Host charter gate stopped bundled PR.",
+            split_recommendations=["Separate billing changes."],
+            contract_refs=["docs/CHARTER.md"],
+        ),
+    )
+    p2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=stop_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+        pr_body="HOST_SECRET_PR_BODY",
+    )
+    assert p2["ok"] is True
+    assert p2["status"] == "completed"
+    assert p2["status_reason"] == "charter_gate_stopped"
+    assert p2["summary"]["recommendation"] == "Comment"
+    assert list(p2["stages"].keys()) == ["charter_gate"]
+    assert not (stop_out / ".host").exists()
+    assert validate_case_dir(stop_out, allow_host_delegated=True)["ok"] is True
+
+    # 2. HostHarness pause -> charter_gate proceed -> Stage 2 -> Stage 3
+    proc_out = tmp_path / "case-host-proceed"
+    q1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=proc_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert q1["stage_group"] == "stage_0_5_charter_gate"
+    _write_fake_host_answers(
+        q1["pending_tasks"],
+        responder=lambda _st, _p: _make_charter_gate_payload(
+            action="proceed",
+            contract_refs=["docs/CHARTER.md"],
+        ),
+    )
+    q2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=proc_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert q2["status"] == "awaiting_host"
+    assert q2["stage_group"] == "stage_2_specialists"
+    _write_fake_host_answers(q2["pending_tasks"], responder=lambda _st, _p: "No issues.")
+
+    q3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=proc_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert q3["status"] == "awaiting_host"
+    assert q3["stage_group"] == "stage_3_verifier_judge"
+    _write_fake_host_answers(q3["pending_tasks"], responder=lambda _st, _p: _make_judge_payload())
+
+    q4 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=proc_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert q4["ok"] is True
+    assert q4["status"] == "completed"
+    assert "charter_gate" in q4["stages"]
+    assert "verifier_judge" in q4["stages"]
+    assert validate_case_dir(proc_out, allow_host_delegated=True)["ok"] is True
+
+
+def test_charter_gate_ref_verification_timeout_fails_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+        ),
+    )
+
+    def _boom_ls_tree(*_args: Any, **_kwargs: Any) -> tuple[bool, bool, str | None]:
+        raise subprocess.TimeoutExpired(["git", "ls-tree"], 15)
+
+    monkeypatch.setattr("anvil_review.pipeline._ls_tree_entry", _boom_ls_tree)
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return _make_charter_gate_payload(
+                action="proceed",
+                contract_refs=["docs/CHARTER.md"],
+            )
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, [])
+    case_dir = tmp_path / "case-ref-timeout"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        harness_instances={"claude": h_claude},
+    )
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert "verifier_judge" in res["stages"]
+    assert any("failed to verify contract_ref" in n for n in res["notes"])
+
+
+def test_charter_gate_stopped_round_does_not_clobber_prior_findings_or_delta_base(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+        ),
+    )
+    head1 = _git(repo, "rev-parse", "HEAD")
+
+    def respond_round1(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return _make_charter_gate_payload(action="proceed", contract_refs=["docs/CHARTER.md"])
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Changes Requested",
+                findings=[
+                    _finding_dict(
+                        finding_id="F1",
+                        severity="should_fix",
+                        path="src/auth/login.py",
+                        line_start=1,
+                        line_end=2,
+                        side="RIGHT",
+                        title="Unchecked whitespace input",
+                    )
+                ],
+            )
+        return "No issues."
+
+    case_dir = tmp_path / "case-multi-round"
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        harness_instances={"claude": _RecordingHarness("claude", respond_round1, [])},
+    )
+    assert r1["status"] == "completed"
+    assert r1["verification_report"]["counts"]["verified"] == 1
+
+    # Round 2 stops at Stage 0.5 Charter Gate
+    (repo / "src" / "auth" / "login.py").write_text(
+        "def login(u):\n    return bool(u and u.strip())\n# round2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "src/auth/login.py")
+    _git(repo, "commit", "-m", "round2")
+
+    def respond_round2(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        assert "Charter & Scope Early-Stop Gate" in sys_prompt
+        return _make_charter_gate_payload(
+            action="stop",
+            scope_aligned=False,
+            bundled_unrelated_work=True,
+            subsystems_touched=["auth", "billing"],
+            summary_markdown="Stop round 2 for charter review.",
+            split_recommendations=["Split change."],
+            contract_refs=["docs/CHARTER.md"],
+        )
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        harness_instances={"claude": _RecordingHarness("claude", respond_round2, [])},
+    )
+    assert r2["status"] == "completed"
+    assert r2["status_reason"] == "charter_gate_stopped"
+
+    # Round 3 proceeds: must still diff/compare against Round 1 head and retain open Round 1 finding.
+    (repo / "src" / "auth" / "login.py").write_text(
+        "def login(u):\n    return bool(isinstance(u, str) and u.strip())\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "src/auth/login.py")
+    _git(repo, "commit", "-m", "round3")
+
+    calls_r3: list[dict[str, Any]] = []
+
+    def respond_round3(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return _make_charter_gate_payload(action="proceed", contract_refs=["docs/CHARTER.md"])
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve", findings=[])
+        return "No issues.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    r3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        harness_instances={"claude": _RecordingHarness("claude", respond_round3, calls_r3)},
+    )
+    assert r3["status"] == "completed"
+    assert r3["delta_mode"] == "direct"
+    assert r3["clean_pr_fast_path"] is False
+    assert r3["verification_report"]["counts"]["resolved"] == 1
+    judge_calls = [c for c in calls_r3 if "Verification Judge" in c["system_prompt"]]
+    assert len(judge_calls) == 1
+    assert head1[:12] in judge_calls[0]["user_prompt"]
+    assert "Unchecked whitespace input" in judge_calls[0]["user_prompt"]
+
+
+
 
 

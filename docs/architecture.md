@@ -8,10 +8,13 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
               ┌────────────────────────────────────────────┐
               │ Stage 0: Git Context, Policy & Context Pack│
               │   • merge-base diff + hunk index           │
-              │   • .anvil-review.toml from base_sha       │
+              │   • .anvil-review.toml & contracts from base│
               │   • Stage 0 Context Pack + auto routing    │
               └─────────────────────┬──────────────────────┘
                                     │
+                        (optional Stage 0.5: charter_gate)
+                        └─ stop -> Comment (charter_gate_stopped)
+                                    │ (proceed / disabled / fail-open)
         ┌───────────────────────────┼───────────────────────────┐
         ▼                           ▼                           ▼
    tier == skip            tier in {light, std}             tier == deep
@@ -90,7 +93,7 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
 | `deep` | Runs | `value_charter`, `subtraction`, `contracts_hygiene`, `correctness_invariants` |
 
 - `--stages` overrides the default Stage 2 specialist list (additional registered specialist prompts include `contracts_gates` and `code_correctness`).
-- **Round statuses (`ROUND_STATUSES`):** `completed`, `skipped`, `degraded` (partial Stage 2 failure without `--strict-specialists`, or incomplete sandbox custody verification — automatically downgrades `"Approve"` to `"Comment"`), or `failed`.
+- **Round statuses (`ROUND_STATUSES`):** `completed` (including `status_reason="charter_gate_stopped"` when opt-in Stage 0.5 Charter Gate stops early with `recommendation="Comment"`), `skipped`, `degraded` (partial Stage 2 failure without `--strict-specialists`, or incomplete sandbox custody verification — automatically downgrades `"Approve"` to `"Comment"`), or `failed`.
 - **Language hint overlays (`_LANGUAGE_HINT_RULES`):** Unless `--no-language-hints` is passed, deterministic extension-based checklists are added for `.py`, `.rs`, `.ts/.tsx/.js/.jsx/.mjs/.cjs`, `.go`, `.c/.cpp/.cc/.cxx/.h/.hpp/.hh`, `.java/.kt/.kts`, `.sh/.bash`, and `.sql`.
 
 ## 2. Incremental Diff, Delta Mode & Blind Isolation
@@ -99,7 +102,7 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
 
 - **Merge-base diffing:** Computes `merge_base_sha` between `base_sha` and `head_sha` (or `HEAD` when `--head WORKTREE` is used), parses unified diff hunks (`FileDiff`, `Hunk`) including `right_commentable_lines` and `left_commentable_lines`, and prioritizes source files ahead of lockfiles/generated outputs (`_LOCKFILE_NAMES`, `_GENERATED_SUFFIXES`, `_GENERATED_DIRS`) within `MAX_DIFF_CHARS = 120_000` without cutting mid-hunk. Omitted/truncated paths are surfaced in a `Diff Budget Notice`.
 - **Round 2+ incremental delta (`delta_mode`) & convergence guard:**
-  - `_resolve_prior_round_context` and `verify.build_prior_round_context` inspect prior `completed` or `degraded` rounds in `case.json` to retrieve `prior_head_sha`, a validated non-error `explorer.md` dossier, active `verified_findings` from the latest verified round, and deduplicated `resolved_findings`, `suppressed_findings`, and `dropped_judge` records (excluding mechanical `dropped_deterministic` drops and active/resolved/suppressed claim matches, with `compute_dropped_fingerprint` SHA-256[:32] fingerprints) across prior rounds.
+  - `_resolve_prior_round_context` and `verify.build_prior_round_context` inspect prior `completed` or `degraded` rounds (excluding `status_reason == "charter_gate_stopped"` short-circuit rounds) in `case.json` to retrieve `prior_head_sha`, a validated non-error `explorer.md` dossier, active `verified_findings` from the latest full verified round, and deduplicated `resolved_findings`, `suppressed_findings`, and `dropped_judge` records (excluding mechanical `dropped_deterministic` drops and active/resolved/suppressed claim matches, with `compute_dropped_fingerprint` SHA-256[:32] fingerprints) across prior rounds.
   - If `prior_head_sha` is an ancestor of `head_sha`, `_collect_delta_detail` sets `delta_mode = "direct"` and supplies `prior_head_sha..head_sha` to Stage 1 Explorer (when enabled) and to Stage 2/3 via `build_blind_shared_prefix` across `light`, `standard`, and `deep` tiers.
   - If the PR was rebased, amended, or force-pushed (`merge-base --is-ancestor` fails or commit is missing), `_collect_delta_detail` sets `delta_mode = "rebased_fallback"` and attaches `git range-diff` output for Stage 1 Explorer when available, while blind Stage 2/3 prompts omit `range-diff` (to prevent commit subjects/messages from leaking) and direct reviewers to re-verify against the full merge-base diff without crashing.
   - Stage 2 specialists receive `## Stage 2 Incremental Focus` directing adversarial depth onto `delta_diff` hunks and affected callers while preserving unresolved persisting findings; Stage 3 `verifier_judge` receives a bounded, sanitized, dynamically fenced `## Convergence Guard (Prior Decisions & Disproved Claims)` suffix to prevent re-raising previously disproved claims or oscillating across rounds.
@@ -138,6 +141,7 @@ Stage 4 (`src/anvil_review/verify.py`) is a zero-LLM deterministic gate consisti
 6. **Suppressions, cross-round lifecycle & convergence guard (`_apply_suppressions`, `_apply_cross_round_lifecycle`, `build_prior_round_context`):**
    - Applies `.anvil-review.toml` `[[suppressions]]` rules (guarding `title_pattern` with `_is_safe_title_regex`, max length 256), setting `status="suppressed"` and `inline_selected=False`.
    - Marks active findings against prior completed/degraded rounds as `new`, `persisting`, or `resolved`, and emits a deterministic convergence notice in `notes` if a `new` active finding matches a prior dropped claim's fingerprint.
+   - Verifies any non-empty `contract_ref` citation strictly as a regular non-symlink blob at `base_sha`, stripping invalid or head-only references to `None` (`stripped_invalid_contract_ref`) while keeping verified code findings intact.
 7. **Inline comment selection & recommendation guard (`_select_inline_findings`):**
    - Selects up to `max_inline_comments` (default `5`) `inline_eligible` findings with `severity in {"blocker", "should_fix"}`, sorted by `(-SEVERITY_RANK[severity], path, line_start, line_end, finding_id)`.
    - Upgrades recommendation to `"Changes Requested"` if `blockers > 0`; downgrades `"Changes Requested"` to `"Comment"` if `blockers == 0` and `should_fix == 0` and claims were dropped or suppressed.
@@ -146,7 +150,7 @@ Stage 4 (`src/anvil_review/verify.py`) is a zero-LLM deterministic gate consisti
 
 Two trust rules keep a pull request from influencing its own review:
 
-- **Repository policy comes from the base commit.** `src/anvil_review/policy.py` reads `.anvil-review.toml`, workflow filenames, and bounded `AGENTS.md` / `CONTRIBUTING.md` excerpts exclusively from `base_sha` via `git ls-tree` and `git show`. PR branches cannot inject ignore rules, suppressions, or prompt overrides. Policy prose reaches reviewers only inside `<untrusted_repo_policy source="base_sha" ...>` delimiters.
+- **Repository policy and contract docs come from the base commit.** `src/anvil_review/policy.py` reads `.anvil-review.toml`, workflow filenames, bounded `AGENTS.md` / `CONTRIBUTING.md` excerpts, `[policy_docs]` (`always_include`, `charter_doc`), and active-file-matched `[[contract_docs]]` exclusively from `base_sha` via `git ls-tree` and `git show`. PR branches cannot inject ignore rules, suppressions, contract prose, charter gates, or prompt overrides. Policy and contract prose reaches reviewers only inside `<untrusted_repo_policy source="base_sha" ...>` delimiters.
 - **Models are pinned by the operator.** Harness, model, and effort bindings come only from CLI flags and operator environment variables, never from repository files. Non-`mock` stages fail closed (exit `2`) unless every stage resolves an explicit model or `--allow-default-model` is set.
 
 The full `.anvil-review.toml` schema, model-precedence rules, and environment variables are documented in [Configuration](configuration.md).

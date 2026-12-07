@@ -920,3 +920,113 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
     assert as_prof["mean_latency_s"] is None
     assert as_prof["max_latency_s"] is None
     assert "p50=n/a" in format_profile_text(profile_eval_receipt(all_skipped_receipt))
+
+
+def test_profile_excludes_charter_gate_from_stage_2_specialists_and_tracks_stage_0_5_s(
+    tmp_path: Path,
+) -> None:
+    from anvil_review.eval_harness import _extract_case_latency_s
+
+    case_dir = tmp_path / "charter-profile-case"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-07T00:00:00+00:00",
+        base_sha="1" * 40,
+        head_sha="2" * 40,
+        prior_head_sha=None,
+        harness="claude",
+        merge_base_sha="1" * 40,
+        delta_mode="none",
+        status="completed",
+        tier="deep",
+        diff_collect_s=0.5,
+        policy_load_s=0.2,
+        context_pack_s=0.3,
+        verify_s=0.1,
+        render_s=0.1,
+        stages={
+            "charter_gate": StageArtifact(
+                stage="charter_gate",
+                harness="claude",
+                model="claude-test",
+                duration_s=1.5,
+                exit_code=0,
+                report_relpath="rounds/round-01/charter_gate.md",
+                telemetry=StageTelemetry(prompt_chars=200, output_chars=80),
+            ),
+            "explorer": StageArtifact(
+                stage="explorer",
+                harness="claude",
+                model="claude-test",
+                duration_s=2.0,
+                exit_code=0,
+                report_relpath="rounds/round-01/explorer.md",
+                telemetry=StageTelemetry(prompt_chars=400, output_chars=200),
+            ),
+            "correctness_invariants": StageArtifact(
+                stage="correctness_invariants",
+                harness="claude",
+                model="claude-test",
+                duration_s=4.0,
+                exit_code=0,
+                report_relpath="rounds/round-01/correctness_invariants.md",
+                telemetry=StageTelemetry(prompt_chars=600, output_chars=250),
+            ),
+            "contracts_hygiene": StageArtifact(
+                stage="contracts_hygiene",
+                harness="claude",
+                model="claude-test",
+                duration_s=3.0,
+                exit_code=0,
+                report_relpath="rounds/round-01/contracts_hygiene.md",
+                telemetry=StageTelemetry(prompt_chars=600, output_chars=220),
+            ),
+            "verifier_judge": StageArtifact(
+                stage="verifier_judge",
+                harness="claude",
+                model="claude-test",
+                duration_s=2.5,
+                exit_code=0,
+                report_relpath="rounds/round-01/verifier_judge.md",
+                telemetry=StageTelemetry(prompt_chars=900, output_chars=300),
+            ),
+        },
+        summary=ReviewSummary(recommendation="Approve"),
+    )
+    case = CaseRecord(
+        schema_version="1.0",
+        case_id="case-charter-prof",
+        title="Charter profile",
+        repo="/tmp/repo",
+        base_ref="main",
+        created_at="2026-12-07T00:00:00+00:00",
+        rounds=[rnd],
+    )
+    (case_dir / "case.json").write_text(json.dumps(case.to_dict()), encoding="utf-8")
+    round_dir = case_dir / "rounds" / "round-01"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    (round_dir / "round.json").write_text(json.dumps(rnd.to_dict()), encoding="utf-8")
+
+    prof = profile_case_dir(case_dir)
+    wf = prof["waterfall"]
+    assert wf["stage_0_5_s"] == 1.5
+    assert wf["stage_1_s"] == 2.0
+    assert wf["stage_2_durations"] == {
+        "correctness_invariants": 4.0,
+        "contracts_hygiene": 3.0,
+    }
+    assert wf["stage_2_max_s"] == 4.0
+    assert wf["stage_2_min_s"] == 3.0
+    assert wf["stage_2_straggler"] == "correctness_invariants"
+    assert wf["stage_2_failed"] == []
+    # 1.0 (stage 0) + 1.5 (stage 0.5) + 2.0 (stage 1) + 4.0 (stage 2) + 2.5 (stage 3) + 0.2 (stage 4) = 11.2
+    assert wf["critical_path_s"] == 11.2
+    assert "stage_0_5=1.5s" in format_profile_text(prof)
+
+    # Also verify eval_harness fallback stage critical sum excludes charter_gate from specialist barrier
+    assert _extract_case_latency_s(
+        {"round_number": 1},
+        wall_elapsed_s=0.0,
+        case_dir=case_dir,
+    ) == pytest.approx(10.0)
