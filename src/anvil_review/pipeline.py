@@ -1808,7 +1808,6 @@ def run_review_pipeline(
     repo_full_name: str | None = None,
     pr_number: int | None = None,
     pr_state: str = "open",
-    pr_allow_reopen: bool = False,
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
     normalized_tier = tier.strip().lower()
@@ -1982,7 +1981,6 @@ def run_review_pipeline(
                 title=case.title,
                 head_sha=diff_ctx.head_sha,
                 files=active_files,
-                allow_reopen=pr_allow_reopen,
             )
         except Exception as exc:
             notes.append(

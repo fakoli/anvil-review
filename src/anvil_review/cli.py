@@ -522,6 +522,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum inline review comments per round",
     )
     p_srv.add_argument(
+        "--no-repo-activity",
+        action="store_true",
+        help="Disable bounded Stage 0 repo activity / overlap surfacing in explorer prompts",
+    )
+    p_srv.add_argument(
         "--check-config",
         action="store_true",
         help="Validate configuration and exit without binding ports",
@@ -812,6 +817,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         public_base_url=app_config.public_base_url,
         repos_dir=args.repos_dir,
         repo_url_template=args.repo_url_template,
+        include_repo_activity=not args.no_repo_activity,
     )
 
     client: GitHubAppClient | None = None

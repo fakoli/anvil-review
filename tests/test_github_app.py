@@ -1161,5 +1161,38 @@ def test_closed_pr_webhook_updates_repo_index_state_without_enqueueing(tmp_path:
         ).fetchone()
         assert row is not None and tuple(row) == ("merged", "WIP feature (merged)")
         assert idx.find_overlapping_open_prs("org/repo", ["src/app.py"], exclude_pr_number=99) == []
+
+        # Reopened webhook immediately transitions state back to open at intake.
+        reopen_payload = {
+            "action": "reopened",
+            "repository": {"full_name": "org/repo"},
+            "pull_request": {
+                "number": 42,
+                "state": "open",
+                "merged": False,
+                "title": "WIP feature (reopened)",
+                "body": "",
+                "head": {"sha": "sha42-reopen"},
+                "base": {"ref": "main"},
+                "user": {"login": "alice", "type": "User"},
+            },
+        }
+        raw_reopen = json.dumps(reopen_payload).encode("utf-8")
+        reopen_headers = {
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": "deliv-reopen-42",
+            "X-Hub-Signature-256": _sign("sec-closed", raw_reopen),
+        }
+        status_reopen, resp_reopen = handle_webhook_request(
+            cfg, reopen_headers, raw_reopen, queue_store=store
+        )
+        assert status_reopen == 202
+        assert resp_reopen["action"] == "trigger_review"
+        row_reopen = store._conn.execute(
+            "SELECT state, title FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/repo", 42),
+        ).fetchone()
+        assert row_reopen is not None and tuple(row_reopen) == ("open", "WIP feature (reopened)")
+        assert len(idx.find_overlapping_open_prs("org/repo", ["src/app.py"], exclude_pr_number=99)) == 1
     finally:
         store.close()

@@ -2037,17 +2037,17 @@ def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Pat
         assert res13 is not None and res13["status"] == "completed"
         assert any("repo index PR upsert failed" in n for n in res13["result"]["notes"])
 
-        # Delayed opened/synchronize job or issue_comment after PR closed/merged must NOT reopen PR #14.
+        # Queued opened/reopened job or comment rerun after PR closed/merged must NOT reopen PR #14.
         coord.repo_index.upsert_pr = type(coord.repo_index).upsert_pr.__get__(coord.repo_index)  # type: ignore[method-assign]
         coord.enqueue_pr_event(
             "org/demo",
             14,
             pr10_sha,
             base_ref="main",
-            action_reason="pull_request.opened",
+            action_reason="pull_request.reopened",
             payload={"pull_request": {"title": "PR 14 queued", "state": "open"}},
         )
-        # Webhook marks PR #14 merged before queued opened job executes.
+        # Webhook marks PR #14 closed/merged before queued reopened job executes.
         coord.repo_index.update_pr_state("org/demo", 14, state="merged", title="PR 14 merged")
         res14 = coord.run_once()
         assert res14 is not None and res14["status"] == "completed"
@@ -2061,25 +2061,48 @@ def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Pat
             for r in coord.repo_index.find_overlapping_open_prs("org/demo", ["app.py"], exclude_pr_number=99)
         }
 
-        # Explicit pull_request.reopened reopens PR #14 -> open.
+        # Comment rerun on merged PR #14 preserves state='merged' (never overwrites with 'closed' or 'open').
         coord.enqueue_pr_event(
             "org/demo",
             14,
             pr10_sha,
             base_ref="main",
-            action_reason="pull_request.reopened",
-            payload={"pull_request": {"title": "PR 14 reopened", "state": "open"}},
+            action_reason="issue_comment.mention",
+            payload={"issue": {"number": 14, "state": "closed"}},
         )
-        res14_reopen = coord.run_once()
-        assert res14_reopen is not None and res14_reopen["status"] == "completed"
+        res14_comment = coord.run_once()
+        assert res14_comment is not None and res14_comment["status"] == "completed"
         row14_after = store._conn.execute(
             "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
             ("org/demo", 14),
         ).fetchone()
-        assert row14_after is not None and row14_after[0] == "open"
-        assert 14 in {
-            r["pr_number"]
-            for r in coord.repo_index.find_overlapping_open_prs("org/demo", ["app.py"], exclude_pr_number=99)
-        }
+        assert row14_after is not None and row14_after[0] == "merged"
+
+        # CoordinatorConfig(include_repo_activity=False) suppresses explorer activity while keeping pr_index upserts.
+        coord_off = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases-off",
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="mock",
+                tier="deep",
+                include_repo_activity=False,
+            ),
+            review_runner=_runner,
+        )
+        seen_prompts.clear()
+        coord_off.enqueue_pr_event(
+            "org/demo",
+            15,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 15 no activity", "state": "open"}},
+        )
+        res15 = coord_off.run_once()
+        assert res15 is not None and res15["status"] == "completed"
+        assert "repo_activity" not in res15["result"]["diff_summary"]
+        assert all("<untrusted_repo_activity>" not in p for _, p in seen_prompts)
     finally:
         store.close()

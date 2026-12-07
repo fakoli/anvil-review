@@ -680,30 +680,42 @@ def handle_webhook_request(
         if delivery_id:
             response["delivery_id"] = delivery_id
 
-        if (
-            event_name == "pull_request"
-            and str(payload.get("action") or "").strip().lower() == "closed"
-            and queue_store is not None
-            and decision.pr_number is not None
-        ):
-            try:
-                pr_obj = payload.get("pull_request")
-                pr_map = pr_obj if isinstance(pr_obj, Mapping) else {}
-                new_state = "merged" if pr_map.get("merged") is True else "closed"
-                raw_title = pr_map.get("title")
-                title_val = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
-                head_map = pr_map.get("head") if isinstance(pr_map.get("head"), Mapping) else {}
-                raw_sha = head_map.get("sha")
-                sha_val = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
-                RepoIndex(queue_store).update_pr_state(
-                    decision.repo_full_name,
-                    decision.pr_number,
-                    state=new_state,
-                    title=title_val,
-                    head_sha=sha_val,
-                )
-            except Exception as exc:
-                _LOGGER.warning("Failed to update closed PR state in repo index: %s", type(exc).__name__)
+        if event_name == "pull_request" and queue_store is not None and decision.pr_number is not None:
+            pr_action = str(payload.get("action") or "").strip().lower()
+            if pr_action in {"closed", "reopened"}:
+                try:
+                    pr_obj = payload.get("pull_request")
+                    pr_map = pr_obj if isinstance(pr_obj, Mapping) else {}
+                    if pr_action == "closed":
+                        new_state = "merged" if pr_map.get("merged") is True else "closed"
+                    else:
+                        new_state = "open"
+                    raw_title = pr_map.get("title")
+                    title_val = (
+                        raw_title.strip()
+                        if isinstance(raw_title, str) and raw_title.strip()
+                        else None
+                    )
+                    head_map = (
+                        pr_map.get("head") if isinstance(pr_map.get("head"), Mapping) else {}
+                    )
+                    raw_sha = head_map.get("sha")
+                    sha_val = (
+                        raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+                    )
+                    RepoIndex(queue_store).update_pr_state(
+                        decision.repo_full_name,
+                        decision.pr_number,
+                        state=new_state,
+                        title=title_val,
+                        head_sha=sha_val,
+                    )
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "Failed to update %s PR state in repo index: %s",
+                        pr_action,
+                        type(exc).__name__,
+                    )
 
         if decision.action != "trigger_review":
             return (int(HTTPStatus.OK), response)
