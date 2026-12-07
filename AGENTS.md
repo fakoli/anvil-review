@@ -8,11 +8,13 @@
 - **Direct ToS-compliant CLI invocation & OpenShell confinement:** Shell out directly to installed first-party CLIs (`claude`, `codex`, `agy`, `pi`) in strict read-only modes via stdin prompts and allowlisted subprocess environments (`build_sanitized_env` / `LocalExecutor`). Never bypass authentication, scrape private UIs, or bind non-IP loopback hostnames (always use `127.0.0.1`). When `sandbox_backend="openshell"`, stage clean `git archive` snapshots (without `.git`), fail closed if OpenShell preflight fails (never fall back to local execution), and refuse protected sandbox names. In `serve`, external fork PRs require `openshell` unless `--allow-unsandboxed-forks` is explicitly set.
 - **Blind separation of duties & untrusted repo data:** Stage 2 specialists and the Stage 3 judge inspect the repository and diff cold without PR title, PR body (`pr_body` is excluded from all stage prompts), or commit rationale. Load `.anvil-review.toml`, workflow filenames, and `AGENTS.md`/`CONTRIBUTING.md` policy prose exclusively from `base_sha` via `git` (`policy.py`) and keep untrusted prose wrapped in `<untrusted_repo_policy source="base_sha" ...>` delimiters.
 - **Public-safe hygiene:** Zero personal home paths, private hostnames, tailnet addresses, or literal credentials in tracked files or Case Files. Always use `127.0.0.1` for local loopback URLs and synthetic domains (`example.test`, `reviews.example.test`) for examples. Keep library modules return-value driven (`cli.py` handles terminal and JSON printing), and pass persisted/logged strings through `redact.py`.
-- **Verification:** Run both offline test modes after edits, plus CLI help checks when touching CLI surfaces:
+- **Contracts, research traceability & frozen baseline parity:** Keep `docs/contracts.md` in sync whenever adding or changing fail-closed invariants, schemas, or security boundaries, and cite newly adopted code-review papers/studies in `docs/research-and-references.md` with module traceability. Use `--baseline-receipt benchmarks/v1-ablation-receipt.json` (or `benchmarks/opus-baseline-matrix.example.toml`) to benchmark challengers against the frozen Claude Opus 5.5 `v2.1` baseline without re-running Opus.
+- **Verification:** Always pass `--no-project` with `uv run` in this stdlib-only repo (to avoid creating stray `.venv/` or `uv.lock` files). Run both offline test modes, deterministic receipt validation, and CLI help checks after edits:
   ```bash
   PYTHONPATH=src uv run --no-project --with pytest pytest -q
   PYTHONPATH=src uv run --no-project --with pytest --with 'cryptography>=42' pytest -q
   PYTHONPATH=src python3 -m anvil_review --help
+  PYTHONPATH=src python3 -m anvil_review validate --manifest benchmarks/corpus.json --eval-receipt benchmarks/v1-ablation-receipt.json --json
   ```
 
 ## Module Map (`src/anvil_review/`)
