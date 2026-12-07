@@ -678,7 +678,7 @@ def _parse_sandbox_state(stdout: str) -> str | None:
 
 @dataclass(slots=True)
 class _SharedRoundSession:
-    """Mutable per-round shared read-only OpenShell sandbox state."""
+    """Mutable per-round shared OpenShell sandbox state."""
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     init_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1331,7 +1331,7 @@ class OpenShellExecutor(SandboxExecutor):
         head_sha: str | None = None,
         cancel_token: Any = None,
     ) -> SandboxReceipt | None:
-        """Preflight OpenShell and open a shared per-round read-only sandbox session."""
+        """Preflight OpenShell and open a shared per-round sandbox session."""
         with self._lock:
             if self._session is not None and not self._session.closed:
                 raise SandboxError(

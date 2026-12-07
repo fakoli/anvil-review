@@ -2398,6 +2398,46 @@ def test_shared_openshell_pipeline_cancel_and_failed_teardown_custody(
     assert res_bad_custody["summary"]["recommendation"] == "Comment"
     assert any("custody" in n.lower() for n in res_bad_custody["notes"])
 
+    # 3. Non-cancel stage failure must NOT mark shared sandbox teardown as cancelled (exit_code=130).
+    def _non_cancel_fail_runner(
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[int, str, str]:
+        del cwd, stdin_text, timeout_s
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        if op == ("sandbox", "exec"):
+            return (1, "", "model error")
+        if op == ("sandbox", "get"):
+            return (1, "", "sandbox not found")
+        return (0, "", "")
+
+    res_fail = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-shared-noncancel-fail",
+        harness_name="claude",
+        model="claude-opus-5-5",
+        tier="light",
+        executor=OpenShellExecutor(
+            SandboxConfig(backend="openshell"),
+            which=lambda b: f"/usr/bin/{b}",
+            runner=_non_cancel_fail_runner,
+        ),
+        harness_instances={"claude": claude},
+    )
+    assert res_fail["status"] == "failed"
+    assert res_fail["sandbox_receipt"]["custody_verified"] is True
+    assert res_fail["sandbox_receipt"]["teardown_status"] == "deleted"
+    assert all(
+        st_rec["cancelled"] is False and st_rec["exit_code"] == 1
+        for st_rec in res_fail["sandbox_receipt"]["stages"].values()
+    )
+
 
 def test_local_concurrency_preset_serialization_and_warning(tmp_path: Path) -> None:
     from anvil_review.pipeline import resolve_concurrency_settings

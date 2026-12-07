@@ -225,12 +225,6 @@ class CandidateSpec:
                 f"Candidate {self.name!r} timeout_s must be > 0, got {self.timeout_s!r}"
             )
         explicit_workers = self.max_workers is not None
-        if explicit_workers and (
-            not _is_strict_int(self.max_workers) or self.max_workers <= 0  # type: ignore[operator]
-        ):
-            raise CompareConfigError(
-                f"Candidate {self.name!r} max_workers must be > 0, got {self.max_workers!r}"
-            )
         if (
             not isinstance(self.sandbox_backend, str)
             or self.sandbox_backend.strip().lower() not in _VALID_SANDBOX_BACKENDS
@@ -244,7 +238,7 @@ class CandidateSpec:
         specialist_stages = (
             self.stages
             if self.stages is not None
-            else TIER_SPECIALISTS.get(self.tier, ())
+            else TIER_SPECIALISTS.get(self.tier, TIER_SPECIALISTS["standard"])
         )
         try:
             resolved_workers, resolved_preset, concurrency_warning = (

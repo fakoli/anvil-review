@@ -81,7 +81,7 @@ Key fields:
 - Optional `baseline_receipt` and `baseline_profile` (to load an immutable measured receipt as `baseline` instead of re-running it)
 - `[thresholds]`: `min_precision_pct`, `min_recall_pct`, `max_clean_fpr_pct`, `max_p50_latency_s`, `max_failed_cases`, `require_no_degraded`
 - `[judge]`: optional `adjudicate`, `harness`, `model`, `effort` (enforces non-self judging against every evaluated candidate)
-- `[[candidates]]`: `name`, `harness`, `model`, `effort`, `tier` (diff mode), `profile` (corpus mode), `max_workers`, `timeout_s`, `sandbox_backend`, optional `stage_harnesses`, `stage_models`, `stage_efforts`, `notes`
+- `[[candidates]]`: `name`, `harness`, `model`, `effort`, `tier` (diff mode), `profile` (corpus mode), `max_workers`, `concurrency_preset` (`"auto"`, `"local-serialized"`, `"parallel"`), `timeout_s`, `sandbox_backend`, optional `stage_harnesses`, `stage_models`, `stage_efforts`, `notes`
 
 ---
 

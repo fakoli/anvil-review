@@ -1289,9 +1289,7 @@ def _build_sandbox_receipt_summary(
         "sandboxes": sandboxes,
         "stages": ordered_stages,
     }
-    if session_receipt is not None and (
-        session_receipt.sandbox_name is not None or backend == "openshell"
-    ):
+    if session_receipt is not None and session_receipt.sandbox_name is not None:
         summary["shared_sandbox"] = True
         summary["sandbox_setup_s"] = session_receipt.sandbox_setup_s
         summary["sandbox_teardown_s"] = session_receipt.sandbox_teardown_s
@@ -1610,6 +1608,7 @@ def run_review_pipeline(
                 cmd_executor=cmd_exec,
             )
 
+        executor_prepared = False
         try:
             if _is_cancelled(cancel_event):
                 _trigger_executor_cancel()
@@ -1628,6 +1627,7 @@ def run_review_pipeline(
                         )
                         for st in planned_stages
                     )
+                    executor_prepared = True
                     if uses_active_executor:
                         prep_receipt = active_executor.prepare(
                             cwd=repo_path,
@@ -1654,6 +1654,7 @@ def run_review_pipeline(
                 else:
                     prepare_fn = getattr(active_executor, "prepare", None)
                     if callable(prepare_fn):
+                        executor_prepared = True
                         prepare_fn()
 
             # Stage 1: Explorer / Incremental Amendment
@@ -1970,7 +1971,7 @@ def run_review_pipeline(
             _trigger_executor_cancel()
             raise
         finally:
-            if _is_cancelled(cancel_event) or unexpected_exc or status == "failed":
+            if _is_cancelled(cancel_event) or unexpected_exc:
                 _trigger_executor_cancel()
             cleanup_fn = getattr(active_executor, "cleanup", None)
             if not callable(cleanup_fn):
@@ -1978,7 +1979,7 @@ def run_review_pipeline(
             if callable(cleanup_fn):
                 try:
                     cleanup_res = cleanup_fn()
-                    if isinstance(cleanup_res, SandboxReceipt):
+                    if executor_prepared and isinstance(cleanup_res, SandboxReceipt):
                         session_cleanup_receipt = cleanup_res
                         _reconcile_shared_sandbox_receipts(
                             stage_receipts,
@@ -1988,6 +1989,8 @@ def run_review_pipeline(
                 except Exception as clean_exc:
                     cleanup_failed = True
                     notes.append(f"Sandbox cleanup failed: {clean_exc}")
+            if status == "failed" and not (_is_cancelled(cancel_event) or unexpected_exc):
+                _trigger_executor_cancel()
 
         sandbox_receipt_summary = _build_sandbox_receipt_summary(
             effective_sandbox_backend,

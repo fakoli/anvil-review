@@ -806,3 +806,16 @@ def test_local_concurrency_preset_auto_serialization_and_warnings_in_compare(
     assert by_name["pi-warn"]["warnings"] == warn_local.warnings
     assert by_name["cloud-base"]["warnings"] == []
 
+    # 5. tier="auto" local-endpoint candidate resolves standard specialists and auto-serializes.
+    auto_tier_local = parse_candidate_spec(
+        "name=pi-auto-tier,harness=pi,model=anvil/llm.primary,tier=auto"
+    )
+    assert auto_tier_local.max_workers == 1
+    assert auto_tier_local.concurrency_preset == "auto"
+    assert auto_tier_local.warnings == []
+
+    with pytest.raises(CompareConfigError, match="max_workers"):
+        CandidateSpec(name="bad-workers", harness="pi", model="anvil/llm.primary", max_workers=0)
+    with pytest.raises(CompareConfigError, match="max_workers"):
+        CandidateSpec(name="bool-workers", harness="pi", model="anvil/llm.primary", max_workers=True)  # type: ignore[arg-type]
+
