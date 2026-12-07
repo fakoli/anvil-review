@@ -1,0 +1,31 @@
+# Public-safe OpenShell 0.1.6 L7 provider profile for Claude Code subscription auth.
+# Generate the host token with `claude setup-token` and store it only on the
+# OpenShell gateway (`openshell provider create`), never inside sandbox env vars
+# or bind-mounted `~/.claude` files.
+id: anvil-review-claude-sub
+resource_version: 1
+display_name: Anvil Review Claude Subscription
+description: Gateway-owned L7 proxy profile for Claude Code subscription auth via claude setup-token
+category: inference
+credentials:
+  - name: CLAUDE_CODE_OAUTH_TOKEN
+    description: Claude Code subscription OAuth token generated on the operator host via claude setup-token
+    env_vars:
+      - CLAUDE_CODE_OAUTH_TOKEN
+    required: true
+    auth_style: bearer
+    header_name: authorization
+    query_param: ""
+endpoints:
+  - host: api.anthropic.com
+    port: 443
+    protocol: rest
+    allow_uninspected_credentials: false
+    access: read-write
+    enforcement: enforce
+binaries:
+  - /usr/local/bin/claude
+inference_capable: true
+discovery:
+  credentials:
+    - CLAUDE_CODE_OAUTH_TOKEN

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -76,6 +78,11 @@ def test_sandbox_config_validation_and_factory() -> None:
         SandboxConfig(backend="openshell", template="review-base", cpu="2")
     with pytest.raises(SandboxError, match="cannot combine 'template'"):
         SandboxConfig(backend="openshell", template="review-base", memory="4Gi")
+    for bad_protected in ("default", b"default"):
+        with pytest.raises(SandboxError, match="not str/bytes"):
+            SandboxConfig(backend="openshell", protected_sandboxes=bad_protected)  # type: ignore[arg-type]
+    with pytest.raises(SandboxError, match="non-empty strings"):
+        SandboxConfig(backend="openshell", protected_sandboxes=("",))
 
     assert isinstance(create_executor(SandboxConfig(backend="local")), LocalExecutor)
     assert isinstance(create_executor(SandboxConfig(backend="openshell")), OpenShellExecutor)
@@ -444,14 +451,15 @@ def test_openshell_stages_clean_git_archive_and_preserves_confinement_flags(
 
     template_cmd = OpenShellExecutor(
         SandboxConfig(backend="openshell", template="review-base")
-    ).build_create_command("anvil-rev-1234567890ab")
+    ).build_create_command("anvil-rev-12345678")
     assert "--detach" in template_cmd
     assert template_cmd[template_cmd.index("--template") + 1] == "review-base"
 
     upload_cmd = cmds[2]
     assert upload_cmd[:4] == ["openshell", "sandbox", "upload", "--no-git-ignore"]
     assert upload_cmd[-3] == receipt.sandbox_name
-    assert upload_cmd[-1] == "/workspace"
+    assert Path(upload_cmd[-2]).name == "workspace"
+    assert upload_cmd[-1] == "/"
 
     exec_entry = recorded[3]
     exec_cmd = exec_entry["cmd"]
@@ -757,3 +765,270 @@ def test_openshell_non_git_cwd_fails_closed(tmp_path: Path) -> None:
     )
     with pytest.raises(SandboxError, match="git archive"):
         executor.execute(["echo", "hi"], cwd=not_a_repo)
+
+
+def test_openshell_from_image_validation_commands_and_json_custody(
+    tmp_path: Path,
+) -> None:
+    cfg = SandboxConfig(
+        backend="openshell",
+        from_image=" python:3.13-slim ",
+        cpu="1",
+        memory="512Mi",
+    )
+    assert cfg.from_image == "python:3.13-slim"
+    assert SandboxConfig(backend="openshell").workspace_dir == "/sandbox/workspace"
+
+    with pytest.raises(SandboxError, match="cannot combine 'template' and 'from_image'"):
+        SandboxConfig(backend="openshell", template="review-base", from_image="python:3.13-slim")
+    for bad in ("", "   ", "-evil", "bad image", "bad\nimage"):
+        with pytest.raises(SandboxError):
+            SandboxConfig(backend="openshell", from_image=bad)
+    for bad_ws in ("/", "/sandbox/../etc", "/sandbox\\bad", "/sandbox/.git", "/sandbox\n/bad"):
+        with pytest.raises(SandboxError):
+            SandboxConfig(backend="openshell", workspace_dir=bad_ws)
+
+    # Reject flag/whitespace/control-char injection in sibling SandboxConfig fields
+    for bad_cfg_kwargs in (
+        {"gateway": "-evil"},
+        {"gateway": "gw bad"},
+        {"cpu": "1 2"},
+        {"memory": "--bad"},
+        {"providers": ("-p",)},
+        {"providers": ("bad provider",)},
+        {"providers": (None,)},
+        {"providers": ("",)},
+        {"providers": "anthropic"},
+        {"policy_path": "-evil"},
+        {"policy_path": "/tmp/bad\npolicy.yaml"},
+    ):
+        with pytest.raises(SandboxError):
+            SandboxConfig(backend="openshell", **bad_cfg_kwargs)
+
+    # Trailing newline or >19 char names rejected
+    with pytest.raises(SandboxError, match="Invalid disposable sandbox name"):
+        OpenShellExecutor(cfg, sandbox_name="anvil-rev-12345678\n")
+
+    with pytest.raises(SandboxError, match="teardown_max_polls"):
+        OpenShellExecutor(cfg, teardown_max_polls=0)
+    with pytest.raises(SandboxError, match="teardown_poll_interval_s"):
+        OpenShellExecutor(cfg, teardown_poll_interval_s=-0.1)
+
+    executor_cfg = OpenShellExecutor(cfg)
+    assert executor_cfg.build_upload_command("anvil-rev-12345678", Path("/tmp/workspace"))[-1] == "/sandbox"
+    default_exec_cmd = executor_cfg.build_exec_command("anvil-rev-12345678", ["echo", "ok"], timeout_s=30)
+    assert default_exec_cmd[default_exec_cmd.index("--workdir") + 1] == "/sandbox/workspace"
+
+    allocated = executor_cfg._allocate_sandbox_name()
+    assert len(allocated) <= 19
+    assert re.fullmatch(r"anvil-rev-[0-9a-f]{8}", allocated)
+
+    with pytest.raises(SandboxError, match="Invalid disposable sandbox name"):
+        OpenShellExecutor(cfg, sandbox_name="anvil-rev-1234567890ab")
+
+    from_cmd = executor_cfg.build_create_command("anvil-rev-12345678")
+    assert "--from" in from_cmd
+    assert from_cmd[from_cmd.index("--from") + 1] == "python:3.13-slim"
+    assert "--template" not in from_cmd
+    assert from_cmd[from_cmd.index("--cpu") + 1] == "1"
+    assert from_cmd[from_cmd.index("--memory") + 1] == "512Mi"
+
+    for protected in ("default", "main", "prod", "custom-durable-box", "my-custom"):
+        with pytest.raises(SandboxError, match="protected"):
+            OpenShellExecutor(
+                SandboxConfig(
+                    backend="openshell",
+                    protected_sandboxes=("default", "main", "prod", "custom-durable-box", "my-custom"),
+                ),
+                sandbox_name=protected,
+            )
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    # Staging into workspace_dir="/sandbox/workspace.tar" must not collide with workspace.tar
+    tar_name_rec = OpenShellExecutor(
+        SandboxConfig(backend="openshell", workspace_dir="/sandbox/workspace.tar"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=lambda cmd, **_kw: (
+            (0, '{"status":"connected"}', "")
+            if cmd[1] == "status"
+            else ((1, "", "sandbox not found") if cmd[1:3] == ["sandbox", "get"] else (0, "", ""))
+        ),
+    ).execute(["echo", "ok"], cwd=repo)
+    assert tar_name_rec.exit_code == 0
+    assert tar_name_rec.custody_verified is True
+
+    cases: list[tuple[tuple[int, str, str], bool, str]] = [
+        (
+            (
+                1,
+                "",
+                'Error:   × code: \'Some requested entity was not found\', message: "sandbox not found"\n',
+            ),
+            True,
+            "deleted",
+        ),
+        ((0, '{"name": "anvil-rev-x", "phase": "Ready"}', ""), False, "teardown_failed"),
+        ((0, '{"name": "anvil-rev-x", "phase": "Stopped"}', ""), True, "stopped"),
+        ((0, '{"status": {"phase": "Stopped"}}', ""), True, "stopped"),
+        ((0, '{"sandbox": {"status": {"phase": "Stopped"}}}', ""), True, "stopped"),
+        ((0, "{broken", ""), False, "teardown_failed"),
+        ((0, "{}", ""), False, "teardown_failed"),
+        ((0, "[]", ""), False, "teardown_failed"),
+        ((1, "", "gateway unreachable"), False, "teardown_failed"),
+    ]
+    for get_reply, expected_custody, expected_status in cases:
+        def _runner(cmd: list[str], *, _reply: tuple[int, str, str] = get_reply, **_kw: Any) -> tuple[int, str, str]:
+            if cmd[1] == "status":
+                return (0, '{"status":"connected"}', "")
+            if cmd[1:3] == ["sandbox", "get"]:
+                return _reply
+            return (0, "", "")
+
+        rec = OpenShellExecutor(
+            SandboxConfig(backend="openshell", from_image="python:3.13-slim"),
+            which=lambda b: f"/usr/bin/{b}",
+            runner=_runner,
+            teardown_max_polls=1,
+            teardown_poll_interval_s=0.0,
+        ).execute(["echo", "ok"], cwd=repo)
+        assert rec.custody_verified is expected_custody
+        assert rec.teardown_status == expected_status
+
+    # Transient teardown polling: terminating -> deleting -> not found succeeds on poll 3
+    transient_replies = [
+        (0, '{"phase": "Terminating"}', ""),
+        (0, '{"phase": "Deleting"}', ""),
+        (1, "", 'Error: message: "sandbox not found"'),
+    ]
+    transient_gets = 0
+
+    def _transient_ok_runner(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal transient_gets
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        if cmd[1:3] == ["sandbox", "get"]:
+            reply = transient_replies[transient_gets]
+            transient_gets += 1
+            return reply
+        return (0, "", "")
+
+    rec_transient_ok = OpenShellExecutor(
+        SandboxConfig(backend="openshell", from_image="python:3.13-slim"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=_transient_ok_runner,
+        teardown_max_polls=3,
+        teardown_poll_interval_s=0.0,
+    ).execute(["echo", "ok"], cwd=repo)
+    assert transient_gets == 3
+    assert rec_transient_ok.custody_verified is True
+    assert rec_transient_ok.teardown_status == "deleted"
+
+    # Exhausting transient polls (stopping x3) fails closed with teardown_failed
+    exhaust_gets = 0
+
+    def _transient_exhaust_runner(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal exhaust_gets
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        if cmd[1:3] == ["sandbox", "get"]:
+            exhaust_gets += 1
+            return (0, '{"phase": "Stopping"}', "")
+        return (0, "", "")
+
+    rec_transient_fail = OpenShellExecutor(
+        SandboxConfig(backend="openshell", from_image="python:3.13-slim"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=_transient_exhaust_runner,
+        teardown_max_polls=3,
+        teardown_poll_interval_s=0.0,
+    ).execute(["echo", "ok"], cwd=repo)
+    assert exhaust_gets == 3
+    assert rec_transient_fail.custody_verified is False
+    assert rec_transient_fail.teardown_status == "teardown_failed"
+
+
+def test_openshell_codex_provider_policy_and_env_secret_guard(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    policy_path = repo_root / "examples" / "openshell" / "review-policy.yaml"
+    executor = OpenShellExecutor(
+        SandboxConfig(
+            backend="openshell",
+            policy_path=str(policy_path),
+            providers=("codex-review",),
+        ),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=lambda cmd, **_kw: (_ for _ in ()).throw(
+            AssertionError(f"unexpected subprocess call: {cmd!r}")
+        ),
+    )
+    create_cmd = executor.build_create_command("anvil-rev-codex01")
+    assert create_cmd[create_cmd.index("--policy") + 1] == str(policy_path)
+    assert create_cmd[create_cmd.index("--provider") + 1] == "codex-review"
+    assert "--no-auto-providers" in create_cmd
+
+    for forbidden_key in ("CODEX_REFRESH_TOKEN", "CODEX_ACCESS_TOKEN"):
+        with pytest.raises(SandboxError, match=forbidden_key):
+            executor.execute(["echo", "ok"], cwd=tmp_path, env={forbidden_key: "dummy"})
+
+
+@pytest.mark.skipif(
+    os.environ.get("ANVIL_REVIEW_LIVE_OPENSHELL") != "1",
+    reason="Set ANVIL_REVIEW_LIVE_OPENSHELL=1 to run live OpenShell 0.1.6 smoke test",
+)
+def test_openshell_live_lifecycle_smoke(tmp_path: Path) -> None:
+    repo = tmp_path / "live-repo"
+    _init_git_repo(repo)
+
+    tpl = os.environ.get("ANVIL_REVIEW_OPENSHELL_TEMPLATE", "").strip()
+    from_img = os.environ.get("ANVIL_REVIEW_OPENSHELL_FROM", "").strip() or "python:3.13-slim"
+    gateway = os.environ.get("ANVIL_REVIEW_OPENSHELL_GATEWAY", "").strip() or None
+    cfg = SandboxConfig(
+        backend="openshell",
+        gateway=gateway,
+        template=tpl or None,
+        from_image=None if tpl else from_img,
+    )
+    executor = OpenShellExecutor(cfg)
+
+    payload_text = ("0123456789abcdef" * 64 + "\n") * 1025  # > 1 MiB
+    expected_sha256 = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
+    assert len(payload_text.encode("utf-8")) >= 1_048_576
+
+    probe_py = (
+        "import hashlib, json, os, pathlib, sys; "
+        "data = sys.stdin.read().encode('utf-8'); "
+        "cwd = pathlib.Path.cwd(); "
+        "print(json.dumps({"
+        "'cwd': str(cwd), "
+        "'stdin_bytes': len(data), "
+        "'stdin_sha256': hashlib.sha256(data).hexdigest(), "
+        "'has_git': (cwd / '.git').exists(), "
+        "'has_env': (cwd / '.env').exists(), "
+        "'has_dirty': (cwd / 'dirty.txt').exists(), "
+        "'app_py': (cwd / 'app.py').read_text(encoding='utf-8') if (cwd / 'app.py').exists() else None"
+        "}))"
+    )
+    receipt = executor.execute(
+        ["python3", "-c", probe_py],
+        cwd=repo,
+        stdin_text=payload_text,
+        timeout_s=120,
+    )
+
+    assert receipt.exit_code == 0, receipt.stderr
+    assert receipt.sandbox_name is not None and receipt.sandbox_name.startswith("anvil-rev-")
+    assert receipt.custody_verified is True
+    assert receipt.teardown_status == "deleted"
+    assert receipt.staged_archive_sha256 is not None and len(receipt.staged_archive_sha256) == 64
+
+    probe_out = json.loads(receipt.stdout)
+    assert probe_out["cwd"] == "/sandbox/workspace"
+    assert probe_out["stdin_bytes"] >= 1_048_576
+    assert probe_out["stdin_sha256"] == expected_sha256
+    assert probe_out["has_git"] is False
+    assert probe_out["has_env"] is False
+    assert probe_out["has_dirty"] is False
+    assert probe_out["app_py"] == "VALUE = 2\n"
+

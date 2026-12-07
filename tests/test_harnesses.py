@@ -204,6 +204,7 @@ def test_codex_command_hardened_and_run_tempfiles_and_executor(
     )
     assert cmd[:4] == ["codex", "exec", "--sandbox", "read-only"]
     assert "--ephemeral" in cmd
+    assert "--skip-git-repo-check" not in cmd
     assert "--ignore-rules" in cmd
     assert "project_doc_max_bytes=0" in cmd
     assert "features.hooks=false" in cmd
@@ -272,6 +273,34 @@ def test_codex_command_hardened_and_run_tempfiles_and_executor(
     assert not seen_local["out"].exists()
     assert seen_local["schema"] == existing_schema
     assert existing_schema.exists()
+
+    # OpenShell container_cwd and skip_git_repo_check override -C while keeping host cwd for staging
+    captured_os: dict[str, object] = {}
+
+    def fake_os_exec(
+        exec_cmd: list[str],
+        stdin_text: str | None,
+        cwd: Path,
+        timeout_s: int,
+        env: dict[str, str],
+    ) -> tuple[int, str, str]:
+        captured_os["cmd"] = exec_cmd
+        captured_os["cwd"] = cwd
+        return 0, "ok", ""
+
+    os_res = CodexHarness().run(
+        prompt="diff",
+        system_prompt="role",
+        cwd=tmp_path,
+        executor=fake_os_exec,
+        container_cwd="/sandbox/workspace",
+        skip_git_repo_check=True,
+    )
+    assert os_res.exit_code == 0
+    os_cmd = list(captured_os["cmd"])  # type: ignore[arg-type]
+    assert "--skip-git-repo-check" in os_cmd
+    assert os_cmd[os_cmd.index("-C") + 1] == "/sandbox/workspace"
+    assert captured_os["cwd"] == tmp_path.resolve()
 
 
 def test_agy_uses_real_stream_json_wire_format(

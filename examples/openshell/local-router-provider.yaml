@@ -1,0 +1,47 @@
+# Public-safe OpenShell 0.1.6 L7 provider profile for Pi targeting a local or
+# Anvil Serving OpenAI-compatible inference router (zero third-party cloud API keys).
+#
+# Security notes:
+# - Only keep the active endpoint matching your topology enabled below:
+#   * Use `router.example.test:443` when reaching an HTTPS gateway/tailnet router.
+#   * For a router listening on the OpenShell gateway host itself, switch the
+#     endpoint to `127.0.0.1:30000` (OpenShell resolves `127.0.0.1` in the
+#     gateway's loopback namespace, not inside the untrusted sandbox).
+# - `/usr/local/bin/node` is listed alongside `/usr/local/bin/pi` only because Pi
+#   runs as a Node.js CLI; do not use this profile to run untrusted repo code.
+id: anvil-review-local-router
+resource_version: 1
+display_name: Anvil Review Local Inference Router
+description: Gateway-owned L7 proxy profile for Pi targeting a local or Anvil Serving OpenAI-compatible router
+category: inference
+credentials:
+  - name: ANVIL_ROUTER_TOKEN
+    description: Optional operator router bearer token for a local Anvil Serving gateway (zero cloud API keys)
+    env_vars:
+      - ANVIL_ROUTER_TOKEN
+    required: false
+    auth_style: bearer
+    header_name: authorization
+    query_param: ""
+endpoints:
+  - host: router.example.test
+    port: 443
+    protocol: rest
+    allow_uninspected_credentials: false
+    access: read-write
+    enforcement: enforce
+  # Alternative same-host OpenShell gateway loopback endpoint (enable instead of
+  # `router.example.test` above when running a local router on the gateway):
+  # - host: 127.0.0.1
+  #   port: 30000
+  #   protocol: rest
+  #   allow_uninspected_credentials: false
+  #   access: read-write
+  #   enforcement: enforce
+binaries:
+  - /usr/local/bin/pi
+  - /usr/local/bin/node
+inference_capable: true
+discovery:
+  credentials:
+    - ANVIL_ROUTER_TOKEN

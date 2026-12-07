@@ -1,0 +1,32 @@
+# Public-safe OpenShell 0.1.6 default-deny review policy for anvil-review.
+# Keep network_policies empty ({}) for default-deny egress; attach inference
+# access strictly via `--openshell-provider <name>` so OpenShell composes
+# provider-scoped L7 endpoints (with allow_uninspected_credentials: false)
+# without widening host filesystem or network access.
+#
+# `/sandbox` is in read_write because `openshell sandbox upload` extracts the
+# staged git archive into `/sandbox/workspace` under Landlock. Each sandbox is
+# disposable per stage (no `.git`, no host credential mounts) and destroyed on
+# teardown, while system binaries and config remain read-only.
+#
+# Set landlock.compatibility to `hard_requirement` in production when all target
+# hosts enforce Linux Landlock.
+version: 1
+filesystem_policy:
+  include_workdir: false
+  read_only:
+    - /app
+    - /bin
+    - /usr
+    - /lib
+    - /lib64
+    - /etc
+    - /proc
+    - /dev/urandom
+  read_write:
+    - /sandbox
+    - /tmp
+    - /dev/null
+landlock:
+  compatibility: best_effort
+network_policies: {}

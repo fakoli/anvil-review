@@ -55,6 +55,8 @@ Inspect available local CLI harnesses.
 
 Run adversarial review and render Case File.
 
+> Note: The `host` harness is reserved for `anvil-review run` and is not available in this release (exits `2`). On `run`, main-thread `SIGINT`/`SIGTERM` handlers forward cancellation for cooperative process-group or OpenShell teardown; the first `SIGINT` or `SIGTERM` restores its prior handler (so a second Ctrl-C unwinds via `KeyboardInterrupt` preserving `finally` cleanup, while a second `SIGTERM` with the default handler terminates immediately if OpenShell teardown hangs).
+
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--repo REPO` | *(required)* | Target git repository path. |
@@ -77,7 +79,8 @@ Run adversarial review and render Case File.
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
 | `--openshell-binary OPENSHELL_BINARY` | `"openshell"` | OpenShell CLI binary name or path. |
 | `--openshell-gateway OPENSHELL_GATEWAY` | `None` | Optional OpenShell gateway name. |
-| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template. |
+| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template (mutually exclusive with `--openshell-from`). |
+| `--openshell-from OPENSHELL_FROM` | `None` | Optional OpenShell sandbox container image reference or rootfs archive (`.tar`/`.tar.gz`/`.tgz`; mutually exclusive with `--openshell-template`). |
 | `--openshell-policy OPENSHELL_POLICY` | `None` | Optional OpenShell policy YAML/JSON file path. |
 | `--openshell-provider OPENSHELL_PROVIDER` | `[]` | OpenShell provider attachment (repeatable). |
 | `--openshell-cpu OPENSHELL_CPU` | `None` | Optional OpenShell CPU allocation. |
@@ -140,12 +143,13 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
 | `--openshell-binary OPENSHELL_BINARY` | `"openshell"` | OpenShell CLI binary name or path. |
 | `--openshell-gateway OPENSHELL_GATEWAY` | `None` | Optional OpenShell gateway name. |
-| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template. |
+| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template (mutually exclusive with `--openshell-from`). |
+| `--openshell-from OPENSHELL_FROM` | `None` | Optional OpenShell sandbox container image reference or rootfs archive (`.tar`/`.tar.gz`/`.tgz`; mutually exclusive with `--openshell-template`). |
 | `--openshell-policy OPENSHELL_POLICY` | `None` | Optional OpenShell policy YAML/JSON file path. |
 | `--openshell-provider OPENSHELL_PROVIDER` | `[]` | OpenShell provider attachment (repeatable). |
 | `--openshell-cpu OPENSHELL_CPU` | `None` | Optional OpenShell CPU allocation. |
 | `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
-| `--allow-unsandboxed-forks` | `False` | Allow reviewing external fork PRs without OpenShell isolation. |
+| `--allow-unsandboxed-reviews` | `False` | Allow running non-mock `serve` PR reviews without OpenShell isolation (all-`mock` configs are exempt; otherwise exits `2`). |
 | `--repos-dir REPOS_DIR` | `None` | Optional local bare/mirror repos root. |
 | `--repo-url-template TEMPLATE` | `None` | Optional git clone URL template (`{repo_full_name}`, `{owner}`, `{repo}`). |
 | `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
@@ -158,12 +162,12 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--api-base-url URL` | `"https://api.github.com"` | GitHub REST API base URL. |
 | `--check-name CHECK_NAME` | `"Anvil Review"` | GitHub Check Run name. |
 | `--max-inline-comments N` | `5` | Maximum inline review comments per round. |
-| `--check-config` | `False` | Validate configuration and exit without binding ports. |
+| `--check-config` | `False` | Validate configuration (OpenShell enforcement, `host` harness rejection, model pinning, and GitHub App credentials) and exit without binding ports (`2` on invalid config). |
 | `--json` | `False` | Emit JSON output. |
 
 ### `anvil-review eval`
 
-Run empirical corpus evaluation or stage ablation. See the [Evaluation guide](evaluation.md) for corpus format, metrics, and receipt structure.
+Run empirical corpus evaluation or stage ablation. See the [Evaluation guide](evaluation.md) for corpus format, metrics, and receipt structure. Passing `host` via `--harness`, `--stage-harness`, `--harness-model`, or `--judge-harness` exits `2`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -195,7 +199,7 @@ Run empirical corpus evaluation or stage ablation. See the [Evaluation guide](ev
 
 ### `anvil-review compare`
 
-Run a side-by-side bakeoff on either a single PR diff (`--repo` + `--base`) or a frozen corpus (`--manifest`). Writes `comparison.json`, `comparison.md`, `comparison.html`, and one Case File per candidate. See [Model Comparison](model-comparison.md) for workflows and promotion rules.
+Run a side-by-side bakeoff on either a single PR diff (`--repo` + `--base`) or a frozen corpus (`--manifest`). Writes `comparison.json`, `comparison.md`, `comparison.html`, and one Case File per candidate. See [Model Comparison](model-comparison.md) for workflows and promotion rules. Passing `host` in `--candidate` or `--judge-harness`/matrix `judge.harness` exits `2`.
 
 | Flag | Default | Description |
 | --- | --- | --- |

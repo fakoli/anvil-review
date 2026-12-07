@@ -59,6 +59,7 @@ from .github_publisher import GitHubReviewPublisher
 from .harnesses import (
     HarnessError,
     probe_harnesses,
+    reject_host_harness,
     validate_effort_name,
     validate_model_name,
     validate_stage_value_map,
@@ -235,6 +236,11 @@ def _add_openshell_flags(parser: argparse.ArgumentParser) -> None:
         help="Optional OpenShell sandbox template",
     )
     parser.add_argument(
+        "--openshell-from",
+        default=None,
+        help="Optional OpenShell sandbox image reference or rootfs archive (.tar/.tar.gz/.tgz)",
+    )
+    parser.add_argument(
         "--openshell-policy",
         default=None,
         help="Optional OpenShell policy YAML/JSON file path",
@@ -264,6 +270,7 @@ def _build_sandbox_config(args: argparse.Namespace) -> SandboxConfig:
             openshell_binary=args.openshell_binary,
             gateway=args.openshell_gateway,
             template=args.openshell_template,
+            from_image=args.openshell_from,
             policy_path=args.openshell_policy,
             providers=tuple(args.openshell_provider),
             cpu=args.openshell_cpu,
@@ -419,10 +426,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
     _add_openshell_flags(p_srv)
     p_srv.add_argument(
-        "--allow-unsandboxed-forks",
+        "--allow-unsandboxed-reviews",
         action="store_true",
         default=False,
-        help="Allow reviewing external fork PRs without OpenShell isolation",
+        help="Allow running non-mock serve PR reviews without OpenShell isolation (all-mock configs are exempt)",
     )
     p_srv.add_argument("--repos-dir", default=None, help="Optional local bare/mirror repos root")
     p_srv.add_argument(
@@ -643,6 +650,18 @@ def _format_harness_summary_line(name: str, info: dict[str, Any]) -> str:
 
 def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
     """Validate flags/env and build the non-blocking ``serve`` runtime bundle."""
+    overrides = _parse_stage_overrides(args.stage_harness)
+    cli_harness_models = _parse_kv_overrides(
+        getattr(args, "harness_model", ()),
+        flag_name="--harness-model",
+        spec_label="HARNESS=MODEL",
+    )
+    reject_host_harness(
+        args.harness,
+        stage_harnesses=overrides,
+        harness_models=cli_harness_models,
+    )
+
     webhook_secret = os.environ.get(args.webhook_secret_env, "")
     if not webhook_secret:
         raise ValueError(
@@ -676,7 +695,6 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
     raw_db_path = str(args.db_path)
     db_path: Path | str = ":memory:" if raw_db_path == ":memory:" else Path(raw_db_path).resolve()
 
-    overrides = _parse_stage_overrides(args.stage_harness)
     (
         model,
         effort,
@@ -708,7 +726,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         cases_dir=cases_dir,
         sandbox_backend=args.sandbox_backend,
         sandbox_config=sandbox_cfg,
-        allow_unsandboxed_forks=args.allow_unsandboxed_forks,
+        allow_unsandboxed_reviews=args.allow_unsandboxed_reviews,
         max_workers=args.max_workers,
         debounce_seconds=args.debounce_seconds,
         harness_name=args.harness,
@@ -746,6 +764,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
                 cases_root=cases_dir,
                 public_base_url=app_config.public_base_url,
                 check_name=args.check_name,
+                bot_mention=app_config.bot_mention,
                 max_inline_comments=args.max_inline_comments,
             )
         else:
@@ -783,7 +802,7 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "cases_dir": str(runtime.cases_dir),
         "db_path": str(runtime.store.db_path),
         "sandbox_backend": runtime.coordinator_config.sandbox_backend,
-        "allow_unsandboxed_forks": runtime.coordinator_config.allow_unsandboxed_forks,
+        "allow_unsandboxed_reviews": runtime.coordinator_config.allow_unsandboxed_reviews,
         "tier": runtime.coordinator_config.tier,
         "harness": runtime.coordinator_config.harness_name,
         "model": runtime.coordinator_config.model,
@@ -829,6 +848,12 @@ def run_serve_loop(
             installed_sigterm = True
 
         runtime.cases_dir.mkdir(parents=True, exist_ok=True)
+        runtime.coordinator.recover_interrupted(
+            should_stop=lambda: sigterm_received,
+        )
+        if sigterm_received:
+            active_stop.set()
+            return 0
         servers = create_app_servers(
             runtime.app_config,
             queue_store=runtime.store,
@@ -942,6 +967,16 @@ def _handle_run(args: argparse.Namespace) -> int:
         specialists = parsed_stages
 
     overrides = _parse_stage_overrides(args.stage_harness)
+    cli_harness_models = _parse_kv_overrides(
+        getattr(args, "harness_model", ()),
+        flag_name="--harness-model",
+        spec_label="HARNESS=MODEL",
+    )
+    reject_host_harness(
+        args.harness,
+        stage_harnesses=overrides,
+        harness_models=cli_harness_models,
+    )
     (
         model,
         effort,
@@ -953,29 +988,84 @@ def _handle_run(args: argparse.Namespace) -> int:
     sandbox_cfg = _build_sandbox_config(args)
     public_base_url = _validate_public_base_url(args.public_base_url)
 
-    result = run_review_pipeline(
-        repo=args.repo,
-        base_ref=args.base,
-        head_ref=args.head,
-        out_dir=args.out,
-        harness_name=args.harness,
-        stage_harnesses=overrides,
-        model=model,
-        effort=effort,
-        harness_models=harness_models or None,
-        stage_models=stage_models or None,
-        stage_efforts=stage_efforts or None,
-        allow_default_model=allow_default_model,
-        title=args.title,
-        timeout_s=args.timeout,
-        max_workers=args.max_workers,
-        specialists=specialists,
-        tier=args.tier,
-        sandbox_backend=args.sandbox_backend,
-        sandbox_config=sandbox_cfg,
-        include_language_hints=not args.no_language_hints,
-        strict_specialists=args.strict_specialists,
-    )
+    cancel_event = threading.Event()
+    prev_sigint: Any = None
+    prev_sigterm: Any = None
+    installed_sigint = False
+    installed_sigterm = False
+    try:
+        if threading.current_thread() is threading.main_thread():
+            handling_signal = False
+
+            def _handle_run_signal(signum: int, frame: Any) -> None:
+                nonlocal handling_signal
+                del frame
+                if signum == signal.SIGINT:
+                    signal.signal(
+                        signal.SIGINT,
+                        prev_sigint if prev_sigint is not None else signal.SIG_DFL,
+                    )
+                elif hasattr(signal, "SIGTERM") and signum == signal.SIGTERM:
+                    signal.signal(
+                        signal.SIGTERM,
+                        prev_sigterm if prev_sigterm is not None else signal.SIG_DFL,
+                    )
+                # Event.set() acquires a non-reentrant Lock; guard nested SIGINT/SIGTERM re-entry.
+                if handling_signal:
+                    return
+                handling_signal = True
+                try:
+                    cancel_event.set()
+                finally:
+                    handling_signal = False
+
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            if prev_sigint != signal.SIG_IGN:
+                signal.signal(signal.SIGINT, _handle_run_signal)
+                installed_sigint = True
+            if hasattr(signal, "SIGTERM"):
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                if prev_sigterm != signal.SIG_IGN:
+                    signal.signal(signal.SIGTERM, _handle_run_signal)
+                    installed_sigterm = True
+
+        result = run_review_pipeline(
+            repo=args.repo,
+            base_ref=args.base,
+            head_ref=args.head,
+            out_dir=args.out,
+            harness_name=args.harness,
+            stage_harnesses=overrides,
+            model=model,
+            effort=effort,
+            harness_models=harness_models or None,
+            stage_models=stage_models or None,
+            stage_efforts=stage_efforts or None,
+            allow_default_model=allow_default_model,
+            title=args.title,
+            timeout_s=args.timeout,
+            max_workers=args.max_workers,
+            specialists=specialists,
+            tier=args.tier,
+            sandbox_backend=args.sandbox_backend,
+            sandbox_config=sandbox_cfg,
+            cancel_event=cancel_event,
+            include_language_hints=not args.no_language_hints,
+            strict_specialists=args.strict_specialists,
+        )
+    finally:
+        try:
+            if installed_sigint:
+                signal.signal(
+                    signal.SIGINT,
+                    prev_sigint if prev_sigint is not None else signal.SIG_DFL,
+                )
+        finally:
+            if installed_sigterm:
+                signal.signal(
+                    signal.SIGTERM,
+                    prev_sigterm if prev_sigterm is not None else signal.SIG_DFL,
+                )
 
     if public_base_url is not None:
         out_path = Path(args.out).resolve()
@@ -1049,6 +1139,17 @@ def _handle_serve(args: argparse.Namespace) -> int:
 
 def _handle_eval(args: argparse.Namespace) -> int:
     overrides = _parse_stage_overrides(args.stage_harness)
+    cli_harness_models = _parse_kv_overrides(
+        getattr(args, "harness_model", ()),
+        flag_name="--harness-model",
+        spec_label="HARNESS=MODEL",
+    )
+    reject_host_harness(
+        args.harness,
+        args.judge_harness,
+        stage_harnesses=overrides,
+        harness_models=cli_harness_models,
+    )
     (
         model,
         effort,
@@ -1136,6 +1237,7 @@ def _handle_compare(args: argparse.Namespace) -> int:
         raise ValueError("compare requires exactly one of --repo or --manifest")
     if has_repo and not args.base:
         raise ValueError("compare with --repo requires --base")
+    reject_host_harness(args.judge_harness, exc_type=CompareConfigError)
 
     candidates = []
     baseline = args.baseline

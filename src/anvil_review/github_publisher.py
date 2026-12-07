@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import threading
 from typing import Any, Callable
@@ -26,7 +27,14 @@ from .verify import (
 
 
 VALID_CHECK_CONCLUSIONS: frozenset[str] = frozenset(
-    {"success", "action_required", "neutral", "failure"}
+    {"success", "action_required", "neutral", "failure", "cancelled"}
+)
+_TERMINAL_CLEANUP_HTTP_STATUSES: frozenset[int] = frozenset({404, 410, 422})
+
+_LOGGER = logging.getLogger(__name__)
+_INTERRUPTED_CHECK_TITLE = "Review interrupted"
+_INTERRUPTED_CHECK_SUMMARY_TEMPLATE = (
+    "Interrupted by a server restart. Comment `{bot_mention}` to re-run."
 )
 
 _MAX_CHECK_TITLE_CHARS = 255
@@ -417,6 +425,7 @@ class GitHubReviewPublisher:
         cases_root: str | Path | None = None,
         public_base_url: str | None = None,
         check_name: str = "Anvil Review",
+        bot_mention: str = "@anvil-review",
         max_inline_comments: int = DEFAULT_MAX_INLINE_COMMENTS,
         max_comment_pages: int = 10,
         default_installation_id: int | None = None,
@@ -428,6 +437,8 @@ class GitHubReviewPublisher:
         self._cases_root = Path(cases_root).resolve() if cases_root is not None else None
         self._public_base_url = _validate_http_url(public_base_url, is_base_url=True)
         self._check_name = check_name.strip() or "Anvil Review"
+        cleaned_mention = bot_mention.strip() if isinstance(bot_mention, str) else ""
+        self._bot_mention = redact_text(cleaned_mention) if cleaned_mention else "@anvil-review"
         if _is_strict_int(max_inline_comments) and max_inline_comments >= 0:
             self._max_inline_comments = int(max_inline_comments)
         else:
@@ -482,6 +493,34 @@ class GitHubReviewPublisher:
     def _clear_cached_check_run_id(self, cache_key: tuple[Any, ...]) -> None:
         with self._lock:
             self._check_runs.pop(cache_key, None)
+
+    def _persist_job_check_run_id(self, job_id: str | None, check_run_id: int) -> None:
+        cleaned_job_id = _non_empty_str(job_id)
+        if cleaned_job_id is None:
+            return
+        try:
+            self._queue_store.set_job_check_run_id(cleaned_job_id, check_run_id)
+        except Exception as exc:
+            _LOGGER.warning(
+                "Failed to persist check_run_id for job: %s",
+                redact_text(str(exc)),
+            )
+
+    def _load_persisted_check_run_id(self, job_id: str | None) -> int | None:
+        cleaned_job_id = _non_empty_str(job_id)
+        if cleaned_job_id is None:
+            return None
+        try:
+            persisted = self._queue_store.get_job_check_run_id(cleaned_job_id)
+        except Exception as exc:
+            _LOGGER.warning(
+                "Failed to read persisted check_run_id for job: %s",
+                redact_text(str(exc)),
+            )
+            return None
+        if _is_strict_int(persisted) and persisted > 0:
+            return persisted
+        return None
 
     def _resolve_details_url(self, details_url: str | None, case_id: str) -> str | None:
         explicit = _validate_http_url(details_url)
@@ -580,6 +619,8 @@ class GitHubReviewPublisher:
         key_lock = self._get_check_run_key_lock(cache_key)
         with key_lock:
             cached_id = self._get_cached_check_run_id(cache_key)
+            if cached_id is None and job_id:
+                cached_id = self._load_persisted_check_run_id(job_id)
             if cached_id is not None:
                 try:
                     resp = self._client.update_check_run(
@@ -595,10 +636,15 @@ class GitHubReviewPublisher:
                     )
                     resolved_id = (
                         int(resp["id"])
-                        if isinstance(resp, Mapping) and _is_strict_int(resp.get("id"))
+                        if (
+                            isinstance(resp, Mapping)
+                            and _is_strict_int(resp.get("id"))
+                            and int(resp["id"]) > 0
+                        )
                         else cached_id
                     )
                     self._cache_check_run_id(cache_key, resolved_id)
+                    self._persist_job_check_run_id(job_id, resolved_id)
                     return resolved_id
                 except GitHubAPIError as exc:
                     if exc.status_code != 404:
@@ -628,6 +674,7 @@ class GitHubReviewPublisher:
                 )
             new_id = int(created["id"])
             self._cache_check_run_id(cache_key, new_id)
+            self._persist_job_check_run_id(job_id, new_id)
             return new_id
 
     def _build_synthetic_case_and_round(
@@ -1256,3 +1303,217 @@ class GitHubReviewPublisher:
                 "error": redacted_error,
             }
         )
+
+    def on_interrupted(
+        self,
+        job: ReviewJob,
+    ) -> dict[str, Any]:
+        """Close orphaned Check Runs as ``cancelled`` after server restart.
+
+        Never raises: catches any API/lookup failure, logs a redacted warning,
+        and always returns a dictionary containing boolean ``cleanup_complete``.
+        """
+        try:
+            repo = _resolve_job_repo(job)
+            pr_number = _resolve_job_pr_number(job)
+            head_sha = _resolve_job_head_sha(job)
+            installation_id = _resolve_installation_id(
+                job, default_installation_id=self._default_installation_id
+            )
+            job_id = _non_empty_str(getattr(job, "job_id", None))
+            now_iso = _utc_now_iso(self._time_fn)
+            output = {
+                "title": _bound_text(redact_text(_INTERRUPTED_CHECK_TITLE), _MAX_CHECK_TITLE_CHARS),
+                "summary": _bound_text(
+                    redact_text(
+                        _INTERRUPTED_CHECK_SUMMARY_TEMPLATE.format(
+                            bot_mention=self._bot_mention
+                        )
+                    ),
+                    _MAX_CHECK_SUMMARY_CHARS,
+                ),
+            }
+
+            cache_key = self._check_run_cache_key(job_id, repo, pr_number, head_sha)
+            key_lock = self._get_check_run_key_lock(cache_key)
+            with key_lock:
+                raw_job_cr_id = getattr(job, "check_run_id", None)
+                persisted_id: int | None = (
+                    raw_job_cr_id
+                    if _is_strict_int(raw_job_cr_id) and raw_job_cr_id > 0
+                    else self._load_persisted_check_run_id(job_id)
+                )
+                if persisted_id is None and job_id is not None:
+                    persisted_id = self._get_cached_check_run_id(cache_key)
+
+                if persisted_id is not None:
+                    try:
+                        self._client.update_check_run(
+                            installation_id,
+                            repo,
+                            persisted_id,
+                            status="completed",
+                            conclusion="cancelled",
+                            external_id=job_id,
+                            output=output,
+                            completed_at=now_iso,
+                        )
+                        self._clear_cached_check_run_id(cache_key)
+                        return redact_data(
+                            {
+                                "status": "completed",
+                                "conclusion": "cancelled",
+                                "repo": repo,
+                                "pr_number": pr_number,
+                                "head_sha": head_sha,
+                                "closed_check_run_ids": [persisted_id],
+                                "failed_check_run_ids": [],
+                                "cleanup_complete": True,
+                                "source": "persisted",
+                            }
+                        )
+                    except GitHubAPIError as exc:
+                        if exc.status_code != 404:
+                            raise
+
+                own_app_id = self._client.numeric_app_id
+                runs = self._client.list_check_runs(
+                    installation_id,
+                    repo,
+                    head_sha,
+                    check_name=self._check_name,
+                    app_id=own_app_id,
+                    filter_mode="all",
+                )
+                matched_ids: list[int] = []
+                seen_ids: set[int] = set()
+                for run in runs:
+                    if not isinstance(run, Mapping):
+                        continue
+                    run_id = run.get("id")
+                    if not _is_strict_int(run_id) or run_id <= 0:
+                        continue
+                    if run_id in seen_ids:
+                        continue
+                    if str(run.get("status") or "").strip().lower() == "completed":
+                        continue
+                    run_name = _non_empty_str(run.get("name"))
+                    if run_name is not None and run_name != self._check_name:
+                        continue
+
+                    app_obj = run.get("app")
+                    run_app_id = app_obj.get("id") if isinstance(app_obj, Mapping) else None
+                    if own_app_id is not None and (
+                        not _is_strict_int(run_app_id) or run_app_id != own_app_id
+                    ):
+                        continue
+
+                    run_external_id = _non_empty_str(run.get("external_id"))
+                    if run_external_id is not None and run_external_id != job_id:
+                        continue
+                    if run_external_id is None and own_app_id is None:
+                        continue
+
+                    seen_ids.add(run_id)
+                    matched_ids.append(run_id)
+
+                closed_ids: list[int] = []
+                failed_ids: list[int] = []
+                terminal_failed_ids: list[int] = []
+                for run_id in matched_ids:
+                    try:
+                        self._client.update_check_run(
+                            installation_id,
+                            repo,
+                            run_id,
+                            status="completed",
+                            conclusion="cancelled",
+                            external_id=job_id,
+                            output=output,
+                            completed_at=now_iso,
+                        )
+                        closed_ids.append(run_id)
+                    except GitHubAPIError as exc:
+                        if exc.status_code in _TERMINAL_CLEANUP_HTTP_STATUSES:
+                            terminal_failed_ids.append(run_id)
+                            _LOGGER.warning(
+                                "Terminal failure closing orphaned Check Run %s: %s",
+                                run_id,
+                                redact_text(str(exc)),
+                            )
+                        else:
+                            failed_ids.append(run_id)
+                            _LOGGER.warning(
+                                "Failed to cancel orphaned Check Run %s: %s",
+                                run_id,
+                                redact_text(str(exc)),
+                            )
+                    except Exception as exc:
+                        failed_ids.append(run_id)
+                        _LOGGER.warning(
+                            "Failed to cancel orphaned Check Run %s: %s",
+                            run_id,
+                            redact_text(str(exc)),
+                        )
+                self._clear_cached_check_run_id(cache_key)
+                result_status = (
+                    "terminal_error"
+                    if (not closed_ids and not failed_ids and terminal_failed_ids)
+                    else "completed"
+                )
+                result_conclusion = None if result_status == "terminal_error" else "cancelled"
+                return redact_data(
+                    {
+                        "status": result_status,
+                        "conclusion": result_conclusion,
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "closed_check_run_ids": closed_ids,
+                        "failed_check_run_ids": failed_ids,
+                        "terminal_failed_check_run_ids": terminal_failed_ids,
+                        "cleanup_complete": len(failed_ids) == 0,
+                        "source": "fallback",
+                    }
+                )
+        except ValueError as exc:
+            redacted_err = redact_text(str(exc))
+            _LOGGER.warning(
+                "Failed to close interrupted Check Run (terminal): %s",
+                redacted_err,
+            )
+            return redact_data(
+                {
+                    "status": "terminal_error",
+                    "cleanup_complete": True,
+                    "error": redacted_err,
+                }
+            )
+        except GitHubAPIError as exc:
+            redacted_err = redact_text(str(exc))
+            terminal = exc.status_code in _TERMINAL_CLEANUP_HTTP_STATUSES
+            _LOGGER.warning(
+                "Failed to close interrupted Check Run%s: %s",
+                " (terminal)" if terminal else "",
+                redacted_err,
+            )
+            return redact_data(
+                {
+                    "status": "terminal_error" if terminal else "error",
+                    "cleanup_complete": terminal,
+                    "error": redacted_err,
+                }
+            )
+        except Exception as exc:
+            redacted_err = redact_text(str(exc))
+            _LOGGER.warning(
+                "Failed to close interrupted Check Run: %s",
+                redacted_err,
+            )
+            return redact_data(
+                {
+                    "status": "error",
+                    "cleanup_complete": False,
+                    "error": redacted_err,
+                }
+            )

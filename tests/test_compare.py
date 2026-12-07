@@ -25,7 +25,7 @@ from anvil_review.compare import (
     write_comparison_bundle,
 )
 from anvil_review.eval_harness import load_corpus_manifest
-from anvil_review.harnesses import MockHarness
+from anvil_review.harnesses import HOST_HARNESS_RUN_ONLY_ERROR, MockHarness
 from anvil_review.models import HarnessResult
 from anvil_review.validate import validate_comparison_receipt
 
@@ -588,4 +588,113 @@ def test_run_corpus_comparison_against_baseline_receipt(tmp_path: Path) -> None:
     write_comparison_bundle(receipt, json_path=comp_json)
     val = validate_comparison_receipt(comp_json, candidate="opus-frozen")
     assert val["ok"] is True
+
+
+def test_compare_rejects_host_harness_across_specs_matrices_and_judges(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha, head_sha = _init_sample_repo(tmp_path)
+    expected_msg = HOST_HARNESS_RUN_ONLY_ERROR
+
+    for kwargs in (
+        {"name": "c1", "harness": "host", "model": "m1"},
+        {"name": "c2", "harness": " HOST ", "model": "m1"},
+        {"name": "c3", "harness": "mock", "stage_harnesses": {"security": "host"}},
+        {"name": "c4", "harness": "mock", "harness_models": {" HOST ": "m1"}},
+    ):
+        with pytest.raises(CompareConfigError, match=expected_msg):
+            CandidateSpec(**kwargs)
+
+    for raw_spec in (
+        "name=s1,harness=host,model=m1",
+        "name=s2,harness=mock,stage_harness=verifier_judge:Host",
+        "name=s3,harness=mock,harness_model=host:m1",
+    ):
+        with pytest.raises(CompareConfigError, match=expected_msg):
+            parse_candidate_spec(raw_spec)
+
+    for idx, toml_body in enumerate(
+        (
+            'baseline = "a"\n[[candidates]]\nname = "a"\nharness = "host"\nmodel = "m1"\n',
+            'baseline = "a"\n[[candidates]]\nname = "a"\nharness = "mock"\nstage_harnesses = { security = "HOST" }\n',
+            'baseline = "a"\n[[candidates]]\nname = "a"\nharness = "mock"\nharness_models = { host = "m1" }\n',
+            'baseline = "a"\n[judge]\nharness = "host"\n[[candidates]]\nname = "a"\nharness = "mock"\n',
+        )
+    ):
+        mpath = tmp_path / f"host-{idx}.toml"
+        mpath.write_text(toml_body, encoding="utf-8")
+        with pytest.raises(CompareConfigError, match=expected_msg):
+            load_candidate_matrix(mpath)
+
+    cands = [
+        CandidateSpec(name="a", harness="mock"),
+        CandidateSpec(name="b", harness="mock"),
+    ]
+    with pytest.raises(CompareConfigError, match=expected_msg):
+        run_diff_comparison(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref=head_sha,
+            candidates=cands,
+            adjudicate=False,
+            judge_harness="host",
+        )
+    with pytest.raises(CompareConfigError, match=expected_msg):
+        run_diff_comparison(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref=head_sha,
+            candidates=cands,
+            adjudicate=True,
+            judge_harness=" HOST ",
+        )
+
+    manifest_path = tmp_path / "corpus.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "corpus_id": "host-reject",
+                "version": "1.0",
+                "cases": [
+                    {
+                        "case_id": "c1",
+                        "is_clean_control": True,
+                        "expected_defects": [],
+                        "fixtures": {"base_files": {"a.py": "x=1\n"}, "head_files": {"a.py": "x=2\n"}},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CompareConfigError, match=expected_msg):
+        run_corpus_comparison(
+            manifest_path,
+            candidates=cands,
+            adjudicate_unmatched=False,
+            judge_harness="host",
+        )
+
+    class HostNamedJudge(MockHarness):
+        name = "host"
+
+    with pytest.raises(CompareConfigError, match=expected_msg):
+        run_diff_comparison(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref=head_sha,
+            candidates=cands,
+            adjudicate=False,
+            judge_harness=None,
+            judge_harness_instance=HostNamedJudge(),
+        )
+    with pytest.raises(CompareConfigError, match=expected_msg):
+        run_corpus_comparison(
+            manifest_path,
+            candidates=cands,
+            adjudicate_unmatched=False,
+            judge_harness=None,
+            judge_harness_instance=HostNamedJudge(),
+        )
 

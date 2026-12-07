@@ -89,6 +89,20 @@ class RecordingPublisher:
             )
         return {"status": "failed"}
 
+    def on_interrupted(
+        self,
+        job: ReviewJob,
+    ) -> dict[str, Any] | None:
+        with self.lock:
+            self.events.append(
+                ("interrupted", job.job_id, job.head_sha, None, None, None)
+            )
+        return {
+            "status": "completed",
+            "conclusion": "cancelled",
+            "cleanup_complete": True,
+        }
+
     def events_of(self, kind: str) -> list[tuple[str, str, str, str | None, dict[str, Any] | None, str | None]]:
         with self.lock:
             return [ev for ev in self.events if ev[0] == kind]
@@ -209,6 +223,7 @@ def test_review_publisher_protocol_and_noop() -> None:
     assert noop.on_in_progress(dummy_job) is None
     assert noop.on_completed(dummy_job, {"ok": True}) is None
     assert noop.on_failed(dummy_job, "boom") is None
+    assert noop.on_interrupted(dummy_job) is None
 
 
 def test_debounce_coalesces_rapid_pushes_to_newest_sha(tmp_path: Path) -> None:
@@ -232,6 +247,7 @@ def test_debounce_coalesces_rapid_pushes_to_newest_sha(tmp_path: Path) -> None:
             cases_dir=tmp_path / "cases",
             debounce_seconds=10.0,
             public_base_url="https://reviews.example.test/",
+            allow_unsandboxed_reviews=True,
         ),
         publisher=publisher,
         checkout_manager=_fake_checkout,
@@ -327,6 +343,7 @@ def test_supersede_in_flight_cancels_sha1_and_completes_only_sha2(tmp_path: Path
             max_workers=2,
             debounce_seconds=0.0,
             poll_interval_s=0.02,
+            allow_unsandboxed_reviews=True,
         ),
         publisher=publisher,
         checkout_manager=_checkout,
@@ -407,6 +424,7 @@ def test_background_poller_detects_external_store_supersede(tmp_path: Path) -> N
             cases_dir=tmp_path / "cases",
             max_workers=2,
             poll_interval_s=0.02,
+            allow_unsandboxed_reviews=True,
         ),
         publisher=publisher,
         checkout_manager=_checkout,
@@ -440,7 +458,7 @@ def test_background_poller_detects_external_store_supersede(tmp_path: Path) -> N
 
 
 def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
-    # 1. Local + allow_unsandboxed_forks=False -> fail closed with 0 checkout/LLM calls, continue serving other jobs
+    # 1. Local + allow_unsandboxed_reviews=False -> fail closed for BOTH fork and same-repo PRs
     store = QueueStore(tmp_path / "queue1.db")
     publisher = RecordingPublisher()
     checkout_calls = 0
@@ -462,7 +480,7 @@ def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
         CoordinatorConfig(
             cases_dir=tmp_path / "cases1",
             sandbox_backend="local",
-            allow_unsandboxed_forks=False,
+            allow_unsandboxed_reviews=False,
             public_base_url="https://reviews.example.test",
         ),
         publisher=publisher,
@@ -471,36 +489,39 @@ def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
     )
     try:
         fork_job, _ = coord.enqueue_pr_event("org/repo", 11, "fork-sha", is_fork=True)
-        normal_job, _ = coord.enqueue_pr_event("org/repo", 12, "normal-sha", is_fork=False)
+        same_repo_job, _ = coord.enqueue_pr_event("org/repo", 12, "normal-sha", is_fork=False)
 
         res1 = coord.run_once()
         assert res1 is not None and res1["status"] == "failed"
-        assert "external_fork_requires_openshell" in str(res1["error"])
+        assert "external_review_requires_openshell" in str(res1["error"])
         assert checkout_calls == 0
         assert runner_calls == []
         assert publisher.events_of("in_progress") == []
 
         fork_row = store.get_job(fork_job.job_id)
         assert fork_row is not None and fork_row.status == "failed"
-        assert fork_row.error is not None and "external_fork_requires_openshell" in fork_row.error
+        assert fork_row.error is not None and "external_review_requires_openshell" in fork_row.error
+
+        # Same-repo PR also fails closed under local without override
+        res2 = coord.run_once()
+        assert res2 is not None and res2["status"] == "failed"
+        assert "external_review_requires_openshell" in str(res2["error"])
+        same_row = store.get_job(same_repo_job.job_id)
+        assert same_row is not None and same_row.status == "failed"
+        assert same_row.error is not None and "external_review_requires_openshell" in same_row.error
+        assert checkout_calls == 0
+        assert runner_calls == []
 
         failed_events = publisher.events_of("failed")
-        assert len(failed_events) == 1
+        assert len(failed_events) == 2
         assert failed_events[0][1] == fork_job.job_id
-        assert "external_fork_requires_openshell" in str(failed_events[0][3])
-        assert failed_events[0][5] is not None
-
-        # Next non-fork job runs cleanly
-        res2 = coord.run_once()
-        assert res2 is not None and res2["status"] == "completed"
-        assert store.get_job(normal_job.job_id).status == "completed"  # type: ignore[union-attr]
-        assert checkout_calls == 1
-        assert runner_calls == ["normal-sha"]
-        assert coord.stats().rejected_forks == 1
+        assert failed_events[1][1] == same_repo_job.job_id
+        assert all("external_review_requires_openshell" in str(ev[3]) for ev in failed_events)
+        assert coord.stats().rejected_unsandboxed == 2
     finally:
         store.close()
 
-    # 2. sandbox_backend="openshell" -> fork allowed
+    # 2. sandbox_backend="openshell" -> fork and same-repo allowed
     store_os = QueueStore(tmp_path / "queue2.db")
     pub_os = RecordingPublisher()
     os_runner_calls: list[str] = []
@@ -514,7 +535,7 @@ def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
         CoordinatorConfig(
             cases_dir=tmp_path / "cases2",
             sandbox_backend="openshell",
-            allow_unsandboxed_forks=False,
+            allow_unsandboxed_reviews=False,
         ),
         publisher=pub_os,
         checkout_manager=lambda job: PreparedCheckout(
@@ -531,7 +552,7 @@ def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
     finally:
         store_os.close()
 
-    # 3. sandbox_backend="local" + allow_unsandboxed_forks=True -> fork allowed
+    # 3. sandbox_backend="local" + allow_unsandboxed_reviews=True -> fork and same-repo allowed
     store_opt = QueueStore(tmp_path / "queue3.db")
     pub_opt = RecordingPublisher()
     coord_opt = ReviewCoordinator(
@@ -539,7 +560,7 @@ def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
         CoordinatorConfig(
             cases_dir=tmp_path / "cases3",
             sandbox_backend="local",
-            allow_unsandboxed_forks=True,
+            allow_unsandboxed_reviews=True,
         ),
         publisher=pub_opt,
         checkout_manager=lambda job: PreparedCheckout(
@@ -554,6 +575,61 @@ def test_external_fork_policy_enforcement_and_opt_ins(tmp_path: Path) -> None:
         assert store_opt.get_job(j_opt.job_id).status == "completed"  # type: ignore[union-attr]
     finally:
         store_opt.close()
+
+    # 4. All-mock configuration (including tier="auto") is exempt; mixed mock + claude fails closed
+    store_mock = QueueStore(tmp_path / "queue4.db")
+    pub_mock = RecordingPublisher()
+    coord_mock = ReviewCoordinator(
+        store_mock,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases4",
+            sandbox_backend="local",
+            allow_unsandboxed_reviews=False,
+            harness_name="mock",
+            stage_harnesses={"verifier_judge": "mock"},
+            tier="auto",
+        ),
+        publisher=pub_mock,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=lambda **kwargs: {"ok": True, "status": "completed"},
+    )
+    try:
+        j_m, _ = coord_mock.enqueue_pr_event("org/repo", 15, "sha-mock", is_fork=True)
+        res_m = coord_mock.run_once()
+        assert res_m is not None and res_m["status"] == "completed"
+        assert store_mock.get_job(j_m.job_id).status == "completed"  # type: ignore[union-attr]
+        assert coord_mock.stats().rejected_unsandboxed == 0
+    finally:
+        store_mock.close()
+
+    store_mixed = QueueStore(tmp_path / "queue5.db")
+    pub_mixed = RecordingPublisher()
+    coord_mixed = ReviewCoordinator(
+        store_mixed,
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases5",
+            sandbox_backend="local",
+            allow_unsandboxed_reviews=False,
+            harness_name="mock",
+            stage_harnesses={"verifier_judge": "claude"},
+            stage_models={"verifier_judge": "claude-pin"},
+        ),
+        publisher=pub_mixed,
+        checkout_manager=lambda job: PreparedCheckout(
+            checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
+        ),
+        review_runner=lambda **kwargs: {"ok": True, "status": "completed"},
+    )
+    try:
+        coord_mixed.enqueue_pr_event("org/repo", 16, "sha-mixed", is_fork=False)
+        res_mix = coord_mixed.run_once()
+        assert res_mix is not None and res_mix["status"] == "failed"
+        assert "external_review_requires_openshell" in str(res_mix["error"])
+        assert coord_mixed.stats().rejected_unsandboxed == 1
+    finally:
+        store_mixed.close()
 
 
 def test_real_git_checkout_pipeline_post_render_and_cleanup(
@@ -589,6 +665,7 @@ def test_real_git_checkout_pipeline_post_render_and_cleanup(
         CoordinatorConfig(
             cases_dir=tmp_path / "cases",
             repos_dir=tmp_path / "repos",
+            allow_unsandboxed_reviews=True,
             public_base_url="https://reviews.example.test/",
             post_render_command=(sys.executable, "-c", hook_script, "{case_dir}", "{case_id}"),
         ),
@@ -657,6 +734,7 @@ def test_checkout_cleanup_guaranteed_on_worker_errors(tmp_path: Path) -> None:
         CoordinatorConfig(
             cases_dir=tmp_path / "cases",
             repos_dir=tmp_path / "repos",
+            allow_unsandboxed_reviews=True,
         ),
         publisher=publisher,
         review_runner=_failing_runner,
@@ -686,6 +764,7 @@ def test_post_render_command_failure_marks_job_failed(tmp_path: Path) -> None:
         store,
         CoordinatorConfig(
             cases_dir=tmp_path / "cases",
+            allow_unsandboxed_reviews=True,
             post_render_command=(sys.executable, "-c", "import sys; sys.stderr.write('upload err'); sys.exit(2)"),
         ),
         publisher=publisher,
@@ -740,7 +819,11 @@ def test_explicit_supersede_in_flight_and_default_checkout_cleanup_on_bad_sha(
 
     coord = ReviewCoordinator(
         store2,
-        CoordinatorConfig(cases_dir=tmp_path / "cases2", poll_interval_s=0.02),
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases2",
+            poll_interval_s=0.02,
+            allow_unsandboxed_reviews=True,
+        ),
         checkout_manager=lambda job: PreparedCheckout(
             checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
         ),
@@ -786,7 +869,12 @@ def test_supersede_in_flight_terminates_real_local_subprocess_group(tmp_path: Pa
 
     coord = ReviewCoordinator(
         store,
-        CoordinatorConfig(cases_dir=tmp_path / "cases", max_workers=2, poll_interval_s=0.02),
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            max_workers=2,
+            poll_interval_s=0.02,
+            allow_unsandboxed_reviews=True,
+        ),
         publisher=publisher,
         checkout_manager=lambda job: PreparedCheckout(
             checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
@@ -948,6 +1036,7 @@ def test_bounded_concurrent_workers_run_distinct_prs_in_parallel(tmp_path: Path)
             cases_dir=tmp_path / "cases",
             max_workers=2,
             poll_interval_s=0.02,
+            allow_unsandboxed_reviews=True,
         ),
         publisher=publisher,
         checkout_manager=lambda job: PreparedCheckout(
@@ -1056,6 +1145,7 @@ def test_credential_redaction_git_config_symlinks_and_timeout(
                     cases_dir=tmp_path / "cases",
                     repo_url_template=secret_url_template,
                     model="claude-test-model",
+                    sandbox_backend="openshell",
                 ),
                 publisher=publisher,
             )
@@ -1097,6 +1187,8 @@ def test_credential_redaction_git_config_symlinks_and_timeout(
 
 
 def test_payload_fork_detection_and_sandbox_backend_mutation_guard(tmp_path: Path) -> None:
+    from anvil_review.coordinator import _payload_indicates_fork
+
     store = QueueStore(tmp_path / "queue.db")
     publisher = RecordingPublisher()
     runner_calls = 0
@@ -1127,7 +1219,7 @@ def test_payload_fork_detection_and_sandbox_backend_mutation_guard(tmp_path: Pat
         assert j1.is_fork is True
         r1 = coord.run_once()
         assert r1 is not None and r1["status"] == "failed"
-        assert "external_fork_requires_openshell" in str(r1["error"])
+        assert "external_review_requires_openshell" in str(r1["error"])
 
         # 2. Direct QueueStore insert with is_fork=False and deleted fork head.repo=None -> _execute_job catches it
         j2, _ = store.enqueue_job(
@@ -1137,9 +1229,10 @@ def test_payload_fork_detection_and_sandbox_backend_mutation_guard(tmp_path: Pat
             is_fork=False,
             payload={"pull_request": {"head": {"sha": "sha-p2", "repo": None}}},
         )
+        assert _payload_indicates_fork(j2.payload_json, "org/repo") is True
         r2 = coord.run_once()
         assert r2 is not None and r2["status"] == "failed"
-        assert "external_fork_requires_openshell" in str(r2["error"])
+        assert "external_review_requires_openshell" in str(r2["error"])
         assert store.get_job(j2.job_id).status == "failed"  # type: ignore[union-attr]
 
         # 3. Cross-repo head.repo.full_name != base.repo.full_name
@@ -1155,9 +1248,10 @@ def test_payload_fork_detection_and_sandbox_backend_mutation_guard(tmp_path: Pat
                 }
             },
         )
+        assert _payload_indicates_fork(j3.payload_json, "org/repo") is True
         r3 = coord.run_once()
         assert r3 is not None and r3["status"] == "failed"
-        assert "external_fork_requires_openshell" in str(r3["error"])
+        assert "external_review_requires_openshell" in str(r3["error"])
         assert store.get_job(j3.job_id).status == "failed"  # type: ignore[union-attr]
         assert runner_calls == 0
     finally:
@@ -1216,6 +1310,7 @@ def test_repo_and_ref_validation_and_head_base_ref_resolution(tmp_path: Path) ->
             cases_dir=tmp_path / "cases",
             repos_dir=repos_dir,
             model="claude-test-model",
+            sandbox_backend="openshell",
         ),
     )
     checkout_mgr = DefaultGitCheckoutManager(repos_dir=repos_dir)
@@ -1265,7 +1360,11 @@ def test_stop_timeout_escalation_cancels_and_joins_workers(tmp_path: Path) -> No
 
     coord = ReviewCoordinator(
         store,
-        CoordinatorConfig(cases_dir=tmp_path / "cases", poll_interval_s=0.02),
+        CoordinatorConfig(
+            cases_dir=tmp_path / "cases",
+            poll_interval_s=0.02,
+            allow_unsandboxed_reviews=True,
+        ),
         checkout_manager=lambda job: PreparedCheckout(
             checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
         ),
@@ -1310,6 +1409,7 @@ def test_supersede_race_right_before_complete_and_queued_ordering(tmp_path: Path
             debounce_seconds=0.0,
             max_workers=2,
             poll_interval_s=0.02,
+            allow_unsandboxed_reviews=True,
         ),
         publisher=publisher,
         checkout_manager=lambda job: PreparedCheckout(
@@ -1414,6 +1514,7 @@ def test_zero_debounce_on_queued_always_precedes_in_progress_and_completed(tmp_p
             debounce_seconds=0.0,
             max_workers=2,
             poll_interval_s=0.001,
+            allow_unsandboxed_reviews=True,
         ),
         publisher=publisher,
         checkout_manager=lambda job: PreparedCheckout(
@@ -1479,16 +1580,42 @@ def test_coordinator_model_pinning_fail_closed_validation_and_forwarding(
                 ),
             )
 
-        # 4. allow_default_model=True permits startup when review_runner is None
+        # 4. allow_default_model=True permits startup when review_runner is None (with openshell)
         coord_opt = ReviewCoordinator(
             store,
             CoordinatorConfig(
                 cases_dir=tmp_path / "cases",
                 harness_name="claude",
                 allow_default_model=True,
+                sandbox_backend="openshell",
             ),
         )
         assert coord_opt.config.allow_default_model is True
+
+        # 4b. Fail-closed on startup when review_runner is None without openshell/override/all-mock
+        with pytest.raises(ValueError, match="external_review_requires_openshell"):
+            ReviewCoordinator(
+                store,
+                CoordinatorConfig(
+                    cases_dir=tmp_path / "cases-sbx-fail",
+                    harness_name="claude",
+                    model="claude-pin",
+                    sandbox_backend="local",
+                    allow_unsandboxed_reviews=False,
+                ),
+            )
+        # All-mock configuration is permitted without openshell
+        coord_all_mock = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases-sbx-mock",
+                harness_name="mock",
+                stage_harnesses={"verifier_judge": "mock"},
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=False,
+            ),
+        )
+        assert coord_all_mock.config.harness_name == "mock"
 
         # 5. Forwards harness_models, stage_models, stage_efforts, allow_default_model
         captured_kwargs: dict[str, Any] = {}
@@ -1508,6 +1635,7 @@ def test_coordinator_model_pinning_fail_closed_validation_and_forwarding(
                 stage_harnesses={"verifier_judge": "codex"},
                 stage_models={"verifier_judge": "codex-judge-pin"},
                 stage_efforts={"verifier_judge": "high"},
+                sandbox_backend="openshell",
             ),
             checkout_manager=lambda job: PreparedCheckout(
                 checkout_dir=tmp_path, base_ref=job.base_ref, head_ref=job.head_sha
@@ -1522,5 +1650,236 @@ def test_coordinator_model_pinning_fail_closed_validation_and_forwarding(
         assert captured_kwargs["stage_models"] == {"verifier_judge": "codex-judge-pin"}
         assert captured_kwargs["stage_efforts"] == {"verifier_judge": "high"}
         assert captured_kwargs["allow_default_model"] is False
+    finally:
+        store.close()
+
+
+def test_coordinator_recover_interrupted_resilience_and_no_requeue(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = QueueStore(tmp_path / "queue.db")
+    try:
+        j1, _ = store.enqueue_job("org/repo", 1, "sha-r1", now_ts=10.0)
+        assert store.claim_next_ready_job(now_ts=10.0) is not None
+        assert store.set_job_check_run_id(j1.job_id, 1001) is True
+
+        j2, _ = store.enqueue_job("org/repo", 2, "sha-r2", now_ts=11.0)
+        assert store.claim_next_ready_job(now_ts=11.0) is not None
+        assert store.set_job_check_run_id(j2.job_id, 1002) is True
+
+        j_queued, _ = store.enqueue_job("org/repo", 3, "sha-q3", now_ts=12.0)
+
+        seen_ids: list[str] = []
+
+        class PartialFailPublisher(NoOpPublisher):
+            def on_interrupted(self, job: ReviewJob) -> dict[str, Any] | None:
+                seen_ids.append(job.job_id)
+                if job.job_id == j1.job_id:
+                    raise RuntimeError("boom Bearer ghp_recover_secret_123")
+                return {
+                    "status": "completed",
+                    "conclusion": "cancelled",
+                    "cleanup_complete": True,
+                }
+
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                harness_name="mock",
+            ),
+            publisher=PartialFailPublisher(),
+        )
+
+        with caplog.at_level("WARNING"):
+            recovered = coord.recover_interrupted()
+
+        assert [j.job_id for j in recovered] == [j1.job_id, j2.job_id]
+        assert seen_ids == [j1.job_id, j2.job_id]
+        assert coord.stats().failed == 2
+        assert coord.stats().publish_errors == 1
+        assert all("ghp_recover_secret_123" not in r.message for r in caplog.records)
+        assert any("REDACTED" in r.message for r in caplog.records)
+
+        # j2 succeeded -> cleared; j1 raised -> cleanup_pending stays True for retry on next restart
+        r1_row = store.get_job(j1.job_id)
+        r2_row = store.get_job(j2.job_id)
+        q_row = store.get_job(j_queued.job_id)
+        assert r1_row is not None and r1_row.status == "failed"
+        assert r1_row.error == "interrupted: server restarted"
+        assert r1_row.check_run_id == 1001
+        assert r1_row.cleanup_pending is True
+        assert r2_row is not None and r2_row.status == "failed"
+        assert r2_row.cleanup_pending is False
+        assert q_row is not None and q_row.status == "queued"
+
+        # Retry on next restart heals j1 without double-counting stats.failed, then becomes a no-op
+        seen_ids.clear()
+
+        class SucceedPublisher(NoOpPublisher):
+            def on_interrupted(self, job: ReviewJob) -> dict[str, Any] | None:
+                seen_ids.append(job.job_id)
+                return {
+                    "status": "completed",
+                    "conclusion": "cancelled",
+                    "cleanup_complete": True,
+                }
+
+        coord.publisher = SucceedPublisher()
+        retried = coord.recover_interrupted()
+        assert [j.job_id for j in retried] == [j1.job_id]
+        assert seen_ids == [j1.job_id]
+        assert coord.stats().failed == 2  # NOT double-counted on retry
+        r1_healed = store.get_job(j1.job_id)
+        assert r1_healed is not None and r1_healed.cleanup_pending is False
+        assert coord.recover_interrupted() == []
+
+        # Contract tests (R2-F2 & R2-F1):
+        # 1) NoOpPublisher subclass returning cleanup_complete=False stays pending (no isinstance bypass)
+        # 2) Standalone publisher returning {} stays pending (fail-closed missing key)
+        # 3) Bounded retries clear cleanup_pending after max_cleanup_attempts=3
+        # 4) Standalone publisher returning None clears cleanup_pending=False
+        contract_store = QueueStore(tmp_path / "queue-contract.db")
+        try:
+            jc1, _ = contract_store.enqueue_job("org/repo", 10, "sha-c1", now_ts=20.0)
+            assert contract_store.claim_next_ready_job(now_ts=20.0) is not None
+
+            class NoOpSubclassIncomplete(NoOpPublisher):
+                def on_interrupted(self, job: ReviewJob) -> dict[str, Any] | None:
+                    del job
+                    return {"cleanup_complete": False}
+
+            c_coord = ReviewCoordinator(
+                contract_store,
+                CoordinatorConfig(cases_dir=tmp_path / "cases-contract", harness_name="mock"),
+                publisher=NoOpSubclassIncomplete(),
+            )
+            assert [j.job_id for j in c_coord.recover_interrupted()] == [jc1.job_id]
+            row_after_1 = contract_store.get_job(jc1.job_id)
+            assert row_after_1 is not None and row_after_1.cleanup_pending is True
+            assert row_after_1.cleanup_attempts == 1
+
+            class MissingKeyPublisher:
+                def on_queued(self, job: ReviewJob, *, details_url: str | None = None) -> None:
+                    return None
+
+                def on_in_progress(self, job: ReviewJob, *, details_url: str | None = None) -> None:
+                    return None
+
+                def on_completed(self, job: ReviewJob, result: Any, *, details_url: str | None = None) -> None:
+                    return None
+
+                def on_failed(self, job: ReviewJob, error: str, *, result: Any = None, details_url: str | None = None) -> None:
+                    return None
+
+                def on_interrupted(self, job: ReviewJob) -> dict[str, Any] | None:
+                    del job
+                    return {"status": "completed"}  # missing 'cleanup_complete'
+
+            c_coord.publisher = MissingKeyPublisher()
+            caplog.clear()
+            with caplog.at_level("WARNING"):
+                assert [j.job_id for j in c_coord.recover_interrupted(max_cleanup_attempts=2)] == [
+                    jc1.job_id
+                ]
+            row_after_2 = contract_store.get_job(jc1.job_id)
+            assert row_after_2 is not None and row_after_2.cleanup_pending is False
+            assert row_after_2.cleanup_attempts == 2
+            assert any("exhausted 2 attempt" in r.message for r in caplog.records)
+            assert c_coord.recover_interrupted(max_cleanup_attempts=2) == []
+
+            # list_pending_interrupted_cleanups failure after fail_interrupted_jobs logs redacted warning
+            # while still counting newly_failed and processing them via fallback list
+            jc_list_fail, _ = contract_store.enqueue_job("org/repo", 12, "sha-c3", now_ts=22.0)
+            assert contract_store.claim_next_ready_job(now_ts=22.0) is not None
+            orig_list_pending = contract_store.list_pending_interrupted_cleanups
+
+            def _raising_list_pending() -> list[ReviewJob]:
+                raise RuntimeError("pending query failed Bearer ghp_list_secret_999")
+
+            c_coord.publisher = NoOpPublisher()
+            c_coord.store.list_pending_interrupted_cleanups = _raising_list_pending  # type: ignore[method-assign]
+            caplog.clear()
+            with caplog.at_level("WARNING"):
+                fallback_recovered = c_coord.recover_interrupted()
+            c_coord.store.list_pending_interrupted_cleanups = orig_list_pending  # type: ignore[method-assign]
+            assert [j.job_id for j in fallback_recovered] == [jc_list_fail.job_id]
+            assert c_coord.stats().failed == 2
+            assert all("ghp_list_secret_999" not in r.message for r in caplog.records)
+            assert any("REDACTED" in r.message for r in caplog.records)
+            assert contract_store.get_job(jc_list_fail.job_id).cleanup_pending is False  # type: ignore[union-attr]
+
+            # Standalone publisher returning None clears marker cleanly
+            jc2, _ = contract_store.enqueue_job("org/repo", 11, "sha-c2", now_ts=21.0)
+            assert contract_store.claim_next_ready_job(now_ts=21.0) is not None
+
+            class StandaloneNonePublisher(MissingKeyPublisher):
+                def on_interrupted(self, job: ReviewJob) -> dict[str, Any] | None:
+                    del job
+                    return None
+
+            c_coord.publisher = StandaloneNonePublisher()
+            assert [j.job_id for j in c_coord.recover_interrupted()] == [jc2.job_id]
+            row_jc2 = contract_store.get_job(jc2.job_id)
+            assert row_jc2 is not None and row_jc2.cleanup_pending is False
+        finally:
+            contract_store.close()
+
+        # Legacy third-party publisher missing on_interrupted does not abort startup
+        legacy_store = QueueStore(tmp_path / "queue-legacy.db")
+        try:
+            j3, _ = legacy_store.enqueue_job("org/repo", 4, "sha-r3", now_ts=13.0)
+            assert legacy_store.claim_next_ready_job(now_ts=13.0) is not None
+
+            class LegacyPublisher:
+                def on_queued(self, job: ReviewJob, *, details_url: str | None = None) -> None:
+                    return None
+
+                def on_in_progress(self, job: ReviewJob, *, details_url: str | None = None) -> None:
+                    return None
+
+                def on_completed(self, job: ReviewJob, result: Any, *, details_url: str | None = None) -> None:
+                    return None
+
+                def on_failed(self, job: ReviewJob, error: str, *, result: Any = None, details_url: str | None = None) -> None:
+                    return None
+
+            legacy_coord = ReviewCoordinator(
+                legacy_store,
+                CoordinatorConfig(cases_dir=tmp_path / "cases-legacy", harness_name="mock"),
+                publisher=LegacyPublisher(),  # type: ignore[assignment]
+            )
+            caplog.clear()
+            with caplog.at_level("WARNING"):
+                legacy_recovered = legacy_coord.recover_interrupted()
+            assert [j.job_id for j in legacy_recovered] == [j3.job_id]
+            assert legacy_coord.stats().publish_errors == 1
+            assert any("Publisher.on_interrupted missing" in r.message for r in caplog.records)
+            assert legacy_store.get_job(j3.job_id).cleanup_pending is True  # type: ignore[union-attr]
+        finally:
+            legacy_store.close()
+
+        # DB failure during fail_interrupted_jobs is caught and logged with redaction
+        def _raising_fail() -> list[ReviewJob]:
+            raise RuntimeError("database locked Bearer ghp_db_secret_789")
+
+        coord.store.fail_interrupted_jobs = _raising_fail  # type: ignore[method-assign]
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            assert coord.recover_interrupted() == []
+        assert coord.stats().failed == 2
+        assert all("ghp_db_secret_789" not in r.message for r in caplog.records)
+        assert any("REDACTED" in r.message for r in caplog.records)
+
+        # Calling recover_interrupted() while coordinator is actively running raises CoordinatorError
+        from anvil_review.coordinator import CoordinatorError
+
+        coord.start()
+        try:
+            with pytest.raises(CoordinatorError, match="cannot run while ReviewCoordinator is active"):
+                coord.recover_interrupted()
+        finally:
+            coord.stop(cancel_in_flight=True)
     finally:
         store.close()

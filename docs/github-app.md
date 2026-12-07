@@ -1,6 +1,6 @@
 # Deploying Anvil Review as a Self-Hosted GitHub App
 
-This runbook covers deploying `anvil-review serve` behind **Cloudflare Tunnel** and **Cloudflare Access** with **NVIDIA OpenShell** sandbox isolation for external pull-request forks.
+This runbook covers deploying `anvil-review serve` behind **Cloudflare Tunnel** and **Cloudflare Access** with **NVIDIA OpenShell** sandbox isolation for all non-mock pull-request reviews.
 
 > **Transport & Loopback Rules:** `anvil-review serve` binds to `127.0.0.1` by default (loopback addresses such as `127.0.0.1` or `::1` are permitted) and refuses non-loopback addresses unless `--allow-non-loopback` is passed. All examples below use `127.0.0.1` and synthetic hostnames (`review.example.test`, `cases.example.test`).
 
@@ -14,7 +14,7 @@ The core `anvil-review` package is 100% stdlib-only Python (`>=3.12`). GitHub Ap
 pip install "anvil-review[github] @ git+https://github.com/fakoli/anvil-review.git"
 ```
 
-The host also needs `git`, at least one authenticated coding-agent CLI (`claude`, `codex`, `agy`, or `pi`), and, for fork isolation, the `openshell` CLI. See the [README](../README.md#installation) for details.
+The host also needs `git`, at least one authenticated coding-agent CLI (`claude`, `codex`, or `pi` for sandboxed `serve`/`run`; `agy` recommended for local `run` only per [operator policy](#agy-harness-policy-operator-host--interactive-session-only)), and, for sandboxed isolation, the `openshell` CLI. See the [README](../README.md#installation) for details.
 
 Verify the CLI entrypoint and inspect available local harnesses:
 
@@ -71,7 +71,7 @@ Set the GitHub App **Webhook URL** to `https://review.example.test/webhook` and 
   - Bounded request body reading capped at **1 MiB** (`1048576` bytes by default, configurable via `--max-webhook-body-bytes`), supporting `Content-Length` and `Transfer-Encoding: chunked` while rejecting conflicting framing headers.
   - Requests rejected before their body is read (`413`, framing `400`, unknown paths) get a bounded lingering close: the server half-closes and discards up to 16 MiB or 2 s of the remaining upload, so clients receive the error response instead of a TCP reset.
 
-Validate configuration without binding ports or printing secret values (note that `--check-config` initializes the SQLite schema at `--db-path` inside `build_serve_runtime`; pass `--db-path :memory:` for a pure dry check without creating local files):
+Validate configuration without binding ports or printing secret values (`--check-config` exits `2` on invalid config, including missing OpenShell isolation for non-mock harnesses without `--allow-unsandboxed-reviews` or disallowed `host` harness usage; note `--check-config` initializes the SQLite schema at `--db-path` inside `build_serve_runtime`, so pass `--db-path :memory:` for a pure dry check):
 
 ```bash
 export ANVIL_REVIEW_WEBHOOK_SECRET="replace-with-runtime-secret"
@@ -175,25 +175,28 @@ ingress:
 `ReviewCoordinator` + `QueueStore` + `GitHubReviewPublisher` enforce the following runtime behavior:
 
 - **Per-PR push debouncing:** `--debounce-seconds` (default `15.0`) holds newly enqueued jobs in `debouncing` status until the quiet window elapses before dispatching workers. Identical active `(repo_full_name, pr_number, head_sha)` jobs are deduplicated unless triggered by an explicit `@anvil-review` comment (`allow_rerun=True`).
+- **Single-`serve`-per-queue-DB assumption:** Each SQLite `--db-path` must be owned by a single `anvil-review serve` process.
+- **Crash-resilient startup recovery & durable `check_run_id`:** Before starting worker threads, `serve` calls `ReviewCoordinator.recover_interrupted()` (`QueueStore.fail_interrupted_jobs()` + `QueueStore.list_pending_interrupted_cleanups()`), marking leftover `running` rows `failed` (`"interrupted: server restarted"`, never auto-requeueing) and invoking `ReviewPublisher.on_interrupted(job)` (retrying across up to `MAX_INTERRUPTED_CLEANUP_ATTEMPTS = 3` restarts via `cleanup_pending`/`cleanup_attempts`) to close orphaned Check Runs with conclusion `"cancelled"` via the persisted `review_jobs.check_run_id` (falling back to `GitHubAppClient.list_check_runs` filtered to incomplete runs matching `check_name`, own numeric `app.id`, and matching `external_id == job.job_id` or absent `external_id`, or strictly `external_id == job.job_id` when `app_id` is non-numeric). Transient GitHub API errors during recovery are logged redacted and never crash-loop startup.
+- **Manual sandbox cleanup after hard crashes:** If `serve` is killed abruptly (`SIGKILL` / power loss) mid-stage, inspect `openshell sandbox list` and delete any leftover ephemeral `anvil-rev-*` sandboxes manually (`openshell sandbox delete <name>`), leaving protected or durable sandboxes untouched.
 - **Supersede-in-flight:** Enqueuing a newer commit (or explicit re-run) for the same PR marks prior `queued`/`debouncing`/`running` jobs `superseded` and invokes `coordinator.supersede_in_flight`:
   - `local` backend terminates the active subprocess process group (`SIGTERM` followed by `SIGKILL`).
   - `openshell` backend signals cancellation on the active run and stops/deletes the disposable OpenShell sandbox while verifying teardown custody.
 - **Ephemeral clean checkout & redaction:** `DefaultGitCheckoutManager` clones into a temporary directory with `core.fsmonitor=false`, `core.symlinks=false`, `core.hooksPath=/dev/null`, and `protocol.ext.allow=never`, strips URL userinfo into ephemeral `GIT_CONFIG_*` variables, and scrubs `.git/config` remote URLs before any harness executes. All comments, Check Run summaries, and error strings pass through `redact_text` / `redact_data`.
 - **Compact PR feedback:**
-  - **1 Check Run** (`--check-name`, default `"Anvil Review"`): transitions `queued` -> `in_progress` -> `completed` (`success`, `action_required`, `neutral`, or `failure`).
+  - **1 Check Run** (`--check-name`, default `"Anvil Review"`): transitions `queued` -> `in_progress` -> `completed` (`success`, `action_required`, `neutral`, `failure`, or `cancelled`).
   - **1 Living PR Summary Comment:** upserted in place via `pr_state.living_comment_id` and hidden marker `<!-- anvil-review:case=<case_id> -->` (scanning PR comments if the SQLite cache misses).
   - **Bounded Inline Comments:** posts at most `--max-inline-comments` (default `5`) verified `blocker` / `should_fix` hunk findings ordered by severity, file path, and line range. If GitHub returns HTTP `422` for unanchorable diff lines, the publisher degrades cleanly to a summary-only notice.
 
 ---
 
-## 7. NVIDIA OpenShell Sandbox & External Fork Policy
+## 7. NVIDIA OpenShell Sandbox & Review Isolation Policy
 
-### External Fork Fail-Closed Rule
+### All-PR OpenShell Fail-Closed Rule
 
-`ReviewCoordinator` detects external forks from webhook payload metadata (`head.repo` null, `head.repo.fork == true`, or `head.repo.full_name` differing from `repository.full_name`).
+All non-mock `anvil-review serve` PR reviews require OpenShell isolation by default (regardless of whether the PR originates from a fork or same-repository branch). `ReviewCoordinator` also records fork metadata (`head.repo` null, `head.repo.fork == true`, or differing `full_name`) in webhook/job records for observability, though OpenShell isolation applies uniformly to all non-mock PR reviews.
 
-- **Default (`--allow-unsandboxed-forks` unset):** External fork PRs **fail closed** (`external_fork_requires_openshell`) unless `--sandbox-backend openshell` is configured.
-- **Explicit override:** `--allow-unsandboxed-forks` opts into running external fork PRs on `--sandbox-backend local`. Do not enable this flag on internet-facing deployments.
+- **Default (`--allow-unsandboxed-reviews` unset):** Non-mock `serve` configurations using `--sandbox-backend local` fail fast with exit code `2` in `build_serve_runtime` (`serve` and `--check-config`), and `ReviewCoordinator._execute_job` enforces defense-in-depth rejection (`external_review_requires_openshell`, incrementing `CoordinatorStats.rejected_unsandboxed`). Only configurations where every resolved stage harness is `"mock"` are exempt.
+- **Explicit override:** `--allow-unsandboxed-reviews` (no legacy `--allow-unsandboxed-forks` alias) opts into running `serve` on `--sandbox-backend local`. Do not enable this flag on internet-facing deployments.
 
 ### OpenShell CLI Flags (`run` and `serve`)
 
@@ -202,7 +205,8 @@ ingress:
 | `--sandbox-backend` | `local` | Isolation backend (`local` or `openshell`) |
 | `--openshell-binary` | `openshell` | OpenShell CLI binary name or path |
 | `--openshell-gateway` | `None` | Optional OpenShell gateway name (`--gateway`) |
-| `--openshell-template` | `None` | Named OpenShell sandbox template (`--template`) |
+| `--openshell-template` | `None` | Named OpenShell sandbox template (`--template`; mutually exclusive with `--openshell-from`) |
+| `--openshell-from` | `None` | OpenShell container image reference or rootfs archive (`--from`; mutually exclusive with `--openshell-template`) |
 | `--openshell-policy` | `None` | Path to OpenShell sandbox policy YAML/JSON (`--policy`) |
 | `--openshell-provider` | `[]` | Repeatable OpenShell credential provider name (`--provider`) |
 | `--openshell-cpu` | `None` | Inline CPU allocation (cannot be combined with `--openshell-template`) |
@@ -216,32 +220,148 @@ Additional repository-resolution flags on `serve`:
 ### Disposable Execution & Custody Contract (`OpenShellExecutor`)
 
 1. **Preflight (fail closed):** Verifies `--openshell-binary` exists on `PATH`, verifies `--openshell-policy` (if set) exists, and runs `openshell status -o json` requiring `status == "connected"`. Never falls back to `local`.
-2. **Clean git-archive staging:** Resolves `head_sha^{tree}` (refuses `WORKTREE`), exports a clean `git archive` tarball (free of `.git`, host `.env`, or untracked files), computes its SHA-256 digest (`staged_archive_sha256`), and uploads it to `/workspace` with `--no-git-ignore`.
-3. **Protected sandbox guard:** Allocates an ephemeral `anvil-rev-<12hex>` name and refuses to create, upload to, or delete any sandbox matching protected names (`default`, `main`, `prod`, `production`, `durable`, `shared`) or protected tokens (`primary`, `live`).
+2. **Clean git-archive staging:** Resolves `head_sha^{tree}` (refuses `WORKTREE`), exports a clean `git archive` tarball (free of `.git`, host `.env`, or untracked files), computes its SHA-256 digest (`staged_archive_sha256`), extracts under `staged/<workspace_name>`, and uploads to the parent directory (`/sandbox` by default) so the sandbox working tree lands at `/sandbox/workspace` (default `workspace_dir`).
+
+   > **Upgrade note (`workspace_dir`):** OpenShell `0.1.6` uses an unprivileged sandbox user (`uid=1000`) whose home is `/sandbox`, so the default `workspace_dir` moved from `/workspace` to `/sandbox/workspace` (uploaded via `/sandbox`). Existing custom OpenShell policies allowing `/workspace` must be updated for `/sandbox`, or callers can override `SandboxConfig(workspace_dir=...)` in Python when targeting an image with a writable custom path.
+
+3. **Protected sandbox guard:** Allocates an ephemeral 18-character `anvil-rev-<8hex>` name (`<= 19` chars, OpenShell `0.1.6` limit) and refuses to create, upload to, or delete any sandbox matching protected names (`default`, `main`, `prod`, `production`, `durable`, `shared`) or protected tokens (`primary`, `live`).
 4. **No secret env vars:** Passes `--no-auto-providers` on creation and rejects `AUTHORIZATION` or any key containing `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIAL` in sandbox `--env` flags. Attach LLM/API credentials strictly via `--openshell-provider`.
-5. **Guaranteed teardown custody:** In `finally`, runs `openshell sandbox stop`, `openshell sandbox delete`, and `openshell sandbox get -o json` to confirm `custody_verified` (`deleted` or `stopped`).
+5. **Guaranteed teardown custody:** In `finally`, runs `openshell sandbox stop`, `openshell sandbox delete`, and `openshell sandbox get -o json` (with bounded polling across transient `terminating`, `deleting`, and `stopping` phases) to confirm `custody_verified` (`deleted` or `stopped`).
 
 ### Synthetic OpenShell Policy Example
 
+See [`examples/openshell/review-policy.yaml`](../examples/openshell/review-policy.yaml) (and companion L7 provider profiles in [`examples/openshell/`](../examples/openshell/)) for the tested OpenShell `0.1.6` default-deny policy:
+
 ```yaml
-# /etc/anvil-review/openshell-review-policy.yaml (synthetic example)
+# examples/openshell/review-policy.yaml (synthetic/public-safe baseline)
 version: 1
 filesystem_policy:
-  include_workdir: true
+  include_workdir: false
   read_only:
+    - /app
+    - /bin
     - /usr
     - /lib
-    - /etc/ssl/certs
-    - /workspace
+    - /lib64
+    - /etc
+    - /proc
+    - /dev/urandom
   read_write:
+    - /sandbox
     - /tmp
+    - /dev/null
 landlock:
   compatibility: best_effort
-network_policies:
-  default: deny
+network_policies: {}
 ```
 
-Attach your configured inference credential provider via `--openshell-provider <provider-name>` rather than opening broad outbound network access or passing raw API keys into sandbox environment variables.
+Keep `network_policies: {}` empty for default-deny egress (`/sandbox` is writable so `openshell sandbox upload` can extract the staged clean tree into `/sandbox/workspace` under Landlock in each disposable sandbox), and attach your configured inference credential provider via `--openshell-provider <provider-name>` rather than opening broad outbound network access or passing raw API keys into sandbox environment variables.
+
+### Trust Boundaries & Subscription-Safe Harness Onboarding
+
+Keep credential custody separated across three trust zones (note: every configured `--openshell-provider` is attached to each stage sandbox, and each profile's `binaries:` and endpoint allowlist scope credential injection per harness):
+
+| Zone | Workloads | Secret Custody & Egress Rules |
+| --- | --- | --- |
+| **Operator Host** | Interactive `anvil-review run` (`--sandbox-backend local`, `host` harness disabled in this release) and `anvil-review serve` control plane (listeners, `QueueStore`, `ReviewCoordinator`) | Holds local interactive sessions (`run`) and GitHub App webhook/PEM credentials (`serve`); forwards `SIGINT`/`SIGTERM` for cooperative cleanup |
+| **OpenShell Gateway** | Out-of-sandbox L7 credential & OAuth refresh proxy (`openshell provider ...`) | Holds tokens/refresh secrets outside containers; with `allow_uninspected_credentials: false` and `enforcement: enforce`, injects `Authorization` headers only for allowlisted endpoints and binaries |
+| **Disposable Sandbox** | `serve` and `run --sandbox-backend openshell` stages (`anvil-rev-<8hex>`) | Runs clean `.git`-free `git archive` snapshots (`network_policies: {}`); stopped/deleted with custody verification in `finally` after every stage |
+
+> **Never bind-mount host `~/.claude` or `~/.codex` directories into sandboxes:** Host CLI state directories store long-lived OAuth refresh tokens, session histories, local hook/MCP configurations, and mutable caches. Mounting them into a sandbox exposes host account credentials to untrusted repository contents and risks cross-PR state tampering.
+
+#### Claude Code Subscription Auth (`claude setup-token` + L7 Proxy)
+
+Use [`examples/openshell/claude-subscription-provider.yaml`](../examples/openshell/claude-subscription-provider.yaml) to keep the host-generated OAuth token strictly on the OpenShell gateway, scoping egress to `api.anthropic.com:443` and `/usr/local/bin/claude` with `allow_uninspected_credentials: false`:
+
+```bash
+# Requires bash. Run in a subshell so CLAUDE_CODE_OAUTH_TOKEN never outlives a failed step.
+(
+  claude setup-token &&
+    read -rs -p "Paste Claude setup token: " CLAUDE_CODE_OAUTH_TOKEN &&
+    printf '\n' &&
+    export CLAUDE_CODE_OAUTH_TOKEN &&
+    # Lint profile with: PYTHONPATH=src ANVIL_REVIEW_LIVE_OPENSHELL=1 uv run --no-project --with pytest pytest tests/test_examples_openshell.py -k lint
+    openshell provider profile import --file examples/openshell/claude-subscription-provider.yaml &&
+    openshell provider create --name claude-review --type anvil-review-claude-sub --credential CLAUDE_CODE_OAUTH_TOKEN
+)
+```
+
+Attach the policy and provider (when running from a checkout, or copy `examples/openshell/review-policy.yaml` to `/etc/anvil-review/review-policy.yaml`):
+
+```bash
+--sandbox-backend openshell \
+  --harness claude --model <pinned-claude-model> \
+  --openshell-policy examples/openshell/review-policy.yaml \
+  --openshell-provider claude-review
+```
+
+#### Local Inference via `pi` + Anvil Serving Router (Zero Cloud API Keys)
+
+For local, offline-capable reviews via an OpenAI-compatible Anvil Serving router with zero third-party cloud API keys or OAuth token expiry, route `pi` through [`examples/openshell/local-router-provider.yaml`](../examples/openshell/local-router-provider.yaml) (using synthetic TLS endpoint `router.example.test:443`, or enabling its commented `127.0.0.1:30000` gateway-loopback alternative when the router runs on the OpenShell gateway host). Because host `~/.pi` is not bind-mounted and OpenShell stages do not forward host `PI_CODING_AGENT_DIR`, pre-configure Pi's non-secret model/router base URL inside the disposable review image or template so it targets the gateway-routed endpoint cleanly:
+
+```bash
+openshell provider profile import --file examples/openshell/local-router-provider.yaml
+# Omit --credential when your gateway-local Anvil Serving router needs no bearer token;
+# pass `--credential ANVIL_ROUTER_TOKEN` if router authentication is enabled.
+openshell provider create --name local-pi-review --type anvil-review-local-router
+```
+
+Run `serve` or `run` with `--sandbox-backend openshell --harness pi` and an explicitly pinned local model:
+
+```bash
+--sandbox-backend openshell \
+  --harness pi --model <pinned-local-model> \
+  --openshell-policy examples/openshell/review-policy.yaml \
+  --openshell-provider local-pi-review
+```
+
+#### `agy` Harness Policy (Operator Host / Interactive Session Only)
+
+As an **operator deployment policy** (not runtime-enforced in code), keep `agy` strictly **operator-host / interactive-session only** (`anvil-review run` on trusted repositories). Because `agy` authenticates against the user's interactive desktop/IDE session rather than a container-isolated headless token, do not configure `agy` inside unattended containerized `anvil-review serve` OpenShell sandboxes.
+
+### Codex Subscription Auth (Gateway OAuth Refresh + Non-Secret Stub)
+
+Never bind-mount your host `~/.codex/auth.json` into a sandbox: host `auth.json` holds long-lived OAuth refresh tokens that would expose account credentials to any untrusted code evaluated inside the container. Instead, keep refresh credentials strictly on the OpenShell gateway using [`examples/openshell/codex-subscription-provider.yaml`](../examples/openshell/codex-subscription-provider.yaml) (`env_vars: []` so the gateway does not inject `CODEX_ACCESS_TOKEN`, which `codex` reserves for Agent Identity JWTs and gives precedence over `auth.json`; `websocket_credential_rewrite: true`; `allow_uninspected_credentials: false`; egress scoped strictly to `chatgpt.com:443` and `api.openai.com:443` for `/usr/local/bin/codex`, with `auth.openai.com` kept gateway-only):
+
+```bash
+# Illustrative OpenShell 0.1.6 gateway onboarding (lint the profile with:
+# PYTHONPATH=src ANVIL_REVIEW_LIVE_OPENSHELL=1 uv run --no-project --with pytest pytest tests/test_examples_openshell.py -k lint;
+# verify live gateway execution and Codex WebSocket header rewriting in your environment)
+openshell provider profile import --file examples/openshell/codex-subscription-provider.yaml
+openshell provider create --name codex-review --type anvil-review-codex-sub --runtime-credentials
+openshell provider refresh configure \
+  --credential-key CODEX_ACCESS_TOKEN \
+  --strategy oauth2-refresh-token \
+  --material token_url=https://auth.openai.com/oauth/token \
+  --material client_id=<CODEX_OAUTH_CLIENT_ID> \
+  --secret-material-env refresh_token=CODEX_REFRESH_TOKEN \
+  codex-review
+```
+
+Render `/sandbox/.codex/auth.json` from [`examples/openshell/codex-auth-stub.json`](../examples/openshell/codex-auth-stub.json) during **container/entrypoint startup** (not only image build time, so `last_refresh` never ages out):
+
+1. Populate `tokens.id_token` with a synthetic three-part base64url JWT: base64url-encode (without `=` padding) the header `{"alg":"none","typ":"JWT"}`, payload `{"sub":"sandbox"}`, and a non-empty synthetic third segment (for example `c3R1Yg`, unpadded base64url for `stub`), joined as `<base64url(header)>.<base64url(payload)>.c3R1Yg` (Codex CLI `0.153.4` rejects an empty third segment) so `codex` accepts `auth_mode: "chatgpt"` without storing real user identity claims.
+2. Set `tokens.account_id` to your non-secret ChatGPT account/workspace ID if required by your workspace routing, or `null` / remove the key when unused so `codex` does not send a literal placeholder `ChatGPT-Account-ID` header.
+3. Set `last_refresh` to the current UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) on startup, while keeping `tokens.refresh_token` as `""` and `tokens.access_token` as a non-secret placeholder sent as the bearer value, which OpenShell's L7 proxy substitutes in the outbound `Authorization` header on HTTPS and WebSocket requests to `chatgpt.com:443` and `api.openai.com:443`.
+
+Attach the policy and provider on `serve` or `run`:
+
+```bash
+--sandbox-backend openshell \
+  --harness codex --model <pinned-codex-model> \
+  --openshell-policy examples/openshell/review-policy.yaml \
+  --openshell-provider codex-review
+```
+
+Verify, rotate, or revoke gateway-managed refresh credentials without modifying images or exposing tokens to sandboxes:
+
+```bash
+openshell provider refresh status --credential-key CODEX_ACCESS_TOKEN codex-review
+openshell provider refresh rotate --credential-key CODEX_ACCESS_TOKEN codex-review
+openshell provider refresh delete --credential-key CODEX_ACCESS_TOKEN codex-review
+```
+
+After re-authenticating Codex on the operator host, re-run `openshell provider refresh configure` with the updated `CODEX_REFRESH_TOKEN` environment variable.
 
 ### Model Pinning
 
@@ -252,6 +372,8 @@ Attach your configured inference credential provider via `--openshell-provider <
 ## 8. Complete Production Launch Example (Split-Port + OpenShell)
 
 ```bash
+# Copy examples/openshell/review-policy.yaml to /etc/anvil-review/review-policy.yaml when
+# installing without a source checkout.
 export ANVIL_REVIEW_WEBHOOK_SECRET="replace-with-runtime-secret"
 export ANVIL_REVIEW_APP_ID="123456"
 export ANVIL_REVIEW_PRIVATE_KEY_PATH="/etc/anvil-review/github-app.pem"
@@ -272,8 +394,9 @@ anvil-review serve \
   --tier auto \
   --sandbox-backend openshell \
   --openshell-gateway review-gateway \
-  --openshell-policy /etc/anvil-review/openshell-review-policy.yaml \
+  --openshell-policy /etc/anvil-review/review-policy.yaml \
   --openshell-provider claude-review \
+  --openshell-provider codex-review \
   --openshell-cpu 2 \
   --openshell-memory 4Gi
 ```

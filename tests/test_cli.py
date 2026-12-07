@@ -233,6 +233,8 @@ def test_run_omits_stages_for_auto_tier_and_forwards_sandbox_and_public_base_url
             "/usr/local/bin/openshell",
             "--openshell-gateway",
             "gw-main",
+            "--openshell-from",
+            "python:3.13-slim",
             "--openshell-policy",
             "/etc/openshell/ro.yaml",
             "--openshell-provider",
@@ -263,6 +265,7 @@ def test_run_omits_stages_for_auto_tier_and_forwards_sandbox_and_public_base_url
     assert cfg.backend == "openshell"
     assert cfg.openshell_binary == "/usr/local/bin/openshell"
     assert cfg.gateway == "gw-main"
+    assert cfg.from_image == "python:3.13-slim"
     assert cfg.policy_path == "/etc/openshell/ro.yaml"
     assert cfg.providers == ("anthropic", "openai")
     assert cfg.cpu == "2"
@@ -383,6 +386,49 @@ def test_run_rejects_invalid_public_base_url_and_conflicting_openshell_flags(
     assert not called
     err_os = json.loads(capsys.readouterr().err)
     assert err_os["ok"] is False
+
+    rc_os_both = main(
+        [
+            "run",
+            "--repo",
+            str(tmp_path),
+            "--base",
+            "main",
+            "--out",
+            str(tmp_path / "out"),
+            "--sandbox-backend",
+            "openshell",
+            "--openshell-template",
+            "tpl",
+            "--openshell-from",
+            "python:3.13-slim",
+        ]
+    )
+    assert rc_os_both == 2
+    assert not called
+    err_os_both = json.loads(capsys.readouterr().err)
+    assert err_os_both["ok"] is False
+
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_from_test")
+    rc_srv_from = main(
+        [
+            "serve",
+            "--sandbox-backend",
+            "openshell",
+            "--openshell-from",
+            "python:3.13-slim",
+            "--harness",
+            "mock",
+            "--cases-dir",
+            str(tmp_path / "cases-from"),
+            "--db-path",
+            ":memory:",
+            "--check-config",
+            "--json",
+        ]
+    )
+    assert rc_srv_from == 0
+    capsys.readouterr()
 
     rc_stage = main(
         [
@@ -544,7 +590,13 @@ def test_serve_security_defaults_and_secret_hygiene(
     parser = build_parser()
     serve_args = parser.parse_args(["serve"])
     assert serve_args.bind_host == "127.0.0.1"
-    assert serve_args.allow_unsandboxed_forks is False
+    assert serve_args.allow_unsandboxed_reviews is False
+
+    # Legacy --allow-unsandboxed-forks flag must fail loudly without alias
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["serve", "--allow-unsandboxed-forks"])
+    assert exc_info.value.code == 2
+    assert "--allow-unsandboxed-forks" in capsys.readouterr().err
 
     # Ensure no literal secret flags exist on `serve`
     option_strings = {
@@ -634,6 +686,8 @@ def test_serve_check_config_and_runtime_wiring(
             "serve",
             "--model",
             "claude-test-model",
+            "--sandbox-backend",
+            "openshell",
             "--cases-dir",
             str(tmp_path / "cases"),
             "--db-path",
@@ -654,9 +708,83 @@ def test_serve_check_config_and_runtime_wiring(
     assert summary["ok"] is True
     assert summary["mode"] == "split"
     assert summary["bind_host"] == "127.0.0.1"
-    assert summary["allow_unsandboxed_forks"] is False
+    assert summary["sandbox_backend"] == "openshell"
+    assert summary["allow_unsandboxed_reviews"] is False
     assert summary["github_configured"] is True
     assert summary["app_id"] == "4242"
+
+    # Unsandboxed non-mock serve --check-config fails closed with exit 2 unless overridden or openshell
+    rc_unsandboxed = main(
+        [
+            "serve",
+            "--model",
+            "claude-test-model",
+            "--cases-dir",
+            str(tmp_path / "cases-unsandboxed"),
+            "--db-path",
+            ":memory:",
+            "--check-config",
+        ]
+    )
+    assert rc_unsandboxed == 2
+    assert "external_review_requires_openshell" in json.loads(capsys.readouterr().err)["error"]
+
+    # Mixed mock + claude stage override is NOT exempt and fails with exit 2
+    rc_mixed = main(
+        [
+            "serve",
+            "--harness",
+            "mock",
+            "--stage-harness",
+            "verifier_judge=claude",
+            "--stage-model",
+            "verifier_judge=claude-test-model",
+            "--cases-dir",
+            str(tmp_path / "cases-mixed"),
+            "--db-path",
+            ":memory:",
+            "--check-config",
+        ]
+    )
+    assert rc_mixed == 2
+    assert "external_review_requires_openshell" in json.loads(capsys.readouterr().err)["error"]
+
+    # All-mock configuration (with tier=auto) is exempt and passes without openshell
+    rc_mock = main(
+        [
+            "serve",
+            "--harness",
+            "mock",
+            "--cases-dir",
+            str(tmp_path / "cases-mock"),
+            "--db-path",
+            ":memory:",
+            "--check-config",
+            "--json",
+        ]
+    )
+    assert rc_mock == 0
+    mock_summary = json.loads(capsys.readouterr().out)
+    assert mock_summary["sandbox_backend"] == "local"
+    assert mock_summary["allow_unsandboxed_reviews"] is False
+
+    # Explicit --allow-unsandboxed-reviews permits local serve --check-config
+    rc_override = main(
+        [
+            "serve",
+            "--model",
+            "claude-test-model",
+            "--allow-unsandboxed-reviews",
+            "--cases-dir",
+            str(tmp_path / "cases-override"),
+            "--db-path",
+            ":memory:",
+            "--check-config",
+            "--json",
+        ]
+    )
+    assert rc_override == 0
+    assert json.loads(capsys.readouterr().out)["allow_unsandboxed_reviews"] is True
 
     # Verify build_serve_runtime directly with and without GitHub credentials
     args_with_gh = build_parser().parse_args(
@@ -664,6 +792,8 @@ def test_serve_check_config_and_runtime_wiring(
             "serve",
             "--model",
             "claude-test-model",
+            "--sandbox-backend",
+            "openshell",
             "--cases-dir",
             str(tmp_path / "cases2"),
             "--db-path",
@@ -674,7 +804,7 @@ def test_serve_check_config_and_runtime_wiring(
     try:
         assert rt_gh.github_configured is True
         assert isinstance(rt_gh.publisher, GitHubReviewPublisher)
-        assert rt_gh.coordinator_config.allow_unsandboxed_forks is False
+        assert rt_gh.coordinator_config.allow_unsandboxed_reviews is False
     finally:
         rt_gh.store.close()
 
@@ -685,6 +815,8 @@ def test_serve_check_config_and_runtime_wiring(
             "serve",
             "--model",
             "claude-test-model",
+            "--sandbox-backend",
+            "openshell",
             "--cases-dir",
             str(tmp_path / "cases3"),
             "--db-path",
@@ -737,6 +869,7 @@ def test_serve_live_ephemeral_loopback_split_ports_and_supersede_wiring(
             "serve",
             "--model",
             "claude-test-model",
+            "--allow-unsandboxed-reviews",
             "--bind-host",
             "127.0.0.1",
             "--bind-port",
@@ -1029,6 +1162,8 @@ def test_real_run_tier_skip_and_serve_pem_env_and_interrupt_cleanup(
             "serve",
             "--model",
             "claude-test-model",
+            "--sandbox-backend",
+            "openshell",
             "--bind-host",
             "0.0.0.0",
             "--allow-non-loopback",
@@ -1055,6 +1190,7 @@ def test_real_run_tier_skip_and_serve_pem_env_and_interrupt_cleanup(
             "serve",
             "--model",
             "claude-test-model",
+            "--allow-unsandboxed-reviews",
             "--bind-port",
             "0",
             "--cases-dir",
@@ -1147,6 +1283,7 @@ def test_run_serve_loop_unwinds_without_deadlock_if_thread_start_fails(
             "serve",
             "--model",
             "claude-test-model",
+            "--allow-unsandboxed-reviews",
             "--bind-port",
             "0",
             "--cases-bind-port",
@@ -1178,6 +1315,7 @@ def test_run_serve_loop_unwinds_without_deadlock_if_thread_start_fails(
             "serve",
             "--model",
             "claude-test-model",
+            "--allow-unsandboxed-reviews",
             "--bind-port",
             "0",
             "--cases-bind-port",
@@ -1218,6 +1356,7 @@ def test_run_serve_loop_terminates_cleanly_on_sigterm(
             "serve",
             "--model",
             "claude-test-model",
+            "--allow-unsandboxed-reviews",
             "--bind-port",
             "0",
             "--cases-dir",
@@ -1416,6 +1555,8 @@ def test_cli_model_pinning_flags_envvars_and_fail_closed_exit_codes(
     rc_srv_env = main(
         [
             "serve",
+            "--sandbox-backend",
+            "openshell",
             "--cases-dir",
             str(tmp_path / "cases-srv-ok"),
             "--db-path",
@@ -1697,4 +1838,1226 @@ def test_cli_compare_and_validate_subcommands(
     assert Path(captured_corpus["baseline_receipt"]).resolve() == receipt_path.resolve()
     assert captured_corpus["baseline_profile"] == "no_explorer_ablation"
 
+
+def test_run_serve_loop_startup_crash_recovery_before_coordinator_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_crash_recovery_test")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+
+    db_path = tmp_path / "queue-recovery.sqlite3"
+    cases_dir = tmp_path / "cases-recovery"
+
+    # Seed DB before startup with 2 interrupted 'running' jobs (plus 1 untouched 'completed' job)
+    with cli.QueueStore(db_path) as seed_store:
+        j1, _ = seed_store.enqueue_job("acme/widget", 10, "sha-run-1", now_ts=10.0)
+        assert seed_store.claim_next_ready_job(now_ts=10.0) is not None
+        assert seed_store.set_job_check_run_id(j1.job_id, 6001) is True
+
+        j2, _ = seed_store.enqueue_job("acme/widget", 11, "sha-run-2", now_ts=11.0)
+        assert seed_store.claim_next_ready_job(now_ts=11.0) is not None
+        assert seed_store.set_job_check_run_id(j2.job_id, 6002) is True
+
+        j_done, _ = seed_store.enqueue_job("acme/widget", 12, "sha-done", now_ts=12.0)
+        assert seed_store.claim_next_ready_job(now_ts=12.0) is not None
+        assert seed_store.complete_job(j_done.job_id, status="completed") is True
+
+    # serve --check-config must remain read-only and NOT transition seeded running jobs
+    assert (
+        main(
+            [
+                "serve",
+                "--check-config",
+                "--harness",
+                "mock",
+                "--db-path",
+                str(db_path),
+                "--cases-dir",
+                str(cases_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    with cli.QueueStore(db_path) as verify_ro:
+        assert verify_ro.get_job(j1.job_id).status == "running"  # type: ignore[union-attr]
+
+    args = build_parser().parse_args(
+        [
+            "serve",
+            "--harness",
+            "mock",
+            "--bind-port",
+            "0",
+            "--cases-dir",
+            str(cases_dir),
+            "--db-path",
+            str(db_path),
+        ]
+    )
+    runtime = build_serve_runtime(args)
+
+    call_order: list[str] = []
+    interrupted_seen: list[tuple[str, int | None]] = []
+
+    class RecordingAndPartialFailPublisher:
+        def on_queued(self, job: Any, *, details_url: str | None = None) -> dict[str, Any] | None:
+            del job, details_url
+            return None
+
+        def on_in_progress(self, job: Any, *, details_url: str | None = None) -> dict[str, Any] | None:
+            del job, details_url
+            return None
+
+        def on_completed(
+            self, job: Any, result: Any, *, details_url: str | None = None
+        ) -> dict[str, Any] | None:
+            del job, result, details_url
+            return None
+
+        def on_failed(
+            self,
+            job: Any,
+            error: str,
+            *,
+            result: Any = None,
+            details_url: str | None = None,
+        ) -> dict[str, Any] | None:
+            del job, error, result, details_url
+            return None
+
+        def on_interrupted(self, job: Any) -> dict[str, Any] | None:
+            call_order.append(f"on_interrupted:{job.job_id}")
+            interrupted_seen.append((job.job_id, job.check_run_id))
+            if job.job_id == j1.job_id:
+                raise RuntimeError("Check Run closure error Bearer ghp_serve_secret_456")
+            return {
+                "status": "completed",
+                "conclusion": "cancelled",
+                "cleanup_complete": True,
+            }
+
+    runtime.publisher = RecordingAndPartialFailPublisher()
+    runtime.coordinator.publisher = runtime.publisher
+
+    orig_create_app_servers = cli.create_app_servers
+
+    def _wrapped_create_app_servers(*args: Any, **kwargs: Any) -> Any:
+        call_order.append("create_app_servers")
+        return orig_create_app_servers(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "create_app_servers", _wrapped_create_app_servers)
+
+    orig_start = runtime.coordinator.start
+
+    def _wrapped_start() -> None:
+        call_order.append("coordinator.start")
+        orig_start()
+
+    monkeypatch.setattr(runtime.coordinator, "start", _wrapped_start)
+
+    stop_ev = threading.Event()
+    redelivery_response: dict[str, Any] = {}
+
+    def _on_ready(servers: Any) -> None:
+        # Send same-SHA webhook redelivery after startup recovery & coordinator start
+        body_bytes = json.dumps(
+            {
+                "action": "synchronize",
+                "number": 10,
+                "repository": {"full_name": "acme/widget", "private": True},
+                "pull_request": {
+                    "number": 10,
+                    "title": "PR 10",
+                    "head": {
+                        "sha": "sha-run-1",
+                        "repo": {"full_name": "acme/widget", "fork": False},
+                    },
+                    "base": {"ref": "main", "repo": {"full_name": "acme/widget"}},
+                },
+            }
+        ).encode("utf-8")
+        import hashlib
+        import hmac
+        import urllib.request
+
+        sig = "sha256=" + hmac.new(
+            b"whsec_crash_recovery_test", body_bytes, hashlib.sha256
+        ).hexdigest()
+        port = int(servers.webhook_server.server_address[1])
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/webhook",
+            data=body_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-redelivery-run-1",
+                "X-Hub-Signature-256": sig,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            redelivery_response["status"] = resp.status
+            redelivery_response["body"] = json.loads(resp.read().decode("utf-8"))
+        stop_ev.set()
+
+    with caplog.at_level("WARNING"):
+        rc = run_serve_loop(runtime, stop_event=stop_ev, on_ready=_on_ready, emit_json=True)
+    assert rc == 0
+    capsys.readouterr()
+
+    assert all("ghp_serve_secret_456" not in r.message for r in caplog.records)
+    assert any("REDACTED" in r.message for r in caplog.records)
+
+    # Recovery + on_interrupted ran strictly BEFORE create_app_servers() and coordinator.start()
+    assert call_order == [
+        f"on_interrupted:{j1.job_id}",
+        f"on_interrupted:{j2.job_id}",
+        "create_app_servers",
+        "coordinator.start",
+    ]
+    assert interrupted_seen == [(j1.job_id, 6001), (j2.job_id, 6002)]
+    assert redelivery_response["status"] == 202
+    assert redelivery_response["body"]["ok"] is True
+    assert redelivery_response["body"]["action"] == "trigger_review"
+
+    with cli.QueueStore(db_path) as check_store:
+        row1 = check_store.get_job(j1.job_id)
+        row2 = check_store.get_job(j2.job_id)
+        done_row = check_store.get_job(j_done.job_id)
+        assert row1 is not None and row1.status == "failed"
+        assert row1.error == "interrupted: server restarted"
+        assert row2 is not None and row2.status == "failed"
+        assert row2.error == "interrupted: server restarted"
+        assert done_row is not None and done_row.status == "completed"
+
+        # Same-SHA redelivery created a fresh job (not reusing row1)
+        pr10_jobs = check_store.list_jobs(repo_full_name="acme/widget", pr_number=10)
+        assert len(pr10_jobs) == 2
+        assert pr10_jobs[1].job_id != j1.job_id
+        assert pr10_jobs[1].head_sha == "sha-run-1"
+        assert redelivery_response["body"]["job_id"] == pr10_jobs[1].job_id
+
+
+def test_serve_sigterm_during_startup_recovery_stops_before_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable on this platform")
+
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_sigterm_recovery")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+
+    db_path = tmp_path / "queue-sigterm-recovery.sqlite3"
+    cases_dir = tmp_path / "cases-sigterm-recovery"
+
+    with cli.QueueStore(db_path) as seed_store:
+        j1, _ = seed_store.enqueue_job("acme/widget", 20, "sha-stop-1", now_ts=10.0)
+        assert seed_store.claim_next_ready_job(now_ts=10.0) is not None
+        assert seed_store.set_job_check_run_id(j1.job_id, 7001) is True
+
+        j2, _ = seed_store.enqueue_job("acme/widget", 21, "sha-stop-2", now_ts=11.0)
+        assert seed_store.claim_next_ready_job(now_ts=11.0) is not None
+        assert seed_store.set_job_check_run_id(j2.job_id, 7002) is True
+
+    args = build_parser().parse_args(
+        [
+            "serve",
+            "--harness",
+            "mock",
+            "--bind-port",
+            "0",
+            "--cases-dir",
+            str(cases_dir),
+            "--db-path",
+            str(db_path),
+        ]
+    )
+    runtime = build_serve_runtime(args)
+
+    interrupted_jobs: list[str] = []
+
+    class _SigtermTriggerPublisher:
+        def on_queued(self, job: Any, *, details_url: str | None = None) -> dict[str, Any] | None:
+            del job, details_url
+            return None
+
+        def on_in_progress(self, job: Any, *, details_url: str | None = None) -> dict[str, Any] | None:
+            del job, details_url
+            return None
+
+        def on_completed(self, job: Any, outcome: Any, *, details_url: str | None = None) -> dict[str, Any] | None:
+            del job, outcome, details_url
+            return None
+
+        def on_failed(self, job: Any, error: str, *, details_url: str | None = None) -> dict[str, Any] | None:
+            del job, error, details_url
+            return None
+
+        def on_interrupted(self, job: Any) -> dict[str, Any] | None:
+            interrupted_jobs.append(job.job_id)
+            signal.raise_signal(signal.SIGTERM)
+            return {
+                "status": "completed",
+                "conclusion": "cancelled",
+                "cleanup_complete": True,
+            }
+
+    runtime.publisher = _SigtermTriggerPublisher()
+    runtime.coordinator.publisher = runtime.publisher
+
+    def _fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Socket binding or coordinator start must not run after SIGTERM in recovery")
+
+    monkeypatch.setattr(cli, "create_app_servers", _fail_if_called)
+    monkeypatch.setattr(runtime.coordinator, "start", _fail_if_called)
+
+    def _prior_sigterm_handler(signum: int, _frame: Any) -> None:
+        del signum
+
+    saved_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _prior_sigterm_handler)
+    try:
+        rc = run_serve_loop(runtime, emit_json=True)
+        assert rc == 0
+        assert signal.getsignal(signal.SIGTERM) is _prior_sigterm_handler
+    finally:
+        signal.signal(signal.SIGTERM, saved_term)
+
+    assert len(interrupted_jobs) == 1
+    with cli.QueueStore(db_path) as check_store:
+        pending_ids = {job.job_id for job in check_store.list_pending_interrupted_cleanups()}
+        assert interrupted_jobs[0] not in pending_ids
+        remaining = {j1.job_id, j2.job_id} - set(interrupted_jobs)
+        assert remaining.issubset(pending_ids)
+
+
+def test_run_serve_loop_startup_recovery_with_real_github_publisher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from http import HTTPStatus
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_real_pub_recovery")
+    monkeypatch.setenv("ANVIL_REVIEW_APP_ID", "42")
+    monkeypatch.setenv("ANVIL_REVIEW_TEST_PEM", "FAKE-PEM-NOT-REAL")
+    monkeypatch.setattr(
+        "anvil_review.github_client.generate_app_jwt",
+        lambda app_id, pem, now=None, ttl_s=540: "eyJtest.eyJclaims.sig",
+    )
+
+    patch_calls: list[tuple[str, dict[str, Any]]] = []
+    fail_6001 = {"enabled": True}
+
+    class FakeGitHubHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path == "/app/installations/999/access_tokens":
+                payload = b'{"token":"ghs_loopback_tok","expires_at":"2099-01-01T00:00:00Z"}'
+                self.send_response(HTTPStatus.CREATED)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            patch_calls.append((self.path, body))
+            if self.path == "/repos/acme/widget/check-runs/6001":
+                if fail_6001["enabled"]:
+                    err = json.dumps(
+                        {"message": "Transient 500 Bearer ghp_gh_pub_secret_1"}
+                    ).encode("utf-8")
+                    self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                ok = json.dumps({"id": 6001, **body}).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(ok)))
+                self.end_headers()
+                self.wfile.write(ok)
+                return
+            if self.path == "/repos/acme/widget/check-runs/6002":
+                ok = json.dumps({"id": 6002, **body}).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(ok)))
+                self.end_headers()
+                self.wfile.write(ok)
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    gh_server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHubHandler)
+    gh_port = int(gh_server.server_address[1])
+    gh_thread = threading.Thread(target=gh_server.serve_forever, daemon=True)
+    gh_thread.start()
+
+    db_path = tmp_path / "queue-real-pub.sqlite3"
+    cases_dir = tmp_path / "cases-real-pub"
+    try:
+        with cli.QueueStore(db_path) as seed_store:
+            j1, _ = seed_store.enqueue_job(
+                "acme/widget",
+                10,
+                "sha-gh-1",
+                payload={"installation": {"id": 999}},
+                now_ts=10.0,
+            )
+            assert seed_store.claim_next_ready_job(now_ts=10.0) is not None
+            assert seed_store.set_job_check_run_id(j1.job_id, 6001) is True
+
+            j2, _ = seed_store.enqueue_job(
+                "acme/widget",
+                11,
+                "sha-gh-2",
+                payload={"installation": {"id": 999}},
+                now_ts=11.0,
+            )
+            assert seed_store.claim_next_ready_job(now_ts=11.0) is not None
+            assert seed_store.set_job_check_run_id(j2.job_id, 6002) is True
+
+        serve_argv = [
+            "serve",
+            "--harness",
+            "mock",
+            "--bind-port",
+            "0",
+            "--cases-dir",
+            str(cases_dir),
+            "--db-path",
+            str(db_path),
+            "--app-id",
+            "42",
+            "--private-key-env",
+            "ANVIL_REVIEW_TEST_PEM",
+            "--api-base-url",
+            f"http://127.0.0.1:{gh_port}",
+            "--bot-mention",
+            "@custom-review",
+        ]
+        args = build_parser().parse_args(serve_argv)
+        runtime = build_serve_runtime(args)
+        assert runtime.github_configured is True
+        assert isinstance(runtime.publisher, GitHubReviewPublisher)
+        assert runtime.coordinator.publisher is runtime.publisher
+        # Avoid 500 retry sleep in loopback test
+        assert runtime.client is not None
+        runtime.client._max_retries = 0
+
+        stop_ev = threading.Event()
+        redelivery: dict[str, Any] = {}
+
+        def _on_ready(servers: Any) -> None:
+            body_bytes = json.dumps(
+                {
+                    "action": "synchronize",
+                    "number": 10,
+                    "repository": {"full_name": "acme/widget", "private": True},
+                    "pull_request": {
+                        "number": 10,
+                        "title": "PR 10",
+                        "head": {
+                            "sha": "sha-gh-1",
+                            "repo": {"full_name": "acme/widget", "fork": False},
+                        },
+                        "base": {"ref": "main", "repo": {"full_name": "acme/widget"}},
+                    },
+                }
+            ).encode("utf-8")
+            import hashlib
+            import hmac
+            import urllib.request
+
+            sig = "sha256=" + hmac.new(
+                b"whsec_real_pub_recovery", body_bytes, hashlib.sha256
+            ).hexdigest()
+            port = int(servers.webhook_server.server_address[1])
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/webhook",
+                data=body_bytes,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Delivery": "deliv-real-pub-redeliv-1",
+                    "X-Hub-Signature-256": sig,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                redelivery["status"] = resp.status
+                redelivery["body"] = json.loads(resp.read().decode("utf-8"))
+            stop_ev.set()
+
+        with caplog.at_level("WARNING"):
+            rc = run_serve_loop(runtime, stop_event=stop_ev, on_ready=_on_ready, emit_json=True)
+        assert rc == 0
+        capsys.readouterr()
+
+        # Verify actual Check Run PATCH calls (6001 failed with redacted log; 6002 cancelled with custom mention)
+        matched_6001 = [body for path, body in patch_calls if path == "/repos/acme/widget/check-runs/6001"]
+        matched_6002 = [body for path, body in patch_calls if path == "/repos/acme/widget/check-runs/6002"]
+        assert len(matched_6001) == 1
+        assert len(matched_6002) == 1
+        assert matched_6002[0]["status"] == "completed"
+        assert matched_6002[0]["conclusion"] == "cancelled"
+        assert matched_6002[0]["external_id"] == j2.job_id
+        assert "`@custom-review`" in matched_6002[0]["output"]["summary"]
+        assert all("ghp_gh_pub_secret_1" not in r.message for r in caplog.records)
+        assert any("REDACTED" in r.message for r in caplog.records)
+
+        assert redelivery["status"] == 202
+        assert redelivery["body"]["action"] == "trigger_review"
+
+        with cli.QueueStore(db_path) as check_store:
+            pr10_jobs = check_store.list_jobs(repo_full_name="acme/widget", pr_number=10)
+            assert len(pr10_jobs) == 2
+            assert pr10_jobs[0].status == "failed"
+            assert pr10_jobs[0].error == "interrupted: server restarted"
+            assert pr10_jobs[0].cleanup_pending is True
+            assert check_store.get_job(j2.job_id).cleanup_pending is False  # type: ignore[union-attr]
+            assert pr10_jobs[1].job_id != j1.job_id
+            assert redelivery["body"]["job_id"] == pr10_jobs[1].job_id
+
+        # Second restart recovers pending Check Run 6001 once GitHub succeeds (and does not re-PATCH 6002)
+        patch_calls.clear()
+        fail_6001["enabled"] = False
+        runtime2 = build_serve_runtime(build_parser().parse_args(serve_argv))
+        assert runtime2.client is not None
+        runtime2.client._max_retries = 0
+        stop_ev2 = threading.Event()
+        stop_ev2.set()
+        assert run_serve_loop(runtime2, stop_event=stop_ev2, emit_json=True) == 0
+        capsys.readouterr()
+
+        assert [path for path, _ in patch_calls] == ["/repos/acme/widget/check-runs/6001"]
+        assert patch_calls[0][1]["conclusion"] == "cancelled"
+        with cli.QueueStore(db_path) as final_store:
+            assert final_store.get_job(j1.job_id).cleanup_pending is False  # type: ignore[union-attr]
+            assert final_store.list_pending_interrupted_cleanups() == []
+    finally:
+        gh_server.shutdown()
+        gh_server.server_close()
+        gh_thread.join(timeout=2.0)
+
+
+def test_host_harness_is_not_registered_and_rejected_outside_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from anvil_review import harnesses
+    from anvil_review.compare import CompareConfigError
+    from anvil_review.coordinator import CoordinatorConfig
+    from anvil_review.eval_harness import EvalConfigError, run_ablation, run_evaluation
+    from anvil_review.harnesses import HOST_HARNESS_RUN_ONLY_ERROR, probe_harnesses
+
+    assert "host" not in harnesses._REGISTRY
+    assert "host" not in probe_harnesses()
+
+    monkeypatch.delenv("ANVIL_REVIEW_WEBHOOK_SECRET", raising=False)
+    repo, base_sha = _init_sample_repo(tmp_path)
+    manifest_path = _write_eval_manifest(tmp_path)
+
+    # 1. serve rejects "host" across --harness, --stage-harness, and --harness-model (case/whitespace normalized)
+    for extra_args in (
+        ["--harness", "host"],
+        ["--harness", " HOST "],
+        ["--stage-harness", "verifier_judge=Host"],
+        ["--harness-model", "host=claude-opus-5-5"],
+    ):
+        rc = main(
+            [
+                "serve",
+                "--db-path",
+                ":memory:",
+                "--cases-dir",
+                str(tmp_path / "cases"),
+                "--check-config",
+                *extra_args,
+            ]
+        )
+        assert rc == 2
+        err_payload = json.loads(capsys.readouterr().err)
+        assert err_payload["error"] == HOST_HARNESS_RUN_ONLY_ERROR
+
+    with pytest.raises(ValueError, match=HOST_HARNESS_RUN_ONLY_ERROR):
+        CoordinatorConfig(harness_name="host")
+    with pytest.raises(ValueError, match=HOST_HARNESS_RUN_ONLY_ERROR):
+        CoordinatorConfig(harness_name="mock", stage_harnesses={"security": " HOST "})
+    with pytest.raises(ValueError, match=HOST_HARNESS_RUN_ONLY_ERROR):
+        CoordinatorConfig(harness_name="mock", harness_models={"HOST": "m1"})
+
+    # 2. eval rejects "host" across --harness, --stage-harness, --judge-harness, and --harness-model
+    for extra_args in (
+        ["--harness", "host"],
+        ["--harness", " HOST "],
+        ["--stage-harness", "security=Host"],
+        ["--harness", "mock", "--judge-harness", "host"],
+        ["--harness", "mock", "--judge-harness", "host", "--adjudicate-unmatched"],
+        ["--harness", "mock", "--harness-model", "host=opus"],
+    ):
+        rc = main(
+            [
+                "eval",
+                "--manifest",
+                str(manifest_path),
+                "--profile",
+                "single_pass",
+                *extra_args,
+            ]
+        )
+        assert rc == 2
+        err_payload = json.loads(capsys.readouterr().err)
+        assert err_payload["error"] == HOST_HARNESS_RUN_ONLY_ERROR
+
+    with pytest.raises(EvalConfigError, match=HOST_HARNESS_RUN_ONLY_ERROR):
+        run_evaluation(manifest_path, profile="single_pass", review_harness="host")
+    with pytest.raises(EvalConfigError, match=HOST_HARNESS_RUN_ONLY_ERROR):
+        run_evaluation(manifest_path, profile="single_pass", review_harness="mock", judge_harness=" HOST ")
+    with pytest.raises(EvalConfigError, match=HOST_HARNESS_RUN_ONLY_ERROR):
+        run_ablation(manifest_path, profiles=("single_pass",), review_harness="host")
+
+    # 3. compare CLI rejects "host" in candidate flags, --judge-harness, and TOML matrix
+    for cmp_args in (
+        [
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--candidate",
+            "name=bad,harness=host,model=m1",
+            "--candidate",
+            "name=ok,harness=mock",
+        ],
+        [
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--candidate",
+            "name=bad,harness=mock,stage_harness=security: HOST ",
+            "--candidate",
+            "name=ok,harness=mock",
+        ],
+        [
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--candidate",
+            "name=bad,harness=mock,harness_model=Host:m1",
+            "--candidate",
+            "name=ok,harness=mock",
+        ],
+        [
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--candidate",
+            "name=ok1,harness=mock",
+            "--candidate",
+            "name=ok2,harness=mock",
+            "--judge-harness",
+            "host",
+        ],
+        [
+            "--manifest",
+            str(manifest_path),
+            "--candidate",
+            "name=ok1,harness=mock",
+            "--candidate",
+            "name=ok2,harness=mock",
+            "--judge-harness",
+            " HOST ",
+        ],
+    ):
+        rc = main(["compare", *cmp_args])
+        assert rc == 2
+        err_payload = json.loads(capsys.readouterr().err)
+        assert err_payload["error"] == HOST_HARNESS_RUN_ONLY_ERROR
+
+    bad_matrix_toml = tmp_path / "bad-judge-matrix.toml"
+    bad_matrix_toml.write_text(
+        """
+title = "Bad Matrix"
+baseline = "m1"
+
+[judge]
+harness = "HOST"
+
+[[candidates]]
+name = "m1"
+harness = "mock"
+
+[[candidates]]
+name = "m2"
+harness = "mock"
+""",
+        encoding="utf-8",
+    )
+    rc_mat = main(
+        [
+            "compare",
+            "--manifest",
+            str(manifest_path),
+            "--matrix",
+            str(bad_matrix_toml),
+        ]
+    )
+    assert rc_mat == 2
+    assert json.loads(capsys.readouterr().err)["error"] == HOST_HARNESS_RUN_ONLY_ERROR
+    with pytest.raises(CompareConfigError, match=HOST_HARNESS_RUN_ONLY_ERROR):
+        cli.parse_candidate_spec("name=bad,harness=HOST,model=m1")
+
+
+def test_run_signal_handlers_cancel_once_and_restore_on_main_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = tmp_path / "case-sig"
+
+    sentinel_hits: list[int] = []
+
+    def prior_sigint(signum: int, _frame: Any) -> None:
+        sentinel_hits.append(signum)
+
+    def prior_sigterm(signum: int, _frame: Any) -> None:
+        sentinel_hits.append(signum)
+
+    saved_int = signal.getsignal(signal.SIGINT)
+    saved_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, prior_sigint)
+    signal.signal(signal.SIGTERM, prior_sigterm)
+    try:
+        captured_sigint: dict[str, Any] = {}
+
+        def fake_pipeline_sigint(**kwargs: Any) -> dict[str, Any]:
+            ev = kwargs["cancel_event"]
+            captured_sigint["event"] = ev
+            assert isinstance(ev, threading.Event)
+            assert not ev.is_set()
+            assert signal.getsignal(signal.SIGINT) is not prior_sigint
+            assert signal.getsignal(signal.SIGTERM) is not prior_sigterm
+
+            # First SIGINT sets cancel_event and immediately restores prior_sigint
+            signal.raise_signal(signal.SIGINT)
+            assert ev.is_set()
+            assert signal.getsignal(signal.SIGINT) is prior_sigint
+
+            # Second SIGINT invokes prior_sigint (force-interrupt path)
+            signal.raise_signal(signal.SIGINT)
+            assert sentinel_hits == [signal.SIGINT]
+
+            return {
+                "ok": False,
+                "case_id": "c-sigint",
+                "round_number": 1,
+                "head_sha": "abc123",
+                "status": "failed",
+                "tier": "light",
+                "summary": {
+                    "recommendation": "Error",
+                    "blockers": 0,
+                    "should_fix": 0,
+                    "subtract": 0,
+                    "nits": 0,
+                    "dropped": 0,
+                },
+                "outputs": {
+                    "case_html": str(tmp_path / "c.html"),
+                    "pr_comment_md": str(tmp_path / "p.md"),
+                },
+            }
+
+        monkeypatch.setattr(cli, "run_review_pipeline", fake_pipeline_sigint)
+        rc_int = main(
+            [
+                "run",
+                "--repo",
+                str(repo),
+                "--base",
+                base_sha,
+                "--out",
+                str(out_dir),
+                "--harness",
+                "mock",
+                "--json",
+            ]
+        )
+        assert rc_int == 1
+        capsys.readouterr()
+        assert signal.getsignal(signal.SIGINT) is prior_sigint
+        assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+        # Exception path still restores both handlers cleanly
+        def fake_pipeline_raises(**kwargs: Any) -> dict[str, Any]:
+            assert isinstance(kwargs["cancel_event"], threading.Event)
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(cli, "run_review_pipeline", fake_pipeline_raises)
+        with pytest.raises(RuntimeError, match="boom"):
+            main(
+                [
+                    "run",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base_sha,
+                    "--out",
+                    str(out_dir),
+                    "--harness",
+                    "mock",
+                ]
+            )
+        assert signal.getsignal(signal.SIGINT) is prior_sigint
+        assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+        # Non-main thread safely skips signal handler installation without raising ValueError
+        thread_result: dict[str, Any] = {}
+
+        def fake_pipeline_worker(**kwargs: Any) -> dict[str, Any]:
+            thread_result["cancel_event"] = kwargs.get("cancel_event")
+            assert signal.getsignal(signal.SIGINT) is prior_sigint
+            assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+            return {
+                "ok": True,
+                "case_id": "c-thread",
+                "round_number": 1,
+                "head_sha": "abc123",
+                "status": "completed",
+                "tier": "light",
+                "summary": {
+                    "recommendation": "Approve",
+                    "blockers": 0,
+                    "should_fix": 0,
+                    "subtract": 0,
+                    "nits": 0,
+                    "dropped": 0,
+                },
+                "outputs": {
+                    "case_html": str(tmp_path / "c2.html"),
+                    "pr_comment_md": str(tmp_path / "p2.md"),
+                },
+            }
+
+        monkeypatch.setattr(cli, "run_review_pipeline", fake_pipeline_worker)
+
+        def _worker() -> None:
+            try:
+                thread_result["rc"] = main(
+                    [
+                        "run",
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        base_sha,
+                        "--out",
+                        str(out_dir),
+                        "--harness",
+                        "mock",
+                        "--json",
+                    ]
+                )
+            except BaseException as exc:  # pragma: no cover - assertion guard
+                thread_result["exc"] = exc
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        capsys.readouterr()
+        assert "exc" not in thread_result
+        assert thread_result["rc"] == 0
+        assert isinstance(thread_result["cancel_event"], threading.Event)
+        assert signal.getsignal(signal.SIGINT) is prior_sigint
+        assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+    finally:
+        signal.signal(signal.SIGINT, saved_int)
+        signal.signal(signal.SIGTERM, saved_term)
+
+
+def test_run_sigterm_cancels_real_pipeline_and_restores_sig_dfl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from anvil_review import sandbox as sbx
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = tmp_path / "case-sigterm-real"
+    executor_cancel_calls = 0
+
+    class CancelObservingLocalExecutor(sbx.LocalExecutor):
+        def cancel(self) -> None:
+            nonlocal executor_cancel_calls
+            executor_cancel_calls += 1
+            super().cancel()
+
+        def execute(
+            self,
+            cmd: list[str],
+            *,
+            cwd: Path,
+            stdin_text: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> Any:
+            del cmd, cwd, stdin_text, env, timeout_s, head_sha
+            signal.raise_signal(signal.SIGTERM)
+            assert cancel_token is not None and cancel_token.wait(timeout=2.0)
+            return sbx.SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=1,
+                stdout="",
+                stderr="cancelled",
+                duration_s=0.01,
+                cancelled=True,
+                custody_verified=True,
+                teardown_status="cancelled",
+            )
+
+    monkeypatch.setattr(
+        "anvil_review.harnesses.ClaudeHarness._probe_cli_text",
+        lambda self, *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "anvil_review.pipeline.create_executor",
+        lambda cfg: CancelObservingLocalExecutor(cfg),
+    )
+
+    saved_int = signal.getsignal(signal.SIGINT)
+    saved_term = signal.getsignal(signal.SIGTERM)
+    # Test restoration when prior handler is falsy SIG_DFL (value 0)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        rc = main(
+            [
+                "run",
+                "--repo",
+                str(repo),
+                "--base",
+                base_sha,
+                "--out",
+                str(out_dir),
+                "--harness",
+                "claude",
+                "--model",
+                "claude-test-model",
+                "--tier",
+                "light",
+                "--json",
+            ]
+        )
+        assert rc == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "failed"
+        assert "cancelled" in payload["status_reason"].lower()
+        assert executor_cancel_calls >= 1
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_DFL
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGINT, saved_int)
+        signal.signal(signal.SIGTERM, saved_term)
+
+
+def test_run_host_harness_diagnostic_and_eval_judge_instance_check(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from anvil_review.eval_harness import EvalConfigError, run_evaluation
+    from anvil_review.harnesses import HOST_HARNESS_RUN_ONLY_ERROR, MockHarness
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = tmp_path / "case-host-run"
+    manifest_path = _write_eval_manifest(tmp_path)
+
+    for extra_args in (
+        ["--harness", "host"],
+        ["--harness", " HOST "],
+        ["--stage-harness", "security=Host"],
+        ["--harness-model", "host=m1"],
+    ):
+        rc = main(
+            [
+                "run",
+                "--repo",
+                str(repo),
+                "--base",
+                base_sha,
+                "--out",
+                str(out_dir),
+                *extra_args,
+            ]
+        )
+        assert rc == 2
+        err_payload = json.loads(capsys.readouterr().err)
+        assert err_payload["error"] == HOST_HARNESS_RUN_ONLY_ERROR
+
+    class HostNamedHarness(MockHarness):
+        name = "host"
+
+    with pytest.raises(EvalConfigError) as exc_info:
+        run_evaluation(
+            manifest_path,
+            profile="single_pass",
+            review_harness="mock",
+            judge_harness=None,
+            judge_harness_instance=HostNamedHarness(),
+            adjudicate_unmatched=False,
+        )
+    assert str(exc_info.value) == HOST_HARNESS_RUN_ONLY_ERROR
+
+
+def test_run_preserves_inherited_sig_ign_and_handles_reentrant_signals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = tmp_path / "case-sigign"
+
+    saved_int = signal.getsignal(signal.SIGINT)
+    saved_term = signal.getsignal(signal.SIGTERM)
+    try:
+        # 1. Inherited SIG_IGN must remain untouched across run
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+        def fake_pipeline_sigign(**kwargs: Any) -> dict[str, Any]:
+            ev = kwargs["cancel_event"]
+            assert isinstance(ev, threading.Event)
+            assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGTERM)
+            assert not ev.is_set()
+            return {
+                "ok": True,
+                "case_id": "c-sigign",
+                "round_number": 1,
+                "head_sha": "abc123",
+                "status": "completed",
+                "tier": "light",
+                "summary": {
+                    "recommendation": "Approve",
+                    "blockers": 0,
+                    "should_fix": 0,
+                    "subtract": 0,
+                    "nits": 0,
+                    "dropped": 0,
+                },
+                "outputs": {
+                    "case_html": str(tmp_path / "ci.html"),
+                    "pr_comment_md": str(tmp_path / "pi.md"),
+                },
+            }
+
+        monkeypatch.setattr(cli, "run_review_pipeline", fake_pipeline_sigign)
+        rc_ign = main(
+            [
+                "run",
+                "--repo",
+                str(repo),
+                "--base",
+                base_sha,
+                "--out",
+                str(out_dir),
+                "--harness",
+                "mock",
+                "--json",
+            ]
+        )
+        assert rc_ign == 0
+        capsys.readouterr()
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+
+        # 2. Nested SIGTERM delivered during cancel_event.set() does not deadlock
+        #    and SIGINT is already restored before cancel_event.set() executes.
+        def prior_sigint(signum: int, _frame: Any) -> None:
+            del signum
+
+        def prior_sigterm(signum: int, _frame: Any) -> None:
+            del signum
+
+        signal.signal(signal.SIGINT, prior_sigint)
+        signal.signal(signal.SIGTERM, prior_sigterm)
+
+        reentered = {"done": False, "set_calls": 0, "sigint_restored_before_set": False}
+        RealEvent = threading.Event
+
+        class ReentrantSignalEvent(RealEvent):
+            def __init__(self) -> None:
+                super().__init__()
+                self._non_reentrant_lock = threading.Lock()
+
+            def set(self) -> None:
+                reentered["set_calls"] += 1
+                if not self._non_reentrant_lock.acquire(blocking=False):
+                    raise RuntimeError("deadlock: re-entered Event.set() while lock held")
+                try:
+                    if not reentered["done"]:
+                        reentered["done"] = True
+                        reentered["sigint_restored_before_set"] = (
+                            signal.getsignal(signal.SIGINT) is prior_sigint
+                        )
+                        signal.raise_signal(signal.SIGTERM)
+                    super().set()
+                finally:
+                    self._non_reentrant_lock.release()
+
+        monkeypatch.setattr(cli.threading, "Event", ReentrantSignalEvent)
+
+        def fake_pipeline_reentrant(**kwargs: Any) -> dict[str, Any]:
+            ev = kwargs["cancel_event"]
+            signal.raise_signal(signal.SIGINT)
+            assert ev.is_set()
+            assert reentered["done"] is True
+            assert reentered["set_calls"] == 1
+            assert reentered["sigint_restored_before_set"] is True
+            return {
+                "ok": False,
+                "case_id": "c-reent",
+                "round_number": 1,
+                "head_sha": "abc123",
+                "status": "failed",
+                "tier": "light",
+                "summary": {
+                    "recommendation": "Error",
+                    "blockers": 0,
+                    "should_fix": 0,
+                    "subtract": 0,
+                    "nits": 0,
+                    "dropped": 0,
+                },
+                "outputs": {
+                    "case_html": str(tmp_path / "cr.html"),
+                    "pr_comment_md": str(tmp_path / "pr.md"),
+                },
+            }
+
+        monkeypatch.setattr(cli, "run_review_pipeline", fake_pipeline_reentrant)
+        rc_reent = main(
+            [
+                "run",
+                "--repo",
+                str(repo),
+                "--base",
+                base_sha,
+                "--out",
+                str(out_dir),
+                "--harness",
+                "mock",
+                "--json",
+            ]
+        )
+        assert rc_reent == 1
+        capsys.readouterr()
+        assert signal.getsignal(signal.SIGINT) is prior_sigint
+        assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+        # 3. Repeated SIGTERM escalates to prior_sigterm just like repeated SIGINT
+        term_hits: list[int] = []
+
+        def tracking_sigterm(signum: int, _frame: Any) -> None:
+            term_hits.append(signum)
+
+        signal.signal(signal.SIGTERM, tracking_sigterm)
+        monkeypatch.setattr(cli.threading, "Event", RealEvent)
+
+        def fake_pipeline_double_term(**kwargs: Any) -> dict[str, Any]:
+            ev = kwargs["cancel_event"]
+            signal.raise_signal(signal.SIGTERM)
+            assert ev.is_set()
+            assert signal.getsignal(signal.SIGTERM) is tracking_sigterm
+            signal.raise_signal(signal.SIGTERM)
+            assert term_hits == [signal.SIGTERM]
+            return {
+                "ok": False,
+                "case_id": "c-term2",
+                "round_number": 1,
+                "head_sha": "abc123",
+                "status": "failed",
+                "tier": "light",
+                "summary": {
+                    "recommendation": "Error",
+                    "blockers": 0,
+                    "should_fix": 0,
+                    "subtract": 0,
+                    "nits": 0,
+                    "dropped": 0,
+                },
+                "outputs": {
+                    "case_html": str(tmp_path / "ct2.html"),
+                    "pr_comment_md": str(tmp_path / "pt2.md"),
+                },
+            }
+
+        monkeypatch.setattr(cli, "run_review_pipeline", fake_pipeline_double_term)
+        rc_term2 = main(
+            [
+                "run",
+                "--repo",
+                str(repo),
+                "--base",
+                base_sha,
+                "--out",
+                str(out_dir),
+                "--harness",
+                "mock",
+                "--json",
+            ]
+        )
+        assert rc_term2 == 1
+        capsys.readouterr()
+        assert signal.getsignal(signal.SIGINT) is prior_sigint
+        assert signal.getsignal(signal.SIGTERM) is tracking_sigterm
+    finally:
+        signal.signal(signal.SIGINT, saved_int)
+        signal.signal(signal.SIGTERM, saved_term)
+
+
+def test_package_version_parity() -> None:
+    import tomllib
+
+    import anvil_review
+    from anvil_review import github_client
+
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    project_version = pyproject_data["project"]["version"]
+    assert project_version == "0.2.0"
+    assert anvil_review.__version__ == project_version
+    assert github_client._USER_AGENT == f"anvil-review/{project_version}"
 

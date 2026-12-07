@@ -7,7 +7,8 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shutil
 import signal
@@ -71,7 +72,10 @@ _PROTECTED_KEYWORDS: frozenset[str] = frozenset(
     }
 )
 
-_SAFE_SANDBOX_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
+MAX_SANDBOX_NAME_LENGTH = 19
+_SAFE_SANDBOX_NAME_RE = re.compile(
+    rf"^[a-z0-9][a-z0-9._-]{{1,{MAX_SANDBOX_NAME_LENGTH - 1}}}\Z"
+)
 _STOPPED_STATES: frozenset[str] = frozenset(
     {"stopped", "terminated", "deleted", "not_found", "exited", "completed"}
 )
@@ -96,6 +100,17 @@ class SandboxError(RuntimeError):
     """Raised when sandbox configuration, preflight, staging, or teardown fails."""
 
 
+def _clean_sandbox_token(value: str | None, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise SandboxError(f"SandboxConfig.{field_name} must be a non-empty string.")
+    cleaned = value.strip()
+    if cleaned.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", cleaned):
+        raise SandboxError(f"Invalid SandboxConfig.{field_name} {value!r}.")
+    return cleaned
+
+
 @dataclass(slots=True)
 class SandboxConfig:
     """Configuration for local or disposable OpenShell execution isolation."""
@@ -104,28 +119,83 @@ class SandboxConfig:
     openshell_binary: str = "openshell"
     gateway: str | None = None
     template: str | None = None
+    from_image: str | None = None
     policy_path: str | None = None
     providers: tuple[str, ...] = ()
     protected_sandboxes: tuple[str, ...] = DEFAULT_PROTECTED_SANDBOXES
     cpu: str | None = None
     memory: str | None = None
-    workspace_dir: str = "/workspace"
+    workspace_dir: str = "/sandbox/workspace"
 
     def __post_init__(self) -> None:
         if self.backend not in {"local", "openshell"}:
             raise SandboxError(
                 f"Unsupported sandbox backend {self.backend!r}; expected 'local' or 'openshell'."
             )
-        if not self.workspace_dir or not self.workspace_dir.startswith("/"):
+        if (
+            not isinstance(self.workspace_dir, str)
+            or not self.workspace_dir.startswith("/")
+            or "\\" in self.workspace_dir
+            or re.search(r"[\x00-\x1f\x7f]", self.workspace_dir)
+        ):
             raise SandboxError(
-                f"Sandbox workspace_dir must be an absolute POSIX path, got {self.workspace_dir!r}."
+                f"Sandbox workspace_dir must be an absolute POSIX path without control chars, got {self.workspace_dir!r}."
             )
+        if ".." in PurePosixPath(self.workspace_dir).parts:
+            raise SandboxError(
+                f"Sandbox workspace_dir must not contain '..' segments, got {self.workspace_dir!r}."
+            )
+        norm_workspace = posixpath.normpath(self.workspace_dir)
+        if norm_workspace.startswith("//"):
+            norm_workspace = "/" + norm_workspace.lstrip("/")
+        if norm_workspace == "/":
+            raise SandboxError(
+                "Sandbox workspace_dir cannot be '/'; specify a subdirectory such as '/sandbox/workspace'."
+            )
+        if PurePosixPath(norm_workspace).name == ".git":
+            raise SandboxError("Sandbox workspace_dir cannot end in '.git'.")
+        self.workspace_dir = norm_workspace
+        self.gateway = _clean_sandbox_token(self.gateway, field_name="gateway")
+        self.template = _clean_sandbox_token(self.template, field_name="template")
+        self.from_image = _clean_sandbox_token(self.from_image, field_name="from_image")
+        if self.policy_path is not None:
+            if not isinstance(self.policy_path, str) or not self.policy_path.strip():
+                raise SandboxError("SandboxConfig.policy_path must be a non-empty string.")
+            cleaned_policy = self.policy_path.strip()
+            if cleaned_policy.startswith("-") or re.search(r"[\x00-\x1f\x7f]", cleaned_policy):
+                raise SandboxError(f"Invalid SandboxConfig.policy_path {self.policy_path!r}.")
+            self.policy_path = cleaned_policy
+        self.cpu = _clean_sandbox_token(self.cpu, field_name="cpu")
+        self.memory = _clean_sandbox_token(self.memory, field_name="memory")
+        if self.template and self.from_image:
+            raise SandboxError("SandboxConfig cannot combine 'template' and 'from_image'.")
         if self.template and (self.cpu is not None or self.memory is not None):
             raise SandboxError(
                 "SandboxConfig cannot combine 'template' with inline 'cpu' or 'memory' flags."
             )
-        self.providers = tuple(self.providers)
-        self.protected_sandboxes = tuple(self.protected_sandboxes)
+        if isinstance(self.providers, (str, bytes)):
+            raise SandboxError(
+                "SandboxConfig.providers must be a sequence of provider names, not str/bytes."
+            )
+        cleaned_providers: list[str] = []
+        for raw_provider in self.providers:
+            cleaned_provider = _clean_sandbox_token(raw_provider, field_name="providers")
+            if cleaned_provider is None:
+                raise SandboxError("SandboxConfig.providers must contain non-empty strings.")
+            cleaned_providers.append(cleaned_provider)
+        self.providers = tuple(cleaned_providers)
+        if isinstance(self.protected_sandboxes, (str, bytes)):
+            raise SandboxError(
+                "SandboxConfig.protected_sandboxes must be a sequence of sandbox names, not str/bytes."
+            )
+        cleaned_protected: list[str] = []
+        for raw_name in self.protected_sandboxes:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise SandboxError(
+                    "SandboxConfig.protected_sandboxes must contain non-empty strings."
+                )
+            cleaned_protected.append(raw_name.strip())
+        self.protected_sandboxes = tuple(cleaned_protected)
 
 
 @dataclass(slots=True)
@@ -511,7 +581,7 @@ class LocalExecutor(SandboxExecutor):
 
 
 def _validate_disposable_sandbox_name(name: str, protected: tuple[str, ...]) -> None:
-    if not _SAFE_SANDBOX_NAME_RE.match(name):
+    if not _SAFE_SANDBOX_NAME_RE.fullmatch(name):
         raise SandboxError(
             f"Invalid disposable sandbox name {name!r}; must match {_SAFE_SANDBOX_NAME_RE.pattern}."
         )
@@ -580,7 +650,11 @@ def _parse_sandbox_state(stdout: str) -> str | None:
         return match.group(1).lower() if match else None
 
     if isinstance(payload, dict):
-        for container in (payload, payload.get("sandbox")):
+        sandbox_obj = payload.get("sandbox")
+        sandbox_status = (
+            sandbox_obj.get("status") if isinstance(sandbox_obj, dict) else None
+        )
+        for container in (payload, sandbox_obj, payload.get("status"), sandbox_status):
             if isinstance(container, dict):
                 for key in ("status", "state", "phase"):
                     val = container.get(key)
@@ -601,18 +675,26 @@ class OpenShellExecutor(SandboxExecutor):
         which: Callable[[str], str | None] | None = None,
         control_timeout_s: int = 60,
         grace_period_s: float = 1.0,
+        teardown_max_polls: int = 11,
+        teardown_poll_interval_s: float = 0.25,
     ) -> None:
         self.config = config or SandboxConfig(backend="openshell")
         if self.config.backend != "openshell":
             raise SandboxError(
                 f"OpenShellExecutor requires backend='openshell', got {self.config.backend!r}."
             )
+        if teardown_max_polls < 1:
+            raise SandboxError("teardown_max_polls must be >= 1.")
+        if teardown_poll_interval_s < 0.0:
+            raise SandboxError("teardown_poll_interval_s must be >= 0.0.")
         self._explicit_sandbox_name = sandbox_name
         if sandbox_name is not None:
             _validate_disposable_sandbox_name(sandbox_name, self.config.protected_sandboxes)
         self._runner = runner
         self._which = which or shutil.which
         self._control_timeout_s = control_timeout_s
+        self._teardown_max_polls = teardown_max_polls
+        self._teardown_poll_interval_s = teardown_poll_interval_s
         self._tracker = _ProcessGroupTracker(grace_period_s=grace_period_s)
         self._teardown_tracker = _ProcessGroupTracker(grace_period_s=grace_period_s)
         self._lock = threading.Lock()
@@ -625,7 +707,7 @@ class OpenShellExecutor(SandboxExecutor):
         name = (
             self._explicit_sandbox_name
             if self._explicit_sandbox_name is not None
-            else f"anvil-rev-{uuid.uuid4().hex[:12]}"
+            else f"anvil-rev-{uuid.uuid4().hex[:8]}"
         )
         _validate_disposable_sandbox_name(name, self.config.protected_sandboxes)
         return name
@@ -711,7 +793,7 @@ class OpenShellExecutor(SandboxExecutor):
         tree_sha = rev_proc.stdout.strip()
 
         tar_path = staging_root / "workspace.tar"
-        staged_dir = staging_root / "repo"
+        staged_dir = staging_root / "staged" / PurePosixPath(self.config.workspace_dir).name
         staged_dir.mkdir(parents=True, exist_ok=True)
 
         arch_proc = self._run_git(
@@ -769,6 +851,8 @@ class OpenShellExecutor(SandboxExecutor):
         ]
         if self.config.template:
             cmd.extend(["--template", self.config.template])
+        if self.config.from_image:
+            cmd.extend(["--from", self.config.from_image])
         if self.config.policy_path:
             cmd.extend(["--policy", self.config.policy_path])
         for provider in self.config.providers:
@@ -782,6 +866,7 @@ class OpenShellExecutor(SandboxExecutor):
 
     def build_upload_command(self, sandbox_name: str, staged_dir: Path) -> list[str]:
         """Build the ``openshell sandbox upload`` argv for the staged directory."""
+        upload_dest = str(PurePosixPath(self.config.workspace_dir).parent)
         return [
             self.config.openshell_binary,
             "sandbox",
@@ -790,7 +875,7 @@ class OpenShellExecutor(SandboxExecutor):
             *self._gateway_flags(),
             sandbox_name,
             str(staged_dir),
-            self.config.workspace_dir,
+            upload_dest,
         ]
 
     def build_exec_command(
@@ -900,26 +985,31 @@ class OpenShellExecutor(SandboxExecutor):
             timeout_s=self._control_timeout_s,
             tracker=self._teardown_tracker,
         )
-        get_res = self._invoke(
-            self.build_get_command(sandbox_name),
-            cwd=None,
-            stdin_text=None,
-            timeout_s=self._control_timeout_s,
-            tracker=self._teardown_tracker,
-        )
-
-        if get_res.exit_code != 0:
-            if get_res.cancelled or get_res.timed_out:
+        transient_states = {"terminating", "deleting", "stopping"}
+        for attempt in range(self._teardown_max_polls):
+            get_res = self._invoke(
+                self.build_get_command(sandbox_name),
+                cwd=None,
+                stdin_text=None,
+                timeout_s=self._control_timeout_s,
+                tracker=self._teardown_tracker,
+            )
+            if get_res.exit_code != 0:
+                if get_res.cancelled or get_res.timed_out:
+                    return False, "teardown_failed"
+                combined = f"{get_res.stderr}\n{get_res.stdout}".lower()
+                if any(hint in combined for hint in _NOT_FOUND_HINTS):
+                    return True, "deleted"
                 return False, "teardown_failed"
-            combined = f"{get_res.stderr}\n{get_res.stdout}".lower()
-            if any(hint in combined for hint in _NOT_FOUND_HINTS):
-                return True, "deleted"
-            return False, "teardown_failed"
 
-        state = _parse_sandbox_state(get_res.stdout)
-        if state in _STOPPED_STATES:
-            return True, ("deleted" if state in {"deleted", "not_found"} else "stopped")
-        return False, "teardown_failed"
+            state = _parse_sandbox_state(get_res.stdout)
+            if state in _STOPPED_STATES:
+                return True, ("deleted" if state in {"deleted", "not_found"} else "stopped")
+            if state in transient_states and attempt + 1 < self._teardown_max_polls:
+                if self._teardown_poll_interval_s > 0:
+                    time.sleep(self._teardown_poll_interval_s)
+                continue
+            return False, "teardown_failed"
 
     def execute(
         self,

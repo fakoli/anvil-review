@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
 import math
@@ -29,6 +29,8 @@ CLAIMABLE_JOB_STATUSES: tuple[str, ...] = ("queued", "debouncing")
 COMPLETABLE_STATUSES: tuple[str, ...] = ("completed", "failed")
 MAX_PAYLOAD_BYTES: int = 2 * 1024 * 1024
 MAX_ERROR_CHARS: int = 8192
+INTERRUPTED_JOB_ERROR: str = "interrupted: server restarted"
+MAX_INTERRUPTED_CLEANUP_ATTEMPTS: int = 3
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -54,7 +56,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         debounce_until REAL NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        error TEXT
+        error TEXT,
+        check_run_id INTEGER,
+        cleanup_pending INTEGER NOT NULL DEFAULT 0,
+        cleanup_attempts INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -102,6 +107,9 @@ class ReviewJob:
     created_at: str
     updated_at: str
     error: str | None = None
+    check_run_id: int | None = None
+    cleanup_pending: bool = False
+    cleanup_attempts: int = 0
 
     @property
     def payload(self) -> dict[str, Any]:
@@ -130,7 +138,18 @@ def _row_to_job(row: sqlite3.Row) -> ReviewJob:
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
         error=row["error"],
+        check_run_id=(
+            int(row["check_run_id"]) if row["check_run_id"] is not None else None
+        ),
+        cleanup_pending=bool(row["cleanup_pending"]),
+        cleanup_attempts=int(row["cleanup_attempts"]),
     )
+
+
+def _validate_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
 
 
 def _validate_pr_number(pr_number: int) -> int:
@@ -222,6 +241,20 @@ class QueueStore:
             with self._write_tx() as conn:
                 for stmt in _SCHEMA_STATEMENTS:
                     conn.execute(stmt)
+                existing_cols = {
+                    str(row["name"]).lower()
+                    for row in conn.execute("PRAGMA table_info(review_jobs)").fetchall()
+                }
+                if "check_run_id" not in existing_cols:
+                    conn.execute("ALTER TABLE review_jobs ADD COLUMN check_run_id INTEGER")
+                if "cleanup_pending" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE review_jobs ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "cleanup_attempts" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE review_jobs ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0"
+                    )
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -416,6 +449,9 @@ class QueueStore:
                 created_at=now_iso,
                 updated_at=now_iso,
                 error=None,
+                check_run_id=None,
+                cleanup_pending=False,
+                cleanup_attempts=0,
             )
             conn.execute(
                 """
@@ -434,8 +470,11 @@ class QueueStore:
                     debounce_until,
                     created_at,
                     updated_at,
-                    error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error,
+                    check_run_id,
+                    cleanup_pending,
+                    cleanup_attempts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job.job_id,
@@ -453,6 +492,9 @@ class QueueStore:
                     job.created_at,
                     job.updated_at,
                     job.error,
+                    job.check_run_id,
+                    0,
+                    0,
                 ),
             )
             return job, superseded_ids
@@ -525,6 +567,144 @@ class QueueStore:
                 WHERE job_id = ? AND status = 'running'
                 """,
                 (status, bounded_error, now_iso, job_id),
+            )
+            return cursor.rowcount == 1
+
+    def set_job_check_run_id(self, job_id: str, check_run_id: int) -> bool:
+        """Persist the GitHub Check Run ID associated with ``job_id``."""
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id must be non-empty")
+        validated_id = _validate_positive_int(check_run_id, "check_run_id")
+        with self._write_tx() as conn:
+            now_iso = _utc_now_iso()
+            cursor = conn.execute(
+                """
+                UPDATE review_jobs
+                SET check_run_id = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (validated_id, now_iso, job_id),
+            )
+            return cursor.rowcount == 1
+
+    def get_job_check_run_id(self, job_id: str) -> int | None:
+        """Return the persisted GitHub Check Run ID for ``job_id``, or ``None``."""
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id must be non-empty")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            row = self._conn.execute(
+                "SELECT check_run_id FROM review_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None or row["check_run_id"] is None:
+                return None
+            return int(row["check_run_id"])
+
+    def fail_interrupted_jobs(self) -> list[ReviewJob]:
+        """Atomically mark leftover ``running`` jobs as ``failed`` on startup.
+
+        Returns the affected :class:`ReviewJob` records carrying any persisted
+        ``check_run_id`` without requeueing them or modifying other statuses.
+        """
+        with self._write_tx() as conn:
+            stale_rows = conn.execute(
+                """
+                SELECT * FROM review_jobs
+                WHERE status = 'running'
+                ORDER BY created_at ASC, rowid ASC
+                """
+            ).fetchall()
+            if not stale_rows:
+                return []
+            now_iso = _utc_now_iso()
+            conn.execute(
+                """
+                UPDATE review_jobs
+                SET status = 'failed', error = ?, cleanup_pending = 1, updated_at = ?
+                WHERE status = 'running'
+                """,
+                (INTERRUPTED_JOB_ERROR, now_iso),
+            )
+            return [
+                replace(
+                    _row_to_job(row),
+                    status="failed",
+                    error=INTERRUPTED_JOB_ERROR,
+                    updated_at=now_iso,
+                    cleanup_pending=True,
+                )
+                for row in stale_rows
+            ]
+
+    def list_pending_interrupted_cleanups(self, *, limit: int = 100) -> list[ReviewJob]:
+        """Return bounded pending interrupted jobs requiring Check Run cleanup."""
+        validated_limit = _validate_positive_int(limit, "limit")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("QueueStore is closed")
+            rows = self._conn.execute(
+                """
+                SELECT * FROM review_jobs
+                WHERE status = 'failed' AND cleanup_pending = 1
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT ?
+                """,
+                (validated_limit,),
+            ).fetchall()
+            return [_row_to_job(row) for row in rows]
+
+    def record_interrupted_cleanup_attempt(
+        self,
+        job_id: str,
+        *,
+        max_attempts: int = MAX_INTERRUPTED_CLEANUP_ATTEMPTS,
+    ) -> tuple[int, bool]:
+        """Increment retry counter for a failed cleanup and clear ``cleanup_pending`` at cap.
+
+        Returns ``(attempt_count, exhausted)`` where ``exhausted`` is ``True`` once
+        ``attempt_count >= max_attempts``.
+        """
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id must be non-empty")
+        validated_max = _validate_positive_int(max_attempts, "max_attempts")
+        with self._write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT cleanup_attempts FROM review_jobs
+                WHERE job_id = ? AND cleanup_pending = 1
+                """,
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return 0, False
+            next_attempts = int(row["cleanup_attempts"]) + 1
+            exhausted = next_attempts >= validated_max
+            now_iso = _utc_now_iso()
+            conn.execute(
+                """
+                UPDATE review_jobs
+                SET cleanup_attempts = ?, cleanup_pending = ?, updated_at = ?
+                WHERE job_id = ? AND cleanup_pending = 1
+                """,
+                (next_attempts, 0 if exhausted else 1, now_iso, job_id),
+            )
+            return next_attempts, exhausted
+
+    def clear_interrupted_cleanup_pending(self, job_id: str) -> bool:
+        """Clear ``cleanup_pending`` after ``job_id``'s Check Run closure succeeds."""
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id must be non-empty")
+        with self._write_tx() as conn:
+            now_iso = _utc_now_iso()
+            cursor = conn.execute(
+                """
+                UPDATE review_jobs
+                SET cleanup_pending = 0, updated_at = ?
+                WHERE job_id = ? AND cleanup_pending = 1
+                """,
+                (now_iso, job_id),
             )
             return cursor.rowcount == 1
 
