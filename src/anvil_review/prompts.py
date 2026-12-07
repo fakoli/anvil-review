@@ -502,6 +502,379 @@ def _format_context_pack_section(context_pack: ContextPack | str | None) -> str:
     return f"{text}\n" if text else ""
 
 
+_MAX_PRIOR_SUMMARY_ITEMS = 25
+_MAX_PRIOR_SUMMARY_CHARS = 8_000
+_MAX_CONVERGENCE_DROPPED_ITEMS = 25
+_MAX_CONVERGENCE_DECISION_ITEMS = 30
+_MAX_CONVERGENCE_GUARD_CHARS = 8_000
+_MAX_INLINE_FIELD_CHARS = 180
+_MAX_RATIONALE_CHARS = 240
+
+
+def _item_attr(item: Any, key: str, default: Any = "") -> Any:
+    if isinstance(item, Mapping):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _truncate_sanitized_inline(value: Any, *, max_chars: int) -> str:
+    if value is None:
+        return ""
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    if max_chars > 3 and len(raw) > max_chars:
+        raw = raw[: max_chars - 3].rstrip() + "..."
+    return _sanitize_policy_inline(raw)
+
+
+def _format_line_span(item: Any) -> str:
+    ls = _item_attr(item, "line_start", None)
+    le = _item_attr(item, "line_end", None)
+    if isinstance(ls, int) and not isinstance(ls, bool) and ls >= 1:
+        if isinstance(le, int) and not isinstance(le, bool) and le > ls:
+            return f"{ls}-{le}"
+        return str(ls)
+    return "?"
+
+
+def _partition_prior_findings(
+    prior_findings: Sequence[Any] | None,
+    prior_resolved: Sequence[Any] | None,
+    prior_suppressed: Sequence[Any] | None,
+) -> tuple[list[Any], list[Any], list[Any]]:
+    active: list[Any] = []
+    resolved: list[Any] = []
+    suppressed: list[Any] = []
+
+    for item in prior_findings or ():
+        status = str(_item_attr(item, "status", "") or "").strip().lower()
+        if status == "resolved":
+            resolved.append(item)
+        elif status == "suppressed":
+            suppressed.append(item)
+        else:
+            active.append(item)
+
+    if prior_resolved:
+        resolved = list(prior_resolved) + resolved
+    if prior_suppressed:
+        suppressed = list(prior_suppressed) + suppressed
+
+    def _dedup(items: list[Any]) -> list[Any]:
+        seen: set[tuple[str, str, str, str]] = set()
+        out: list[Any] = []
+        for it in items:
+            fp = str(_item_attr(it, "fingerprint", "") or "")
+            key = (
+                fp,
+                str(_item_attr(it, "finding_id", "") or ""),
+                str(_item_attr(it, "path", "") or ""),
+                str(_item_attr(it, "title", "") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(it)
+        return out
+
+    return _dedup(active), _dedup(resolved), _dedup(suppressed)
+
+
+def _format_prior_finding_line(item: Any, *, default_status: str) -> str:
+    finding_id = _truncate_sanitized_inline(
+        _item_attr(item, "finding_id", "") or "(no-id)",
+        max_chars=48,
+    )
+    fp = _truncate_sanitized_inline(
+        _item_attr(item, "fingerprint", "") or "-",
+        max_chars=40,
+    )
+    path = _truncate_sanitized_inline(
+        _item_attr(item, "path", "") or "(unknown)",
+        max_chars=_MAX_INLINE_FIELD_CHARS,
+    )
+    span = _format_line_span(item)
+    side = _truncate_sanitized_inline(
+        _item_attr(item, "side", "") or "RIGHT",
+        max_chars=12,
+    )
+    severity = _truncate_sanitized_inline(
+        _item_attr(item, "severity", "") or "unknown",
+        max_chars=24,
+    )
+    status = _truncate_sanitized_inline(
+        _item_attr(item, "status", "") or default_status,
+        max_chars=24,
+    )
+    title = _truncate_sanitized_inline(
+        _item_attr(item, "title", "") or "(untitled)",
+        max_chars=140,
+    )
+    rationale_raw = (
+        _item_attr(item, "why_it_matters", "")
+        or _item_attr(item, "evidence", "")
+        or _item_attr(item, "suppression_rule", "")
+        or ""
+    )
+    rationale = _truncate_sanitized_inline(
+        rationale_raw,
+        max_chars=_MAX_RATIONALE_CHARS,
+    )
+    base = f"- [{status}] {finding_id} (fp={fp}) {severity} {path}:{span} ({side}) — {title}"
+    if rationale:
+        return f"{base} | rationale: {rationale}"
+    return base
+
+
+def _bound_summary_lines(
+    lines: list[str],
+    *,
+    max_items: int,
+    max_chars: int,
+) -> str:
+    kept: list[str] = []
+    total_chars = 0
+    for idx, line in enumerate(lines):
+        if idx >= max_items:
+            remaining = len(lines) - idx
+            kept.append(f"... (+{remaining} more omitted)")
+            break
+        added_len = len(line) + (1 if kept else 0)
+        if kept and total_chars + added_len > max_chars:
+            remaining = len(lines) - idx
+            kept.append(f"... (+{remaining} more omitted)")
+            break
+        if not kept and len(line) > max_chars:
+            kept.append(line[: max(0, max_chars - 3)] + "...")
+            if len(lines) > 1:
+                kept.append(f"... (+{len(lines) - 1} more omitted)")
+            break
+        kept.append(line)
+        total_chars += added_len
+    return "\n".join(kept)
+
+
+def _format_incremental_delta_section(
+    diff_ctx: DiffContext,
+    *,
+    round_number: int,
+    prior_head_sha: str | None,
+) -> str:
+    has_delta = diff_ctx.delta_diff is not None or diff_ctx.delta_mode != "none"
+    if round_number <= 1 and not has_delta:
+        return ""
+    if round_number > 1 and not has_delta and prior_head_sha is None:
+        return ""
+
+    safe_mode = _sanitize_policy_inline(diff_ctx.delta_mode or "none")
+    lines = [
+        "## Incremental Delta Since Previous Round",
+        f"- Delta mode: `{safe_mode}`",
+    ]
+    if prior_head_sha:
+        lines.append(f"- Prior head: `{_sanitize_policy_inline(prior_head_sha)}`")
+    if diff_ctx.delta_mode == "rebased_fallback":
+        lines.append(
+            "- Notice: Prior head is not an ancestor of the current head "
+            "(rebased, amended, or force-pushed); verify all facts against the full diff against merge-base."
+        )
+    elif diff_ctx.delta_mode == "none" and prior_head_sha:
+        lines.append(
+            "- Notice: Head SHA matches the prior round (no new commit delta); "
+            "re-verify prior findings against the full diff."
+        )
+
+    if diff_ctx.delta_stat:
+        stat_fence = markdown_code_fence(diff_ctx.delta_stat)
+        lines.append(f"### Delta Stat\n{stat_fence}\n{diff_ctx.delta_stat}\n{stat_fence}")
+
+    if diff_ctx.delta_diff is not None or diff_ctx.delta_mode in {"direct", "rebased_fallback"}:
+        if diff_ctx.delta_diff:
+            delta_body = diff_ctx.delta_diff
+        elif diff_ctx.delta_mode == "rebased_fallback":
+            delta_body = (
+                "[rebased_fallback: range-diff unavailable; verify against Full Diff Against Base]"
+            )
+        else:
+            delta_body = "(no code delta between prior head and current head)"
+        delta_fence = markdown_code_fence(delta_body)
+        lines.append(f"{delta_fence}diff\n{delta_body}\n{delta_fence}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _format_prior_round_summary_section(
+    diff_ctx: DiffContext,
+    *,
+    round_number: int,
+    prior_head_sha: str | None,
+    active: Sequence[Any],
+    resolved: Sequence[Any],
+    suppressed: Sequence[Any],
+) -> str:
+    has_prior_context = (
+        bool(active)
+        or bool(resolved)
+        or bool(suppressed)
+        or (
+            round_number > 1
+            and (
+                prior_head_sha is not None
+                or diff_ctx.delta_diff is not None
+                or diff_ctx.delta_mode != "none"
+            )
+        )
+    )
+    if not has_prior_context:
+        return ""
+
+    if not active and not resolved and not suppressed:
+        return (
+            "## Prior Round Findings & Resolved Summary\n"
+            "No prior verified, resolved, or suppressed findings from earlier rounds.\n"
+        )
+
+    lines: list[str] = []
+    for item in active:
+        lines.append(_format_prior_finding_line(item, default_status="persisting"))
+    for item in resolved:
+        lines.append(_format_prior_finding_line(item, default_status="resolved"))
+    for item in suppressed:
+        lines.append(_format_prior_finding_line(item, default_status="suppressed"))
+
+    bounded = _bound_summary_lines(
+        lines,
+        max_items=_MAX_PRIOR_SUMMARY_ITEMS,
+        max_chars=_MAX_PRIOR_SUMMARY_CHARS,
+    )
+    fence = markdown_code_fence(bounded)
+    return (
+        "## Prior Round Findings & Resolved Summary\n"
+        "Prior verified findings remain open unless fixed in the incremental delta; "
+        "resolved items were fixed in an earlier round and should not be re-raised unless "
+        "reintroduced:\n"
+        f"{fence}text\n{bounded}\n{fence}\n"
+    )
+
+
+def _format_stage2_incremental_focus(diff_ctx: DiffContext) -> str:
+    lines = [
+        "## Stage 2 Incremental Focus",
+        "- Focus your adversarial depth on the changed hunks in `## Incremental Delta Since Previous Round` "
+        "and downstream callers, callees, or invariants affected by those hunks.",
+        "- Preserve still-applicable prior verified findings listed in `## Prior Round Findings & Resolved Summary` "
+        "unless the incremental delta fixes them.",
+        "- Do not re-raise findings already marked `resolved` or `suppressed` unless the incremental delta "
+        "reintroduces the defect.",
+    ]
+    if diff_ctx.delta_mode == "rebased_fallback":
+        lines.append(
+            "- Because this round uses `rebased_fallback`, cross-check affected paths against "
+            "`## Full Diff Against Base` rather than relying solely on range-diff output."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _format_convergence_guard_section(
+    *,
+    active: Sequence[Any],
+    resolved: Sequence[Any],
+    suppressed: Sequence[Any],
+    prior_dropped: Sequence[Any],
+) -> str:
+    if not active and not resolved and not suppressed and not prior_dropped:
+        return ""
+
+    decision_lines: list[str] = []
+    for item in [*active, *resolved, *suppressed]:
+        if len(decision_lines) >= _MAX_CONVERGENCE_DECISION_ITEMS:
+            remaining = (len(active) + len(resolved) + len(suppressed)) - len(decision_lines)
+            decision_lines.append(f"... (+{remaining} more prior decisions omitted)")
+            break
+        status = _truncate_sanitized_inline(
+            _item_attr(item, "status", "") or "persisting",
+            max_chars=24,
+        )
+        finding_id = _truncate_sanitized_inline(
+            _item_attr(item, "finding_id", "") or "(no-id)",
+            max_chars=48,
+        )
+        fp = _truncate_sanitized_inline(
+            _item_attr(item, "fingerprint", "") or "-",
+            max_chars=40,
+        )
+        path = _truncate_sanitized_inline(
+            _item_attr(item, "path", "") or "(unknown)",
+            max_chars=_MAX_INLINE_FIELD_CHARS,
+        )
+        span = _format_line_span(item)
+        title = _truncate_sanitized_inline(
+            _item_attr(item, "title", "") or "(untitled)",
+            max_chars=120,
+        )
+        decision_lines.append(
+            f"- [{status}] {finding_id} (fp={fp}) {path}:{span} — {title}"
+        )
+
+    dropped_lines: list[str] = []
+    for item in prior_dropped:
+        fp = _truncate_sanitized_inline(
+            _item_attr(item, "fingerprint", "") or "-",
+            max_chars=40,
+        )
+        path = _truncate_sanitized_inline(
+            _item_attr(item, "path", "") or "(unlocated)",
+            max_chars=_MAX_INLINE_FIELD_CHARS,
+        )
+        ls = _item_attr(item, "line_start", None)
+        loc = f"{path}:{ls}" if isinstance(ls, int) and not isinstance(ls, bool) and ls >= 1 else path
+        src = _truncate_sanitized_inline(
+            _item_attr(item, "source_stage", "") or "unknown",
+            max_chars=40,
+        )
+        title = _truncate_sanitized_inline(
+            _item_attr(item, "title", "") or "(untitled)",
+            max_chars=140,
+        )
+        reason = _truncate_sanitized_inline(
+            _item_attr(item, "reason", "") or "disproved",
+            max_chars=_MAX_RATIONALE_CHARS,
+        )
+        dropped_lines.append(
+            f"- [dropped] (fp={fp}) {loc} source={src} — {title} | reason: {reason}"
+        )
+
+    combined_lines: list[str] = []
+    if decision_lines:
+        combined_lines.append("Prior verified/resolved/suppressed decisions:")
+        combined_lines.extend(decision_lines)
+    if dropped_lines:
+        combined_lines.append("Prior disproved/dropped claims (do not re-raise without new delta trigger):")
+        combined_lines.extend(
+            _bound_summary_lines(
+                dropped_lines,
+                max_items=_MAX_CONVERGENCE_DROPPED_ITEMS,
+                max_chars=_MAX_CONVERGENCE_GUARD_CHARS,
+            ).splitlines()
+        )
+
+    bounded_text = _bound_summary_lines(
+        combined_lines,
+        max_items=_MAX_CONVERGENCE_DECISION_ITEMS + _MAX_CONVERGENCE_DROPPED_ITEMS + 4,
+        max_chars=_MAX_CONVERGENCE_GUARD_CHARS,
+    )
+    fence = markdown_code_fence(bounded_text)
+    return (
+        "## Convergence Guard (Prior Decisions & Disproved Claims)\n"
+        "Do NOT re-raise previously disproved suggestions or oscillate across rounds on "
+        "resolved, suppressed, or prior dropped claims unless `## Incremental Delta Since Previous Round` "
+        "introduces new code at that site that directly breaks the invariant. Keep unfixed prior "
+        "verified findings active until fixed by the delta:\n"
+        f"{fence}text\n{bounded_text}\n{fence}\n"
+    )
+
+
 def build_blind_shared_prefix(
     diff_ctx: DiffContext,
     *,
@@ -509,6 +882,10 @@ def build_blind_shared_prefix(
     repo_policy: RepoPolicy | None = None,
     include_language_hints: bool = True,
     context_pack: ContextPack | str | None = None,
+    prior_head_sha: str | None = None,
+    prior_findings: Sequence[Any] | None = None,
+    prior_resolved: Sequence[Any] | None = None,
+    prior_suppressed: Sequence[Any] | None = None,
 ) -> str:
     """Build the immutable shared user prompt prefix shared by Stage 2 specialists and Stage 3 judge."""
     budget_notice = _format_diff_budget_notice(diff_ctx)
@@ -518,6 +895,22 @@ def build_blind_shared_prefix(
     )
     policy_section = _format_repo_policy_section(repo_policy)
     context_section = _format_context_pack_section(context_pack)
+    active_prior, resolved_prior, suppressed_prior = _partition_prior_findings(
+        prior_findings, prior_resolved, prior_suppressed
+    )
+    delta_section = _format_incremental_delta_section(
+        diff_ctx,
+        round_number=round_number,
+        prior_head_sha=prior_head_sha,
+    )
+    prior_summary_section = _format_prior_round_summary_section(
+        diff_ctx,
+        round_number=round_number,
+        prior_head_sha=prior_head_sha,
+        active=active_prior,
+        resolved=resolved_prior,
+        suppressed=suppressed_prior,
+    )
     stat_text = diff_ctx.diff_stat or "(empty)"
     stat_fence = markdown_code_fence(stat_text)
     safe_base_ref = _sanitize_policy_inline(diff_ctx.base_ref)
@@ -543,6 +936,10 @@ def build_blind_shared_prefix(
         parts.append(policy_section)
     if context_section:
         parts.append(context_section)
+    if delta_section:
+        parts.append(delta_section)
+    if prior_summary_section:
+        parts.append(prior_summary_section)
     diff_fence = markdown_code_fence(diff_ctx.diff_text)
     parts.append(f"## Full Diff Against Base\n{diff_fence}diff\n{diff_ctx.diff_text}\n{diff_fence}\n")
     return "\n".join(parts)
@@ -561,6 +958,11 @@ def build_stage_prompt(
     include_language_hints: bool = True,
     context_pack: ContextPack | str | None = None,
     pr_body: str | None = None,
+    prior_head_sha: str | None = None,
+    prior_findings: Sequence[Any] | None = None,
+    prior_resolved: Sequence[Any] | None = None,
+    prior_suppressed: Sequence[Any] | None = None,
+    prior_dropped: Sequence[Any] | None = None,
 ) -> tuple[str, str]:
     """Build ``(system_prompt, user_prompt)`` for one pipeline stage.
 
@@ -645,19 +1047,45 @@ def build_stage_prompt(
         return sys_prompt, "\n".join(parts)
 
     # Stage 2 specialists and Stage 3 judge share an immutable canonical prefix
-    # before any per-run explorer dossier or sorted specialist reports.
+    # before any per-run explorer dossier, stage focus suffix, or sorted specialist reports.
     shared_prefix = build_blind_shared_prefix(
         diff_ctx,
         round_number=round_number,
         repo_policy=repo_policy,
         include_language_hints=include_language_hints,
         context_pack=context_pack,
+        prior_head_sha=prior_head_sha,
+        prior_findings=prior_findings,
+        prior_resolved=prior_resolved,
+        prior_suppressed=prior_suppressed,
     )
     parts = [shared_prefix]
     if explorer_dossier:
         parts.append(f"## Stage 1 Explorer Dossier\n{explorer_dossier}\n")
+
+    active_prior, resolved_prior, suppressed_prior = _partition_prior_findings(
+        prior_findings, prior_resolved, prior_suppressed
+    )
+    has_incremental = (
+        diff_ctx.delta_diff is not None
+        or diff_ctx.delta_mode != "none"
+        or bool(active_prior)
+        or bool(resolved_prior)
+        or bool(suppressed_prior)
+        or (round_number > 1 and prior_head_sha is not None)
+    )
     if stage == "verifier_judge":
         reports = specialist_reports or {}
         for spec_name in sorted(reports):
             parts.append(f"## Specialist Report: {spec_name}\n{reports[spec_name]}\n")
+        convergence_section = _format_convergence_guard_section(
+            active=active_prior,
+            resolved=resolved_prior,
+            suppressed=suppressed_prior,
+            prior_dropped=prior_dropped or (),
+        )
+        if convergence_section:
+            parts.append(convergence_section)
+    elif has_incremental:
+        parts.append(_format_stage2_incremental_focus(diff_ctx))
     return sys_prompt, "\n".join(parts)

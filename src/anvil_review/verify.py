@@ -159,6 +159,7 @@ class DroppedFinding:
     reason: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
     schema_version: str = SCHEMA_VERSION
+    fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the DroppedFinding to a JSON-compatible dictionary."""
@@ -185,6 +186,7 @@ class DroppedFinding:
             reason=str(data.get("reason", "")),
             raw=dict(raw_val) if isinstance(raw_val, Mapping) else {},
             schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
+            fingerprint=str(data.get("fingerprint", "")),
         )
 
 
@@ -313,6 +315,17 @@ class VerificationReport:
 
 
 @dataclass(slots=True)
+class PriorRoundContext:
+    """Bounded prior-round verification and convergence-guard state."""
+
+    prior_findings: list[Finding] = field(default_factory=list)
+    prior_resolved: list[Finding] = field(default_factory=list)
+    prior_suppressed: list[Finding] = field(default_factory=list)
+    prior_dropped: list[DroppedFinding] = field(default_factory=list)
+    prior_decision_fingerprints: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class _BlobInfo:
     exists: bool
     is_regular: bool
@@ -382,9 +395,11 @@ def _make_dropped_from_raw(raw: Any, *, reason: str) -> DroppedFinding:
         if isinstance(raw_stages, list)
         else []
     )
+    dropped_title = str(raw.get("title", "")) if raw.get("title") is not None else ""
+    dropped_path = str(raw.get("path", "")) if raw.get("path") is not None else ""
     return DroppedFinding(
-        title=str(raw.get("title", "")) if raw.get("title") is not None else "",
-        path=str(raw.get("path", "")) if raw.get("path") is not None else "",
+        title=dropped_title,
+        path=dropped_path,
         line_start=raw_ls if _is_strict_int(raw_ls) else None,
         line_end=raw_le if _is_strict_int(raw_le) else None,
         side=str(raw.get("side", "")) if raw.get("side") is not None else "",
@@ -396,6 +411,9 @@ def _make_dropped_from_raw(raw: Any, *, reason: str) -> DroppedFinding:
         source_stages=stages,
         reason=reason,
         raw=_sanitize_raw_item(raw),
+        fingerprint=compute_dropped_fingerprint(
+            {"path": dropped_path, "title": dropped_title}
+        ),
     )
 
 
@@ -418,6 +436,9 @@ def _make_dropped_from_finding(
         reason=reason,
         raw=raw if raw is not None else {},
         schema_version=finding.schema_version,
+        fingerprint=compute_dropped_fingerprint(
+            {"path": finding.path, "title": finding.title}
+        ),
     )
 
 
@@ -676,16 +697,21 @@ def parse_judge_verdict(raw_output: str) -> JudgeVerdict:
         line_start = ls_raw if _is_strict_int(ls_raw) and ls_raw >= 1 else None
         src_stage = item.get("source_stage")
         src_stage_str = src_stage if isinstance(src_stage, str) else ""
+        dropped_title = str(item.get("title", "")) if item.get("title") is not None else ""
+        dropped_path = str(item.get("path", "")) if item.get("path") is not None else ""
         dropped_judge.append(
             DroppedFinding(
-                title=str(item.get("title", "")) if item.get("title") is not None else "",
-                path=str(item.get("path", "")) if item.get("path") is not None else "",
+                title=dropped_title,
+                path=dropped_path,
                 line_start=line_start,
                 source_stage=src_stage_str,
                 source_stages=[src_stage_str] if src_stage_str else [],
                 reason=str(item.get("reason", "")) if item.get("reason") is not None else "",
                 raw=_sanitize_raw_item(item),
                 schema_version=SCHEMA_VERSION,
+                fingerprint=compute_dropped_fingerprint(
+                    {"path": dropped_path, "title": dropped_title}
+                ),
             )
         )
 
@@ -1021,6 +1047,169 @@ def compute_finding_fingerprint(finding: Finding) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
+def compute_dropped_fingerprint(dropped: DroppedFinding | Mapping[str, Any]) -> str:
+    """Compute a stable cross-round SHA-256 fingerprint for a dropped claim."""
+    if isinstance(dropped, DroppedFinding):
+        raw_path = dropped.path
+        raw_title = dropped.title
+    elif isinstance(dropped, Mapping):
+        raw_path = str(dropped.get("path", "") or "")
+        raw_title = str(dropped.get("title", "") or "")
+    else:
+        raise TypeError(f"Unsupported dropped finding object: {type(dropped).__name__}")
+    norm_path = _normalize_finding_path(raw_path) or raw_path.strip()
+    norm_title = _normalize_anchor_text(raw_title)
+    canonical = "\x1f".join((norm_path, norm_title))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def _coerce_finding(item: Finding | Mapping[str, Any]) -> Finding | None:
+    if isinstance(item, Finding):
+        pf = _copy_finding(item)
+    elif isinstance(item, Mapping):
+        try:
+            pf = Finding.from_dict(item)
+        except (KeyError, TypeError, ValueError):
+            return None
+    else:
+        return None
+    if not pf.fingerprint:
+        pf.fingerprint = compute_finding_fingerprint(pf)
+    return pf
+
+
+def _coerce_dropped_finding(item: DroppedFinding | Mapping[str, Any]) -> DroppedFinding | None:
+    if isinstance(item, DroppedFinding):
+        df = DroppedFinding.from_dict(item.to_dict())
+    elif isinstance(item, Mapping):
+        try:
+            df = DroppedFinding.from_dict(item)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if not df.fingerprint:
+        df.fingerprint = compute_dropped_fingerprint(df)
+    return df
+
+
+def build_prior_round_context(
+    verification_reports: Sequence[Mapping[str, Any]],
+    *,
+    latest_findings: Sequence[Finding | Mapping[str, Any]] | None = None,
+    extra_dropped: Sequence[DroppedFinding | Mapping[str, Any]] | None = None,
+) -> PriorRoundContext:
+    """Collect active, resolved, suppressed, and dropped records across prior rounds."""
+    raw_latest: Sequence[Finding | Mapping[str, Any]]
+    if latest_findings is not None:
+        raw_latest = latest_findings
+    elif verification_reports:
+        raw_val = verification_reports[-1].get("verified_findings", [])
+        raw_latest = raw_val if isinstance(raw_val, Sequence) else []
+    else:
+        raw_latest = []
+
+    prior_findings: list[Finding] = []
+    active_fps: set[str] = set()
+    active_claim_fps: set[str] = set()
+    resolved_seed: list[Finding] = []
+    suppressed_seed: list[Finding] = []
+
+    for item in raw_latest:
+        pf = _coerce_finding(item)
+        if pf is None:
+            continue
+        if pf.status == "resolved":
+            resolved_seed.append(pf)
+        elif pf.status == "suppressed":
+            suppressed_seed.append(pf)
+        elif pf.fingerprint not in active_fps:
+            active_fps.add(pf.fingerprint)
+            active_claim_fps.add(
+                compute_dropped_fingerprint({"path": pf.path, "title": pf.title})
+            )
+            prior_findings.append(pf)
+
+    prior_resolved: list[Finding] = []
+    seen_resolved_fps: set[str] = set()
+    for candidate in resolved_seed:
+        if candidate.fingerprint not in active_fps and candidate.fingerprint not in seen_resolved_fps:
+            seen_resolved_fps.add(candidate.fingerprint)
+            prior_resolved.append(candidate)
+
+    prior_suppressed: list[Finding] = []
+    seen_suppressed_fps: set[str] = set()
+    for candidate in suppressed_seed:
+        if (
+            candidate.fingerprint not in active_fps
+            and candidate.fingerprint not in seen_suppressed_fps
+        ):
+            seen_suppressed_fps.add(candidate.fingerprint)
+            prior_suppressed.append(candidate)
+
+    prior_dropped: list[DroppedFinding] = []
+    seen_dropped_fps: set[str] = set()
+    if extra_dropped:
+        for item in extra_dropped:
+            df = _coerce_dropped_finding(item)
+            if df is None:
+                continue
+            if df.fingerprint not in active_claim_fps and df.fingerprint not in seen_dropped_fps:
+                seen_dropped_fps.add(df.fingerprint)
+                prior_dropped.append(df)
+
+    for report in reversed(verification_reports):
+        if not isinstance(report, Mapping):
+            continue
+        for item in report.get("resolved_findings", []) or ():
+            pf = _coerce_finding(item)
+            if (
+                pf is not None
+                and pf.fingerprint not in active_fps
+                and pf.fingerprint not in seen_resolved_fps
+            ):
+                seen_resolved_fps.add(pf.fingerprint)
+                prior_resolved.append(pf)
+        for item in report.get("suppressed_findings", []) or ():
+            pf = _coerce_finding(item)
+            if (
+                pf is not None
+                and pf.fingerprint not in active_fps
+                and pf.fingerprint not in seen_suppressed_fps
+            ):
+                seen_suppressed_fps.add(pf.fingerprint)
+                prior_suppressed.append(pf)
+        for key in ("dropped_judge", "dropped_deterministic"):
+            for item in report.get(key, []) or ():
+                df = _coerce_dropped_finding(item)
+                if df is None:
+                    continue
+                if (
+                    df.fingerprint not in active_claim_fps
+                    and df.fingerprint not in seen_dropped_fps
+                ):
+                    seen_dropped_fps.add(df.fingerprint)
+                    prior_dropped.append(df)
+
+    decision_fps = list(
+        dict.fromkeys(
+            [
+                *(f.fingerprint for f in prior_findings if f.fingerprint),
+                *(f.fingerprint for f in prior_resolved if f.fingerprint),
+                *(f.fingerprint for f in prior_suppressed if f.fingerprint),
+                *(d.fingerprint for d in prior_dropped if d.fingerprint),
+            ]
+        )
+    )
+    return PriorRoundContext(
+        prior_findings=prior_findings,
+        prior_resolved=prior_resolved,
+        prior_suppressed=prior_suppressed,
+        prior_dropped=prior_dropped,
+        prior_decision_fingerprints=decision_fps,
+    )
+
+
 def _ranges_overlap(a: Finding, b: Finding) -> bool:
     return a.line_start <= b.line_end and b.line_start <= a.line_end
 
@@ -1300,6 +1489,7 @@ def verify_judge_verdict(
     diff_ctx: DiffContext,
     repo_policy: RepoPolicy | None = None,
     prior_findings: Sequence[Finding | Mapping[str, Any]] | None = None,
+    prior_dropped_findings: Sequence[DroppedFinding | Mapping[str, Any]] | None = None,
 ) -> VerificationReport:
     """Run zero-LLM deterministic Stage 4 verification on a Stage 3 Judge verdict."""
     parsed_verdict = (
@@ -1314,10 +1504,12 @@ def verify_judge_verdict(
     by_path, by_old_path = _build_file_diff_indexes(diff_ctx.file_diffs)
     blob_cache: dict[tuple[str, str], _BlobInfo] = {}
 
-    dropped_deterministic: list[DroppedFinding] = [
-        DroppedFinding.from_dict(d.to_dict())
-        for d in parsed_verdict.dropped_deterministic
-    ]
+    dropped_deterministic: list[DroppedFinding] = []
+    for d in parsed_verdict.dropped_deterministic:
+        copied = DroppedFinding.from_dict(d.to_dict())
+        if not copied.fingerprint:
+            copied.fingerprint = compute_dropped_fingerprint(copied)
+        dropped_deterministic.append(copied)
     notes: list[str] = list(parsed_verdict.parse_errors)
 
     valid_findings: list[Finding] = []
@@ -1426,6 +1618,32 @@ def verify_judge_verdict(
         active_findings, suppressed_findings, prior_findings
     )
 
+    if prior_dropped_findings:
+        prior_dropped_by_fp: dict[str, DroppedFinding] = {}
+        for item in prior_dropped_findings:
+            df = _coerce_dropped_finding(item)
+            if df is None:
+                continue
+            norm_path = _normalize_finding_path(df.path) or df.path.strip()
+            norm_title = _normalize_anchor_text(df.title)
+            if norm_path and norm_title and df.fingerprint not in prior_dropped_by_fp:
+                prior_dropped_by_fp[df.fingerprint] = df
+        for finding in active_findings:
+            if finding.status != "new":
+                continue
+            claim_fp = compute_dropped_fingerprint(
+                {"path": finding.path, "title": finding.title}
+            )
+            matched_drop = prior_dropped_by_fp.get(claim_fp)
+            if matched_drop is not None:
+                reason_hint = (
+                    f" ({matched_drop.reason})" if matched_drop.reason else ""
+                )
+                notes.append(
+                    f"Convergence notice: finding {finding.finding_id} ({finding.path}) "
+                    f"matches previously dropped claim {claim_fp}{reason_hint}."
+                )
+
     max_inline = (
         repo_policy.max_inline_comments
         if repo_policy is not None
@@ -1477,9 +1695,12 @@ def verify_judge_verdict(
         )
         recommendation = "Comment"
 
-    dropped_judge_copies = [
-        DroppedFinding.from_dict(d.to_dict()) for d in parsed_verdict.dropped_findings
-    ]
+    dropped_judge_copies: list[DroppedFinding] = []
+    for d in parsed_verdict.dropped_findings:
+        copied = DroppedFinding.from_dict(d.to_dict())
+        if not copied.fingerprint:
+            copied.fingerprint = compute_dropped_fingerprint(copied)
+        dropped_judge_copies.append(copied)
 
     return VerificationReport(
         schema_version=SCHEMA_VERSION,

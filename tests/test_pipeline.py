@@ -1724,4 +1724,236 @@ def test_explicit_model_precedence_no_leakage_fail_closed_and_persistence(
     assert all(c["model"] is None for c in calls)
 
 
+def test_round2_standard_and_light_delta_first_and_convergence_guard(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    secret_pr_body = "PR_BODY_CONFIDENTIAL_DO_NOT_LEAK"
+    secret_title = "PR_TITLE_CONFIDENTIAL_DO_NOT_LEAK"
+    seen: list[tuple[str, str]] = []
+    phase = {"round": 1}
+
+    def responder(sys_prompt: str, user_prompt: str) -> str:
+        seen.append((sys_prompt, user_prompt))
+        if "Verification Judge" in sys_prompt:
+            if phase["round"] == 1:
+                return _make_judge_payload(
+                    recommendation="Changes Requested",
+                    summary_markdown="Verified F1 and dropped speculative claim.",
+                    findings=[
+                        _finding_dict(
+                            finding_id="F1",
+                            severity="should_fix",
+                            path="lib.py",
+                            line_start=1,
+                            line_end=2,
+                            title="Missing overflow check",
+                        ),
+                        _finding_dict(
+                            finding_id="F_NOFILE",
+                            severity="nit",
+                            path="nonexistent.py",
+                            line_start=1,
+                            line_end=1,
+                            title="Phantom file claim",
+                        ),
+                    ],
+                    dropped_findings=[
+                        {
+                            "title": "Speculative division guard",
+                            "path": "lib.py",
+                            "line_start": 1,
+                            "source_stage": "simplicity_scope",
+                            "reason": "Denominator is constant non-zero",
+                        }
+                    ],
+                )
+            if phase["round"] == 2:
+                return _make_judge_payload(
+                    recommendation="Approve",
+                    summary_markdown="F1 fixed in Round 2 delta.",
+                    findings=[],
+                    dropped_findings=[
+                        {
+                            "title": "Round 2 disproved style nit",
+                            "path": "lib.py",
+                            "line_start": 2,
+                            "source_stage": "contracts_hygiene",
+                            "reason": "Matches documented contract",
+                        }
+                    ],
+                )
+            return _make_judge_payload(
+                recommendation="Approve",
+                summary_markdown="Round 3 clean.",
+                findings=[],
+            )
+        return "Specialist ok."
+
+    mock_inst = MockHarness(responder=responder)
+
+    # Round 1: standard tier (explorer disabled)
+    case_std = tmp_path / "case-std-m4"
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_std,
+        harness_name="mock",
+        tier="standard",
+        title=secret_title,
+        pr_body=secret_pr_body,
+        harness_instances={"mock": mock_inst},
+    )
+    assert r1["status"] == "completed"
+    assert r1["tier"] == "standard"
+    assert "explorer" not in r1["stages"]
+    f1_fp = r1["verification_report"]["verified_findings"][0]["fingerprint"]
+    r1_drop_fp = r1["verification_report"]["dropped_judge"][0]["fingerprint"]
+    assert r1_drop_fp
+
+    # Round 2: direct incremental delta on standard tier
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return int(a) + int(b)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "fix overflow in add")
+    seen.clear()
+    phase["round"] = 2
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_std,
+        harness_name="mock",
+        tier="standard",
+        title=secret_title,
+        pr_body=secret_pr_body,
+        harness_instances={"mock": mock_inst},
+    )
+    assert r2["status"] == "completed"
+    assert r2["delta_mode"] == "direct"
+    assert r2["tier"] == "standard"
+    assert "explorer" not in r2["stages"]
+    assert r2["summary"]["resolved"] == 1
+
+    r2_spec_prompts = [up for sp, up in seen if "Verification Judge" not in sp]
+    r2_judge_prompts = [up for sp, up in seen if "Verification Judge" in sp]
+    assert len(r2_spec_prompts) == 3
+    assert len(r2_judge_prompts) == 1
+    judge_r2_user = r2_judge_prompts[0]
+
+    for spec_user in r2_spec_prompts:
+        assert "## Incremental Delta Since Previous Round" in spec_user
+        assert "Delta mode: `direct`" in spec_user
+        assert "+    return int(a) + int(b)" in spec_user
+        assert "## Prior Round Findings & Resolved Summary" in spec_user
+        assert f"F1 (fp={f1_fp})" in spec_user
+        assert "lib.py:1-2" in spec_user
+        assert "## Stage 2 Incremental Focus" in spec_user
+        assert "## Convergence Guard" not in spec_user
+        assert secret_pr_body not in spec_user
+        assert secret_title not in spec_user
+        shared_cut = spec_user.index("## Stage 2 Incremental Focus")
+        assert judge_r2_user.startswith(spec_user[:shared_cut])
+
+    assert "## Convergence Guard (Prior Decisions & Disproved Claims)" in judge_r2_user
+    assert r1_drop_fp in judge_r2_user
+    assert "Speculative division guard" in judge_r2_user
+    assert "Phantom file claim" in judge_r2_user
+    assert secret_pr_body not in judge_r2_user
+    assert secret_title not in judge_r2_user
+
+    # Round 3: prior resolved F1 + dropped claims from BOTH Round 1 and Round 2 carry forward
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return int(a) + int(b) + 0\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "noop follow-up")
+    seen.clear()
+    phase["round"] = 3
+
+    r3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_std,
+        harness_name="mock",
+        tier="light",
+        title=secret_title,
+        pr_body=secret_pr_body,
+        harness_instances={"mock": mock_inst},
+    )
+    assert r3["status"] == "completed"
+    assert r3["tier"] == "light"
+    assert r3["delta_mode"] == "direct"
+    r3_judge_user = [up for sp, up in seen if "Verification Judge" in sp][0]
+    r3_spec_users = [up for sp, up in seen if "Verification Judge" not in sp]
+    assert len(r3_spec_users) == 2
+    assert f"[resolved] F1 (fp={f1_fp})" in r3_spec_users[0]
+    assert "Speculative division guard" in r3_judge_user
+    assert "Round 2 disproved style nit" in r3_judge_user
+    assert secret_pr_body not in r3_judge_user
+
+
+def test_round2_rebased_fallback_light_and_standard(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    case_dir = tmp_path / "case-rebased-m4"
+    seen: list[tuple[str, str]] = []
+
+    def responder(sys_prompt: str, user_prompt: str) -> str:
+        seen.append((sys_prompt, user_prompt))
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Approve",
+                summary_markdown="Verified after rebase.",
+                findings=[],
+            )
+        return "Specialist ok."
+
+    mock_inst = MockHarness(responder=responder)
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r1["status"] == "completed"
+
+    # Amend the PR commit so Round 1 head_sha is no longer an ancestor of HEAD
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 1\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "--amend", "-m", "amended pr commit")
+    seen.clear()
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="light",
+        pr_body="REBASE_SECRET_PR_BODY",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r2["status"] == "completed"
+    assert r2["delta_mode"] == "rebased_fallback"
+    assert "explorer" not in r2["stages"]
+    assert len(seen) == 3
+    for _, user_prompt in seen:
+        assert "Delta mode: `rebased_fallback`" in user_prompt
+        assert "not an ancestor of the current head" in user_prompt
+        assert "REBASE_SECRET_PR_BODY" not in user_prompt
+
+
+
 

@@ -64,9 +64,12 @@ from .sandbox import (
     create_executor,
 )
 from .verify import (
+    DroppedFinding,
     Finding,
     JudgeParseError,
+    PriorRoundContext,
     VerificationReport,
+    build_prior_round_context,
     parse_judge_verdict,
     verify_judge_verdict,
 )
@@ -324,8 +327,14 @@ def _resolve_prior_round_context(
     *,
     prior_head_sha: str | None,
     prior_findings: Sequence[Finding | Mapping[str, Any]] | None,
-) -> tuple[str | None, str | None, Sequence[Finding | Mapping[str, Any]] | None]:
-    """Resolve prior head SHA, validated explorer dossier, and prior findings from completed rounds."""
+    prior_dropped_findings: Sequence[DroppedFinding | Mapping[str, Any]] | None = None,
+) -> tuple[
+    str | None,
+    str | None,
+    Sequence[Finding | Mapping[str, Any]] | None,
+    PriorRoundContext,
+]:
+    """Resolve prior head SHA, explorer dossier, verified findings, and convergence state."""
     last_completed: RoundRecord | None = None
     for rnd in reversed(case.rounds):
         if rnd.status in {"completed", "degraded"}:
@@ -349,16 +358,25 @@ def _resolve_prior_round_context(
                 if stripped and not stripped.startswith(_ERROR_DOSSIER_PREFIXES):
                     prior_explorer = candidate
 
-    effective_prior_findings = prior_findings
-    if effective_prior_findings is None:
-        for rnd in reversed(case.rounds):
-            if rnd.status in {"completed", "degraded"} and rnd.verification_report is not None:
-                effective_prior_findings = rnd.verification_report.get(
-                    "verified_findings", []
-                )
-                break
+    prior_reports = [
+        rnd.verification_report
+        for rnd in case.rounds
+        if rnd.status in {"completed", "degraded"} and rnd.verification_report is not None
+    ]
+    prior_round_ctx = build_prior_round_context(
+        prior_reports,
+        latest_findings=prior_findings,
+        extra_dropped=prior_dropped_findings,
+    )
+    effective_prior_findings: Sequence[Finding | Mapping[str, Any]] | None
+    if prior_findings is not None:
+        effective_prior_findings = prior_findings
+    elif prior_reports:
+        effective_prior_findings = prior_round_ctx.prior_findings
+    else:
+        effective_prior_findings = None
 
-    return effective_prior_head, prior_explorer, effective_prior_findings
+    return effective_prior_head, prior_explorer, effective_prior_findings, prior_round_ctx
 
 
 def _resolve_stage_harness(
@@ -912,6 +930,7 @@ def run_review_pipeline(
     repo_policy: RepoPolicy | None = None,
     prior_head_sha: str | None = None,
     prior_findings: Sequence[Finding | Mapping[str, Any]] | None = None,
+    prior_dropped_findings: Sequence[DroppedFinding | Mapping[str, Any]] | None = None,
     cancel_event: Any = None,
     include_language_hints: bool = True,
     pr_body: str | None = None,
@@ -953,12 +972,13 @@ def run_review_pipeline(
         case_path, repo=str(repo_path), base_ref=base_ref, title=title
     )
     round_number = len(case.rounds) + 1
-    effective_prior_head, prior_explorer, effective_prior_findings = (
+    effective_prior_head, prior_explorer, effective_prior_findings, prior_round_ctx = (
         _resolve_prior_round_context(
             case_path,
             case,
             prior_head_sha=prior_head_sha,
             prior_findings=prior_findings,
+            prior_dropped_findings=prior_dropped_findings,
         )
     )
 
@@ -1241,6 +1261,10 @@ def run_review_pipeline(
                                 include_language_hints=include_language_hints,
                                 context_pack=context_pack_md,
                                 pr_body=pr_body,
+                                prior_head_sha=effective_prior_head,
+                                prior_findings=prior_round_ctx.prior_findings,
+                                prior_resolved=prior_round_ctx.prior_resolved,
+                                prior_suppressed=prior_round_ctx.prior_suppressed,
                             )
                             s_cmd_exec = _maybe_stage_executor(
                                 spec,
@@ -1386,6 +1410,11 @@ def run_review_pipeline(
                         include_language_hints=include_language_hints,
                         context_pack=context_pack_md,
                         pr_body=pr_body,
+                        prior_head_sha=effective_prior_head,
+                        prior_findings=prior_round_ctx.prior_findings,
+                        prior_resolved=prior_round_ctx.prior_resolved,
+                        prior_suppressed=prior_round_ctx.prior_suppressed,
+                        prior_dropped=prior_round_ctx.prior_dropped,
                     )
                     # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
                     if (
@@ -1476,6 +1505,7 @@ def run_review_pipeline(
                                 diff_ctx=diff_ctx,
                                 repo_policy=repo_policy,
                                 prior_findings=effective_prior_findings,
+                                prior_dropped_findings=prior_round_ctx.prior_dropped,
                             )
                         except JudgeParseError as exc:
                             verify_s = round(time.monotonic() - t_verify, 3)

@@ -17,7 +17,10 @@ from anvil_review.verify import (
     Finding,
     JudgeParseError,
     JudgeVerdict,
+    PriorRoundContext,
     VerificationReport,
+    build_prior_round_context,
+    compute_dropped_fingerprint,
     compute_finding_fingerprint,
     parse_judge_verdict,
     verify_judge_verdict,
@@ -1145,4 +1148,107 @@ def test_empty_suppression_rule_unsafe_regex_and_deep_glob(tmp_path: Path) -> No
     )
     assert [f.finding_id for f in report.verified_findings] == ["KEEP_REDOS_TEST"]
     assert [f.finding_id for f in report.suppressed_findings] == ["SUPP_DEEP"]
+
+
+def test_dropped_fingerprint_prior_round_context_and_convergence_notice(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(repo, {"mod.py": "def fn(x):\n    return x + 1\n"}, "base")
+    _git(repo, "checkout", "-b", "pr")
+    _commit_files(repo, {"mod.py": "def fn(x):\n    return x + 2\n"}, "pr")
+    diff_ctx = collect_diff_context(repo, "main", "HEAD")
+
+    fp_a = compute_dropped_fingerprint(
+        DroppedFinding(title="Speculative null check at line 2", path="./mod.py", line_start=2)
+    )
+    fp_b = compute_dropped_fingerprint(
+        {"title": "  speculative null check at ln 99  ", "path": "mod.py"}
+    )
+    assert len(fp_a) == 32
+    assert fp_a == fp_b
+
+    r1_verdict = _verdict_json(
+        recommendation="Comment",
+        findings=[
+            _raw_finding(
+                finding_id="F1",
+                path="mod.py",
+                line_start=2,
+                line_end=2,
+                title="Active issue",
+            ),
+            _raw_finding(
+                finding_id="F_BAD_PATH",
+                path="missing.py",
+                line_start=1,
+                line_end=1,
+                title="Missing file claim",
+            ),
+        ],
+        dropped_findings=[
+            {
+                "title": "Speculative null check",
+                "path": "mod.py",
+                "line_start": 2,
+                "source_stage": "simplicity_scope",
+                "reason": "Not reachable",
+            }
+        ],
+    )
+    r1_report = verify_judge_verdict(r1_verdict, repo=repo, diff_ctx=diff_ctx)
+    assert r1_report.dropped_judge[0].fingerprint == compute_dropped_fingerprint(
+        {"path": "mod.py", "title": "Speculative null check"}
+    )
+    assert r1_report.dropped_deterministic[0].fingerprint == compute_dropped_fingerprint(
+        {"path": "missing.py", "title": "Missing file claim"}
+    )
+    rebuilt = DroppedFinding.from_dict(r1_report.dropped_judge[0].to_dict())
+    assert rebuilt.fingerprint == r1_report.dropped_judge[0].fingerprint
+
+    r2_report = {
+        "verified_findings": [],
+        "resolved_findings": [r1_report.verified_findings[0].to_dict()],
+        "suppressed_findings": [],
+        "dropped_judge": [
+            {
+                "title": "Another disproved idea",
+                "path": "mod.py",
+                "line_start": 1,
+                "source_stage": "contracts_hygiene",
+                "reason": "Documented contract",
+            }
+        ],
+        "dropped_deterministic": [],
+    }
+    ctx = build_prior_round_context([r1_report.to_dict(), r2_report])
+    assert isinstance(ctx, PriorRoundContext)
+    assert ctx.prior_findings == []
+    assert [f.finding_id for f in ctx.prior_resolved] == ["F1"]
+    assert len(ctx.prior_dropped) == 3
+    assert len(ctx.prior_decision_fingerprints) == 4
+
+    # Re-raising a previously dropped claim triggers a deterministic convergence notice
+    r3_verdict = _verdict_json(
+        recommendation="Comment",
+        findings=[
+            _raw_finding(
+                finding_id="F_RERAISE",
+                path="mod.py",
+                line_start=2,
+                line_end=2,
+                title="Speculative null check",
+            )
+        ],
+    )
+    r3_report = verify_judge_verdict(
+        r3_verdict,
+        repo=repo,
+        diff_ctx=diff_ctx,
+        prior_dropped_findings=ctx.prior_dropped,
+    )
+    assert any(
+        "Convergence notice: finding F_RERAISE (mod.py) matches previously dropped claim" in note
+        for note in r3_report.notes
+    )
 
