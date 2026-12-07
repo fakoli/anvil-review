@@ -3057,7 +3057,7 @@ def test_package_version_parity() -> None:
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project_version = pyproject_data["project"]["version"]
-    assert project_version == "0.2.0"
+    assert project_version == "2.0.0"
     assert anvil_review.__version__ == project_version
     assert github_client._USER_AGENT == f"anvil-review/{project_version}"
 
