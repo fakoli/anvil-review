@@ -41,7 +41,7 @@ anvil-review run ... \
   --stage-effort verifier_judge=high
 ```
 
-Stage names are `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), and `verifier_judge`. See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
+Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), and `verifier_judge`. See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
 
 ---
 

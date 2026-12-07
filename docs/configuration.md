@@ -4,7 +4,7 @@ Anvil Review separates configuration by **who is trusted to set it**:
 
 | Layer | Who controls it | Where it lives | What it controls |
 | --- | --- | --- | --- |
-| Repository policy | Repository maintainers | `.anvil-review.toml`, read **only from the base commit** | Ignored paths, inline comment budget, tier thresholds, suppressions |
+| Repository policy | Repository maintainers | `.anvil-review.toml`, read **only from the base commit** | Ignored paths, inline comment budget, tier thresholds, suppressions, contract/charter docs, opt-in Charter Gate |
 | Operator settings | Whoever runs `anvil-review` | CLI flags and environment variables | Harnesses, models, reasoning effort, sandboxing, server and GitHub App settings |
 
 A pull request can never change how it is reviewed: the policy file is read from `base_sha`, and model or harness selection is never read from any repository file.
@@ -40,6 +40,23 @@ reason = "Fixtures intentionally contain malformed input"
 severity = "nit"
 title_pattern = "(?i)docstring"
 reason = "Docstring style is enforced by the linter"
+
+# Always-included policy/contract docs and opt-in Stage 0.5 Charter Gate (v2.2+).
+[policy_docs]
+always_include = ["docs/contracts.md"]
+charter_doc = "AGENTS.md"
+
+# Path-scoped contract docs matched against active_files and read from base_sha.
+[[contract_docs]]
+path_globs = ["src/anvil_review/sandbox.py", ".github/workflows/**"]
+doc = "docs/contracts.md"
+max_bytes = 8192
+
+# Opt-in Stage 0.5 Charter & Scope Early-Stop Gate (disabled by default).
+[charter_gate]
+enabled = false
+tiers = ["light", "standard", "deep"]
+max_subsystems = 4
 ```
 
 Invalid values never abort a review: the loader records a `policy_config_invalid_field` warning and falls back to the default for that key.
@@ -55,6 +72,12 @@ Invalid values never abort a review: the loader records a `policy_config_invalid
 | `tier_thresholds.deep_min_lines` | `int` | `1000` | Non-negative integer; min changed lines for `auto` -> `deep`. |
 | `tier_thresholds.deep_min_files` | `int` | `15` | Non-negative integer; min `active_files` count for `auto` -> `deep`. |
 | `suppressions` | `list[table]` | `[]` | Array of `[[suppressions]]` tables; invalid entries emit warnings and are skipped. |
+| `policy_docs.always_include` | `list[str]` | `[]` | Safe repo-relative POSIX paths read from `base_sha` for every review (up to `MAX_CONTRACT_TOTAL_BYTES = 24576` combined with `contract_docs`). |
+| `policy_docs.charter_doc` | `str \| null` | `None` | Optional safe repo-relative POSIX path read from `base_sha` (`MAX_POLICY_FILE_BYTES = 8192`) for Stage 0.5 Charter Gate scope review. |
+| `contract_docs` | `list[table]` | `[]` | Array of `[[contract_docs]]` rules (`path_globs: list[str]`, `doc: str`, `max_bytes: int = 8192` clamped to `[1, 24576]`), matched against `active_files` and read strictly from `base_sha`. |
+| `charter_gate.enabled` | `bool` | `false` | Enables opt-in Stage 0.5 Charter & Scope Early-Stop Gate before Stage 1/2/3. |
+| `charter_gate.tiers` | `list[str]` | `["light", "standard", "deep"]` | Subset of `{"light", "standard", "deep"}` on which `charter_gate` runs when enabled. |
+| `charter_gate.max_subsystems` | `int \| null` | `None` | Optional positive integer threshold surfaced to Stage 0.5 when assessing surface spread across subsystems. |
 
 Threshold invariant: `light_max_lines <= deep_min_lines` and `light_max_files <= deep_min_files`; violations fall back to defaults with a `policy_config_invalid_field` warning.
 
@@ -77,6 +100,7 @@ The same loader also collects context for the reviewers:
 
 - `.github/workflows/*.{yml,yaml}` filenames at `base_sha`.
 - `AGENTS.md` and `CONTRIBUTING.md`, up to `MAX_POLICY_FILE_BYTES = 8192` per file and `MAX_POLICY_TOTAL_BYTES = 16384` total.
+- `policy_docs.always_include` and `active_files`-matched `[[contract_docs]]` entries, deduplicated against `AGENTS.md`/`CONTRIBUTING.md`, up to `MAX_CONTRACT_FILE_BYTES = 8192` per rule default (clamped up to `MAX_CONTRACT_TOTAL_BYTES = 24576` total), plus `policy_docs.charter_doc` (`MAX_POLICY_FILE_BYTES = 8192`), all verified as regular non-symlink blobs at `base_sha`. Invalid paths, missing files, non-regular blobs, and truncations emit non-fatal warnings (`policy_invalid_path`, `policy_missing_contract_doc`, `policy_non_regular_file`, `policy_contract_doc_truncated`).
 
 This prose is treated as untrusted data, not instructions. `prompts.py` strips control characters and XML-like tags, then wraps it:
 

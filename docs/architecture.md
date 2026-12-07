@@ -8,10 +8,13 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
               ┌────────────────────────────────────────────┐
               │ Stage 0: Git Context, Policy & Context Pack│
               │   • merge-base diff + hunk index           │
-              │   • .anvil-review.toml from base_sha       │
+              │   • .anvil-review.toml & contracts from base│
               │   • Stage 0 Context Pack + auto routing    │
               └─────────────────────┬──────────────────────┘
                                     │
+                        (optional Stage 0.5: charter_gate)
+                        └─ stop -> Comment (charter_gate_stopped)
+                                    │ (proceed / disabled / fail-open)
         ┌───────────────────────────┼───────────────────────────┐
         ▼                           ▼                           ▼
    tier == skip            tier in {light, std}             tier == deep
@@ -90,7 +93,7 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
 | `deep` | Runs | `value_charter`, `subtraction`, `contracts_hygiene`, `correctness_invariants` |
 
 - `--stages` overrides the default Stage 2 specialist list (additional registered specialist prompts include `contracts_gates` and `code_correctness`).
-- **Round statuses (`ROUND_STATUSES`):** `completed`, `skipped`, `degraded` (partial Stage 2 failure without `--strict-specialists`, or incomplete sandbox custody verification — automatically downgrades `"Approve"` to `"Comment"`), or `failed`.
+- **Round statuses (`ROUND_STATUSES`):** `completed` (including `status_reason="charter_gate_stopped"` when opt-in Stage 0.5 Charter Gate stops early with `recommendation="Comment"`), `skipped`, `degraded` (partial Stage 2 failure without `--strict-specialists`, or incomplete sandbox custody verification — automatically downgrades `"Approve"` to `"Comment"`), or `failed`.
 - **Language hint overlays (`_LANGUAGE_HINT_RULES`):** Unless `--no-language-hints` is passed, deterministic extension-based checklists are added for `.py`, `.rs`, `.ts/.tsx/.js/.jsx/.mjs/.cjs`, `.go`, `.c/.cpp/.cc/.cxx/.h/.hpp/.hh`, `.java/.kt/.kts`, `.sh/.bash`, and `.sql`.
 
 ## 2. Incremental Diff, Delta Mode & Blind Isolation
@@ -138,6 +141,7 @@ Stage 4 (`src/anvil_review/verify.py`) is a zero-LLM deterministic gate consisti
 6. **Suppressions, cross-round lifecycle & convergence guard (`_apply_suppressions`, `_apply_cross_round_lifecycle`, `build_prior_round_context`):**
    - Applies `.anvil-review.toml` `[[suppressions]]` rules (guarding `title_pattern` with `_is_safe_title_regex`, max length 256), setting `status="suppressed"` and `inline_selected=False`.
    - Marks active findings against prior completed/degraded rounds as `new`, `persisting`, or `resolved`, and emits a deterministic convergence notice in `notes` if a `new` active finding matches a prior dropped claim's fingerprint.
+   - Verifies any non-empty `contract_ref` citation strictly as a regular non-symlink blob at `base_sha`, stripping invalid or head-only references to `None` (`stripped_invalid_contract_ref`) while keeping verified code findings intact.
 7. **Inline comment selection & recommendation guard (`_select_inline_findings`):**
    - Selects up to `max_inline_comments` (default `5`) `inline_eligible` findings with `severity in {"blocker", "should_fix"}`, sorted by `(-SEVERITY_RANK[severity], path, line_start, line_end, finding_id)`.
    - Upgrades recommendation to `"Changes Requested"` if `blockers > 0`; downgrades `"Changes Requested"` to `"Comment"` if `blockers == 0` and `should_fix == 0` and claims were dropped or suppressed.
@@ -146,7 +150,7 @@ Stage 4 (`src/anvil_review/verify.py`) is a zero-LLM deterministic gate consisti
 
 Two trust rules keep a pull request from influencing its own review:
 
-- **Repository policy comes from the base commit.** `src/anvil_review/policy.py` reads `.anvil-review.toml`, workflow filenames, and bounded `AGENTS.md` / `CONTRIBUTING.md` excerpts exclusively from `base_sha` via `git ls-tree` and `git show`. PR branches cannot inject ignore rules, suppressions, or prompt overrides. Policy prose reaches reviewers only inside `<untrusted_repo_policy source="base_sha" ...>` delimiters.
+- **Repository policy and contract docs come from the base commit.** `src/anvil_review/policy.py` reads `.anvil-review.toml`, workflow filenames, bounded `AGENTS.md` / `CONTRIBUTING.md` excerpts, `[policy_docs]` (`always_include`, `charter_doc`), and active-file-matched `[[contract_docs]]` exclusively from `base_sha` via `git ls-tree` and `git show`. PR branches cannot inject ignore rules, suppressions, contract prose, charter gates, or prompt overrides. Policy and contract prose reaches reviewers only inside `<untrusted_repo_policy source="base_sha" ...>` delimiters.
 - **Models are pinned by the operator.** Harness, model, and effort bindings come only from CLI flags and operator environment variables, never from repository files. Non-`mock` stages fail closed (exit `2`) unless every stage resolves an explicit model or `--allow-default-model` is set.
 
 The full `.anvil-review.toml` schema, model-precedence rules, and environment variables are documented in [Configuration](configuration.md).
