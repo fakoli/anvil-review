@@ -316,3 +316,38 @@ def test_build_repo_activity_summary_enforces_4096_bytes_and_tag_neutralization(
 
     # Standalone build_repo_activity_summary without RepoIndex returns "" when no commits match.
     assert build_repo_activity_summary(repo_path=repo, base_sha=base_sha, active_files=[]) == ""
+
+
+def test_upsert_pr_preserves_closed_or_merged_state_unless_allow_reopen(tmp_path: Path) -> None:
+    with QueueStore(tmp_path / "reopen.db") as store:
+        idx = RepoIndex(store)
+        idx.upsert_pr(
+            "org/repo",
+            21,
+            state="merged",
+            title="Already merged",
+            head_sha="sha21",
+            files=["a.py"],
+        )
+        # Delayed open upsert without allow_reopen keeps merged state intact.
+        idx.upsert_pr(
+            "org/repo",
+            21,
+            state="open",
+            title="Delayed open payload",
+            head_sha="sha21",
+            files=["a.py"],
+        )
+        assert idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=22) == []
+
+        # Explicit allow_reopen=True transitions closed/merged -> open cleanly.
+        idx.upsert_pr(
+            "org/repo",
+            21,
+            state="open",
+            title="Reopened PR",
+            head_sha="sha21",
+            files=["a.py"],
+            allow_reopen=True,
+        )
+        assert len(idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=22)) == 1

@@ -2036,5 +2036,50 @@ def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Pat
         res13 = coord.run_once()
         assert res13 is not None and res13["status"] == "completed"
         assert any("repo index PR upsert failed" in n for n in res13["result"]["notes"])
+
+        # Delayed opened/synchronize job or issue_comment after PR closed/merged must NOT reopen PR #14.
+        coord.repo_index.upsert_pr = type(coord.repo_index).upsert_pr.__get__(coord.repo_index)  # type: ignore[method-assign]
+        coord.enqueue_pr_event(
+            "org/demo",
+            14,
+            pr10_sha,
+            base_ref="main",
+            action_reason="pull_request.opened",
+            payload={"pull_request": {"title": "PR 14 queued", "state": "open"}},
+        )
+        # Webhook marks PR #14 merged before queued opened job executes.
+        coord.repo_index.update_pr_state("org/demo", 14, state="merged", title="PR 14 merged")
+        res14 = coord.run_once()
+        assert res14 is not None and res14["status"] == "completed"
+        row14 = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 14),
+        ).fetchone()
+        assert row14 is not None and row14[0] == "merged"
+        assert 14 not in {
+            r["pr_number"]
+            for r in coord.repo_index.find_overlapping_open_prs("org/demo", ["app.py"], exclude_pr_number=99)
+        }
+
+        # Explicit pull_request.reopened reopens PR #14 -> open.
+        coord.enqueue_pr_event(
+            "org/demo",
+            14,
+            pr10_sha,
+            base_ref="main",
+            action_reason="pull_request.reopened",
+            payload={"pull_request": {"title": "PR 14 reopened", "state": "open"}},
+        )
+        res14_reopen = coord.run_once()
+        assert res14_reopen is not None and res14_reopen["status"] == "completed"
+        row14_after = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 14),
+        ).fetchone()
+        assert row14_after is not None and row14_after[0] == "open"
+        assert 14 in {
+            r["pr_number"]
+            for r in coord.repo_index.find_overlapping_open_prs("org/demo", ["app.py"], exclude_pr_number=99)
+        }
     finally:
         store.close()

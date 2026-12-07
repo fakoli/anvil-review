@@ -257,8 +257,14 @@ class RepoIndex:
         head_sha: str,
         files: Sequence[str] = (),
         updated_at: str | None = None,
+        allow_reopen: bool = False,
     ) -> None:
-        """Insert or update PR metadata and transactionally replace its touched file map."""
+        """Insert or update PR metadata and transactionally replace its touched file map.
+
+        When ``allow_reopen`` is False (default), an ``open`` upsert preserves any already-recorded
+        ``closed`` or ``merged`` state so delayed in-flight jobs or comment reruns cannot resurrect
+        resolved PRs into overlap warnings.
+        """
         repo = _validate_repo_full_name(repo_full_name)
         pr_num = _validate_pr_number(pr_number)
         if not isinstance(state, str) or not state.strip():
@@ -288,12 +294,17 @@ class RepoIndex:
                     repo_full_name, pr_number, state, title, head_sha, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT (repo_full_name, pr_number) DO UPDATE SET
-                    state = excluded.state,
+                    state = CASE
+                        WHEN excluded.state IN ('closed', 'merged') THEN excluded.state
+                        WHEN ? THEN excluded.state
+                        WHEN pr_index.state IN ('closed', 'merged') THEN pr_index.state
+                        ELSE excluded.state
+                    END,
                     title = excluded.title,
                     head_sha = excluded.head_sha,
                     updated_at = excluded.updated_at
                 """,
-                (repo, pr_num, norm_state, title, head_sha, ts),
+                (repo, pr_num, norm_state, title, head_sha, ts, 1 if allow_reopen else 0),
             )
             conn.execute(
                 "DELETE FROM pr_files WHERE repo_full_name = ? AND pr_number = ?",

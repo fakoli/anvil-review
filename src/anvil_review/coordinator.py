@@ -196,6 +196,7 @@ class CoordinatorConfig:
     repo_url_template: str | None = None
     include_language_hints: bool = True
     strict_specialists: bool = False
+    include_repo_activity: bool = True
 
     def __post_init__(self) -> None:
         reject_host_harness(
@@ -1171,6 +1172,11 @@ class ReviewCoordinator:
             raw_state = str(pr_obj.get("state") or "").strip().lower()
             if raw_state in {"open", "closed", "merged"}:
                 return raw_state
+        issue_obj = payload.get("issue")
+        if isinstance(issue_obj, Mapping):
+            raw_issue_state = str(issue_obj.get("state") or "").strip().lower()
+            if raw_issue_state in {"open", "closed", "merged"}:
+                return raw_issue_state
         return "open"
 
     def _ensure_case_record(
@@ -1507,10 +1513,12 @@ class ReviewCoordinator:
                     include_language_hints=self.config.include_language_hints,
                     pr_body=pr_body,
                     strict_specialists=self.config.strict_specialists,
+                    include_repo_activity=self.config.include_repo_activity,
                     repo_index=self.repo_index,
                     repo_full_name=job.repo_full_name,
                     pr_number=job.pr_number,
                     pr_state=pr_state,
+                    pr_allow_reopen=(job.action_reason == "pull_request.reopened"),
                 )
                 result = dict(raw_result)
 

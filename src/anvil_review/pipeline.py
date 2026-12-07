@@ -1808,6 +1808,7 @@ def run_review_pipeline(
     repo_full_name: str | None = None,
     pr_number: int | None = None,
     pr_state: str = "open",
+    pr_allow_reopen: bool = False,
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
     normalized_tier = tier.strip().lower()
@@ -1981,6 +1982,7 @@ def run_review_pipeline(
                 title=case.title,
                 head_sha=diff_ctx.head_sha,
                 files=active_files,
+                allow_reopen=pr_allow_reopen,
             )
         except Exception as exc:
             notes.append(
@@ -1991,8 +1993,8 @@ def run_review_pipeline(
     if resolved_tier != "skip" and not _is_cancelled(cancel_event):
         if repo_activity is not None:
             normalized_activity = sanitize_and_bound_repo_activity(repo_activity)
-            effective_repo_activity = normalized_activity or None
-        elif include_repo_activity or repo_index is not None:
+            effective_repo_activity = redact_text(normalized_activity) if normalized_activity else None
+        elif include_repo_activity:
             try:
                 computed_activity = build_repo_activity_summary(
                     repo_index=repo_index,
@@ -2007,9 +2009,9 @@ def run_review_pipeline(
                     f"Stage 0 repo activity collection failed; degraded to empty ({type(exc).__name__})"
                 )
                 computed_activity = ""
-            effective_repo_activity = computed_activity or None
+            effective_repo_activity = redact_text(computed_activity) if computed_activity else None
     if effective_repo_activity:
-        diff_summary["repo_activity"] = redact_text(effective_repo_activity)
+        diff_summary["repo_activity"] = effective_repo_activity
 
     stage_artifacts: dict[str, StageArtifact] = {}
     used_harnesses: dict[str, str] = {}
