@@ -161,11 +161,18 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
     with pytest.raises(HostProtocolError, match="--host-dir"):
         resolve_host_dir(repo=repo, out_dir=out_dir, host_dir=sym_dir)
 
-    # --host-dir equal to or enclosing --out is refused so cleanup never deletes Case Files.
+    # --host-dir equal to, enclosing --out, or enclosing --repo is refused so cleanup
+    # never deletes Case Files or the repository.
     with pytest.raises(HostProtocolError, match="enclose --out"):
         resolve_host_dir(repo=repo, out_dir=out_dir, host_dir=out_dir)
+    nested_parent = tmp_path / "case-parent"
     with pytest.raises(HostProtocolError, match="enclose --out"):
-        resolve_host_dir(repo=repo, out_dir=out_dir, host_dir=tmp_path)
+        resolve_host_dir(repo=repo, out_dir=nested_parent / "out", host_dir=nested_parent)
+    separate_out = tmp_path.parent / "separate-out"
+    with pytest.raises(HostProtocolError, match="enclose --repo"):
+        resolve_host_dir(repo=repo, out_dir=separate_out, host_dir=tmp_path)
+    with pytest.raises(HostProtocolError, match="enclosing --repo"):
+        cleanup_host_dir(tmp_path, repo=repo, out_dir=separate_out)
 
     # Empty / whitespace / NUL paths are refused.
     for bad in ("", "   ", "bad\x00path"):
@@ -407,6 +414,27 @@ def test_answer_validation_errors_and_stale_detection(tmp_path: Path) -> None:
             user_prompt=user_prompt,
         )
 
+    # 4b. Effort mismatch -> HostProtocolError.
+    ans_json.write_text(
+        json.dumps(
+            {
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "prompt_sha256": expected_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(HostProtocolError, match="effort mismatch"):
+        session.resolve_stage(
+            stage="correctness_invariants",
+            harness_name="host",
+            model="claude-opus-5-5",
+            effort="high",
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+        )
+
     # 5. Missing metadata when body exists -> HostProtocolError.
     ans_json.unlink()
     with pytest.raises(HostProtocolError, match="Missing host answer metadata"):
@@ -536,6 +564,20 @@ def test_cli_stage_and_receipt_caching_replay_and_thread_safety(tmp_path: Path) 
 
     # Thread-safe concurrent reads/writes across worker pool.
     def _worker(idx: int) -> tuple[str, dict[str, object] | None]:
+        if idx % 3 == 0:
+            session.save_cached_result(
+                cli_key,
+                HarnessResult(
+                    harness="mock",
+                    model="mock-v1",
+                    command=["mock"],
+                    exit_code=0,
+                    stdout="### Findings\nNone.",
+                    stderr="",
+                    duration_s=0.1,
+                ),
+                sandbox_receipt=cli_receipt,
+            )
         got = session.get_cached_result(cli_key)
         assert got is not None
         return got[0].stdout, got[1]
@@ -567,4 +609,4 @@ def test_cleanup_removes_host_dir_and_preserves_case_out_dir(tmp_path: Path) -> 
     assert not host_dir.exists()
     assert case_marker.is_file()
     assert session.cleanup() is False
-    assert cleanup_host_dir(host_dir) is False
+    assert cleanup_host_dir(host_dir, repo=repo, out_dir=out_dir) is False

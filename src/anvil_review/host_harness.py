@@ -54,9 +54,11 @@ def _resolve_safe_host_file(root: Path, relpath: str) -> Path:
         resolved = _resolve_contained_path(root, relpath)
     except ValueError as exc:
         raise HostProtocolError(str(exc)) from exc
-    raw_target = root / relpath
-    if raw_target.is_symlink():
-        raise HostProtocolError(f"Symlink rejected in host session directory: {relpath!r}")
+    cur = root
+    for part in Path(relpath).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise HostProtocolError(f"Symlink rejected in host session directory: {relpath!r}")
     return resolved
 
 
@@ -66,10 +68,6 @@ def _ensure_not_symlink(path: Path, *, label: str) -> None:
 
 
 def _write_text_atomic(target: Path, text: str) -> Path:
-    for parent in (target.parent,):
-        if parent.exists() and parent.is_symlink():
-            raise HostProtocolError(f"Symlink directory rejected: {parent.name!r}")
-    _ensure_not_symlink(target, label=target.name)
     try:
         return _atomic_write_text(target, text)
     except OSError as exc:
@@ -77,7 +75,6 @@ def _write_text_atomic(target: Path, text: str) -> Path:
 
 
 def _read_text_strict(target: Path, *, label: str) -> str:
-    _ensure_not_symlink(target, label=label)
     try:
         return target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -209,9 +206,9 @@ def resolve_host_dir(
     else:
         host_path = _validate_nonempty_path_arg(host_dir, flag_name="--host-dir")
 
-    if host_path == repo_path or host_path.is_relative_to(repo_path):
+    if host_path == repo_path or host_path.is_relative_to(repo_path) or repo_path.is_relative_to(host_path):
         raise HostProtocolError(
-            f"--host-dir ({host_path}) must be outside --repo ({repo_path})"
+            f"--host-dir ({host_path}) must be outside and must not enclose --repo ({repo_path})"
         )
     if host_path == out_path or out_path.is_relative_to(host_path):
         raise HostProtocolError(
@@ -223,23 +220,21 @@ def resolve_host_dir(
 def cleanup_host_dir(
     host_dir: str | Path,
     *,
-    repo: str | Path | None = None,
-    out_dir: str | Path | None = None,
+    repo: str | Path,
+    out_dir: str | Path,
 ) -> bool:
     """Delete ``<host-dir>`` safely on completion or terminal failure."""
     host_path = _validate_nonempty_path_arg(host_dir, flag_name="--host-dir")
-    if repo is not None:
-        repo_path = _validate_nonempty_path_arg(repo, flag_name="--repo")
-        if host_path == repo_path or host_path.is_relative_to(repo_path):
-            raise HostProtocolError(
-                f"Refusing to delete --host-dir inside --repo: {host_path}"
-            )
-    if out_dir is not None:
-        out_path = _validate_nonempty_path_arg(out_dir, flag_name="--out")
-        if host_path == out_path or out_path.is_relative_to(host_path):
-            raise HostProtocolError(
-                f"Refusing to delete --host-dir equal to or enclosing --out: {host_path}"
-            )
+    repo_path = _validate_nonempty_path_arg(repo, flag_name="--repo")
+    out_path = _validate_nonempty_path_arg(out_dir, flag_name="--out")
+    if host_path == repo_path or host_path.is_relative_to(repo_path) or repo_path.is_relative_to(host_path):
+        raise HostProtocolError(
+            f"Refusing to delete --host-dir inside or enclosing --repo: {host_path}"
+        )
+    if host_path == out_path or out_path.is_relative_to(host_path):
+        raise HostProtocolError(
+            f"Refusing to delete --host-dir equal to or enclosing --out: {host_path}"
+        )
     if not host_path.exists() and not host_path.is_symlink():
         return False
     try:
@@ -258,11 +253,13 @@ def _run_git_bytes(
     *,
     timeout_s: int = _GIT_SNAPSHOT_TIMEOUT_S,
 ) -> subprocess.CompletedProcess[bytes]:
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         return subprocess.run(
-            ["git", "-C", str(repo_path), *args],
+            ["git", "--no-optional-locks", "-C", str(repo_path), *args],
             capture_output=True,
             text=False,
+            env=clean_env,
             timeout=timeout_s,
             check=False,
         )
@@ -957,8 +954,8 @@ class HostSession:
         prompt_chars: int,
     ) -> tuple[str, HarnessResult | None]:
         """Validate ``answers/<stage>.{md,json}`` returning ``('ready', result)`` or ``('stale', None)``."""
-        meta_exists = answer_json_path.exists() or answer_json_path.is_symlink()
-        body_exists = answer_md_path.exists() or answer_md_path.is_symlink()
+        meta_exists = answer_json_path.exists()
+        body_exists = answer_md_path.exists()
 
         if not meta_exists and not body_exists:
             return "missing", None
@@ -1036,9 +1033,16 @@ class HostSession:
         raw_effort = meta.get("effort")
         if raw_effort is not None:
             try:
-                validate_effort_name(raw_effort, field_name=f"answers/{key.stage}.json effort")
+                declared_effort = validate_effort_name(
+                    raw_effort, field_name=f"answers/{key.stage}.json effort"
+                )
             except ValueError as exc:
                 raise HostProtocolError(str(exc)) from exc
+            if key.effort is not None and declared_effort != key.effort:
+                raise HostProtocolError(
+                    f"Host effort mismatch for stage {key.stage!r}: "
+                    f"expected {key.effort!r}, got {declared_effort!r}"
+                )
 
         duration_raw = meta.get("duration_s", 0.0)
         if isinstance(duration_raw, bool) or not isinstance(duration_raw, (int, float)):
@@ -1083,13 +1087,11 @@ class HostSession:
             if isinstance(raw_telemetry, Mapping)
             else StageTelemetry()
         )
-        assert telemetry is not None
         if telemetry.prompt_chars <= 0:
             telemetry.prompt_chars = prompt_chars
         if telemetry.output_chars <= 0:
             telemetry.output_chars = len(body.strip())
 
-        effective_declared = declared_model if declared_model is not None else key.model
         result = HarnessResult(
             harness="host",
             model=key.model,
@@ -1098,7 +1100,7 @@ class HostSession:
             stdout=body,
             stderr=stderr_raw,
             duration_s=round(duration_s, 3),
-            resolved_model=_format_host_resolved_model(effective_declared),
+            resolved_model=_format_host_resolved_model(declared_model),
             telemetry=telemetry,
         )
         return "ready", result
