@@ -852,24 +852,7 @@ class HostSession:
     def cache_dir(self) -> Path:
         return self.host_dir / "cache"
 
-    def _ensure_layout(self, *, allow_existing_session: bool = False) -> None:
-        try:
-            if not allow_existing_session and self.host_dir.exists():
-                allowed = set(_HOST_SUBDIRS)
-                for entry in self.host_dir.iterdir():
-                    if (
-                        entry.is_symlink()
-                        or not entry.is_dir()
-                        or entry.name not in allowed
-                        or any(entry.iterdir())
-                    ):
-                        raise HostProtocolError(
-                            f"Refusing to initialize non-empty --host-dir with unrelated files: {self.host_dir}"
-                        )
-        except OSError as exc:
-            raise HostProtocolError(
-                f"Failed to inspect host session directory {self.host_dir}: {exc}"
-            ) from exc
+    def _ensure_layout(self) -> None:
         for path in (self.host_dir, self.tasks_dir, self.answers_dir, self.cache_dir):
             _ensure_not_symlink(path, label=path.name)
             try:
@@ -892,7 +875,13 @@ class HostSession:
         """Create or validate ``session.json`` against ``binding`` and capture tree snapshot."""
         with self._lock:
             raw_session = self.host_dir / "session.json"
-            if raw_session.is_symlink() or raw_session.exists():
+            try:
+                has_session = raw_session.is_symlink() or raw_session.exists()
+            except OSError as exc:
+                raise HostProtocolError(
+                    f"Failed to inspect host session directory {self.host_dir}: {exc}"
+                ) from exc
+            if has_session:
                 session_path = _resolve_safe_host_file(self.host_dir, "session.json")
                 payload = _read_json_object(session_path, label="session.json")
                 version = payload.get("schema_version")
@@ -906,10 +895,23 @@ class HostSession:
                 snap = payload.get("tree_snapshot")
                 if not isinstance(snap, str) or not snap.strip():
                     raise HostProtocolError("session.json missing valid tree_snapshot")
-                self._ensure_layout(allow_existing_session=True)
+                self._ensure_layout()
                 self.expected_tree_snapshot = snap.strip()
             else:
-                self._ensure_layout(allow_existing_session=False)
+                try:
+                    if self.host_dir.exists() and not _is_owned_host_layout(
+                        self.host_dir,
+                        repo_path=self.repo_path,
+                        out_path=self.out_path,
+                    ):
+                        raise HostProtocolError(
+                            f"Refusing to initialize non-empty --host-dir with unrelated files: {self.host_dir}"
+                        )
+                except OSError as exc:
+                    raise HostProtocolError(
+                        f"Failed to inspect host session directory {self.host_dir}: {exc}"
+                    ) from exc
+                self._ensure_layout()
                 session_path = _resolve_safe_host_file(self.host_dir, "session.json")
                 snap = (
                     self._initial_tree_snapshot

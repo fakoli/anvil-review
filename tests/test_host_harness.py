@@ -215,18 +215,19 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
     # Foreign session.json marker with unrelated cache/ is refused by both initialize() and cleanup().
     foreign_session = tmp_path / "foreign-session"
     (foreign_session / "cache").mkdir(parents=True)
+    foreign_other_repo = tmp_path / "other-repo"
     (foreign_session / "session.json").write_text(
         json.dumps(
             {
                 "schema_version": SCHEMA_VERSION,
-                "binding": {"repo": "/some/other/repo", "out_dir": "/some/other/out"},
+                "binding": _make_binding(foreign_other_repo, out_dir, "0" * 40, "1" * 40).to_dict(),
             }
         ),
         encoding="utf-8",
     )
     foreign_cache_file = foreign_session / "cache" / "other-tool.bin"
     foreign_cache_file.write_text("precious", encoding="utf-8")
-    with pytest.raises(HostProtocolError):
+    with pytest.raises(HostProtocolError, match="binding mismatch"):
         HostSession(
             host_dir=foreign_session,
             repo=repo,
