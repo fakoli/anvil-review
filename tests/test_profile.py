@@ -117,6 +117,17 @@ def test_stage_telemetry_and_legacy_round_backwards_compatibility() -> None:
         }
     )
     assert overflow_art.duration_s == 0.0
+    with pytest.raises(ValueError, match="exit_code"):
+        StageArtifact.from_dict(
+            {
+                "stage": "explorer",
+                "harness": "claude",
+                "model": "m",
+                "exit_code": float("inf"),
+                "duration_s": 1.0,
+                "report_relpath": "rounds/round-01/explorer.md",
+            }
+        )
 
     # Legacy round.json / case.json without telemetry or Stage 0/4 timing fields loads cleanly
     legacy_case = CaseRecord.from_dict(
@@ -755,6 +766,7 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
     assert deg_prof["waterfall"]["stage_2_barrier_skew_s"] == 3.0
     assert deg_prof["waterfall"]["stage_2_straggler"] == "contracts_hygiene"
     assert deg_prof["waterfall"]["stage_2_failed"] == ["simplicity_scope"]
+    assert "failed=simplicity_scope" in format_profile_text(deg_prof)
 
     # Huge integer latency_s in eval receipt fails closed with ValueError / exit 2 (not OverflowError traceback)
     overflow_receipt = tmp_path / "overflow-receipt.json"

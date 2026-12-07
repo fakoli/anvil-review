@@ -109,7 +109,7 @@ class StageTelemetry:
 
   - Parse stream/JSON stats emitted by `claude --output-format json`, `codex exec` JSON events, and `agy --output-format stream-json` without requiring extra subprocess calls.
   - Record Stage 0 (`diff_collect_s`, `policy_load_s`, `context_pack_s`) and Stage 4 (`verify_s`, `render_s`) timings on `RoundRecord`.
-  - Add zero-LLM `anvil-review profile --case-dir <dir>` and `--eval-receipt <receipt.json>` to compute the critical-path waterfall (`stage_2_max_s`, straggler identity, idle barrier skew `max - min`, cache hit rate, judge drop ratio, and slowest PR breakdown).
+  - Add zero-LLM `anvil-review profile --case-dir <dir>` and `--eval-receipt <receipt.json>` to compute the critical-path waterfall (`stage_2_max_s` including timeouts/failures alongside completed-specialist `stage_2_straggler`, completed barrier skew `max - min`, and `stage_2_failed`, cache hit rate, judge drop ratio, and slowest PR breakdown).
 
 ### M2 — Stage 0 Deterministic Context Pre-Staging & Prompt Prefix Alignment
 

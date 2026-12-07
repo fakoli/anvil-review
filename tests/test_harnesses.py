@@ -204,6 +204,7 @@ def test_codex_command_hardened_and_run_tempfiles_and_executor(
     )
     assert cmd[:4] == ["codex", "exec", "--sandbox", "read-only"]
     assert "--ephemeral" in cmd
+    assert "--json" in cmd
     assert "--skip-git-repo-check" not in cmd
     assert "--ignore-rules" in cmd
     assert "project_doc_max_bytes=0" in cmd
@@ -853,33 +854,83 @@ def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> Non
     assert c_overflow.telemetry is not None
     assert c_overflow.telemetry.ttft_s is None
 
-    # 2. Codex runs in plain-text mode (no --json), so stdout JSON lines are never trusted as telemetry
+    # 2. CodexHarness uses --json JSONL events to extract final agent_message + telemetry,
+    #    and ignores JSON when _uses_json_output is False (json_output=False) or unhashable.
     codex = CodexHarness()
+    assert codex._uses_json_output(codex.build_command(prompt="p", system_prompt="s", cwd=tmp_path)) is True
+    assert codex._uses_json_output(["codex", "exec", "-"]) is False
+
     codex_jsonl = "\n".join(
         [
             json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex final text."}}),
             json.dumps(
                 {
                     "type": "turn.completed",
                     "usage": {"input_tokens": 800, "cached_input_tokens": 500, "output_tokens": 120},
                 }
             ),
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 400, "cached_input_tokens": 300, "output_tokens": 80},
+                }
+            ),
         ]
     )
-    x_spoof = codex.run(
+    x_res = codex.run(
         prompt="p",
         system_prompt="s",
         cwd=tmp_path,
         executor=lambda *_: (0, codex_jsonl, ""),
     )
-    assert x_spoof.telemetry is not None
-    assert x_spoof.telemetry.turn_count is None
-    assert x_spoof.telemetry.tool_call_count is None
-    assert x_spoof.telemetry.input_tokens is None
-    assert x_spoof.telemetry.cached_input_tokens is None
+    assert x_res.stdout == "Codex final text."
+    assert x_res.telemetry is not None
+    assert x_res.telemetry.turn_count == 2
+    assert x_res.telemetry.tool_call_count == 2
+    assert x_res.telemetry.input_tokens == 1200
+    assert x_res.telemetry.cached_input_tokens == 800
+    assert x_res.telemetry.output_tokens == 200
+    assert x_res.telemetry.output_chars == len("Codex final text.")
 
-    # Unhashable non-string JSON fields (list/dict) in Agy events must not raise TypeError,
-    # and _uses_json_output gates stream-json parsing vs plain-text mode.
+    x_no_json = codex._extract_telemetry(codex_jsonl, json_output=False)
+    assert x_no_json.input_tokens is None
+    assert x_no_json.tool_call_count is None
+
+    x_non_stream = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, json.dumps({"type": "object", "properties": {"a": {"type": "string"}}}), ""),
+    )
+    assert x_non_stream.telemetry is not None
+    assert x_non_stream.telemetry.tool_call_count is None
+
+    x_unhashable = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            "\n".join(
+                [
+                    json.dumps({"type": ["bad_list"]}),
+                    json.dumps({"type": "item.completed", "item": {"type": [1, 2]}}),
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}),
+                    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+                ]
+            ),
+            "",
+        ),
+    )
+    assert x_unhashable.stdout == "ok"
+    assert x_unhashable.telemetry is not None
+    assert x_unhashable.telemetry.input_tokens == 10
+    assert x_unhashable.telemetry.tool_call_count == 0
+
+    # Unhashable non-string JSON fields (list/dict) in Agy events must not raise TypeError
+    # across either _extract_resolved_model or _extract_telemetry, and _uses_json_output gates stream-json.
     agy = AgyHarness()
     assert agy._uses_json_output(agy.build_command(prompt="p", system_prompt="s", cwd=tmp_path)) is True
     assert agy._uses_json_output(["agy", "--output-format", "text"]) is False
@@ -888,18 +939,26 @@ def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> Non
         json_output=False,
     )
     assert a_text_only.ttft_s is None
-    a_unhashable = agy._extract_telemetry(
-        "\n".join(
-            [
-                json.dumps({"event": ["bad_event"]}),
-                json.dumps({"event": "step_update", "step_update": {"step_type": {"nested": 1}}}),
-                json.dumps({"event": "result", "result": {"response": "ok", "ttft_s": 10**400}}),
-            ]
+    a_unhashable_res = agy.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            "\n".join(
+                [
+                    json.dumps({"event": ["bad_event"], "model": "bad-m"}),
+                    json.dumps({"event": "step_update", "step_update": {"step_type": {"nested": 1}}}),
+                    json.dumps({"event": "result", "result": {"response": "ok", "ttft_s": 10**400}}),
+                ]
+            ),
+            "",
         ),
-        json_output=True,
     )
-    assert a_unhashable.tool_call_count == 0
-    assert a_unhashable.ttft_s is None
+    assert a_unhashable_res.resolved_model is None
+    assert a_unhashable_res.telemetry is not None
+    assert a_unhashable_res.telemetry.tool_call_count == 0
+    assert a_unhashable_res.telemetry.ttft_s is None
 
     # 3. Agy stream-json extracts step tool counts, ttft_ms, and camelCase modelUsage
     agy = AgyHarness()

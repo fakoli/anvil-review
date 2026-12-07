@@ -628,10 +628,20 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
             f"stage_2_max={wf.get('stage_2_max_s')}s, stage_3={wf.get('stage_3_s')}s, "
             f"stage_4={wf.get('stage_4_total_s')}s)"
         )
+        failed_stage_2 = wf.get("stage_2_failed") or []
+        failed_suffix = (
+            f" (failed={', '.join(str(name) for name in failed_stage_2)})"
+            if failed_stage_2
+            else ""
+        )
         if wf.get("stage_2_straggler"):
             lines.append(
                 f"  Stage 2 straggler: {wf.get('stage_2_straggler')} "
-                f"(skew={wf.get('stage_2_barrier_skew_s')}s)"
+                f"(skew={wf.get('stage_2_barrier_skew_s')}s){failed_suffix}"
+            )
+        elif failed_stage_2:
+            lines.append(
+                f"  Stage 2 failed: {', '.join(str(name) for name in failed_stage_2)}"
             )
         lines.append(
             f"  Tokens/cache: prompt_chars={tok.get('total_prompt_chars')}, "

@@ -167,11 +167,16 @@ class StageArtifact:
         except OverflowError:
             raw_dur = float("inf")
         duration_s = raw_dur if math.isfinite(raw_dur) and raw_dur >= 0.0 else 0.0
+        exit_code = _opt_int_or_none(data.get("exit_code"))
+        if exit_code is None:
+            raise ValueError(
+                f"Invalid exit_code in StageArtifact: {data.get('exit_code')!r}"
+            )
         return cls(
             stage=str(data["stage"]),
             harness=str(data["harness"]),
             model=str(data["model"]) if data.get("model") is not None else None,
-            exit_code=int(data["exit_code"]),
+            exit_code=exit_code,
             duration_s=duration_s,
             report_relpath=str(data["report_relpath"]),
             stderr=str(data.get("stderr", "")),
