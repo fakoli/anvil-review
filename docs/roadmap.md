@@ -1,0 +1,324 @@
+# Anvil Review v2 Engineering Roadmap & Wall-Clock Latency Plan
+
+> **Baseline:** `v0.1.0` (`main` @ `73938c9`), measured `v2.1` corpus ablation receipt [`benchmarks/v1-ablation-receipt.json`](../benchmarks/v1-ablation-receipt.json) (`P=96%`, `strict=61%`, `R=61%`, `F1=74%`, `Clean FPR=0%`, `p50=130s`, `p95=277s` on `no_explorer_ablation`), Python `>=3.12` stdlib-only core (`dependencies = []`).
+
+This roadmap defines the next engineering phases for `anvil-review` as a **self-contained reference across sessions**. It starts with a concrete diagnosis of where v1 spends wall-clock time, lays out a phased plan to cut median review latency and incremental re-review cost without giving up precision, and specifies how to add repo-native contract awareness, lightweight institutional memory, evidence-gated refinement, and verification planning while preserving every v1 security invariant.
+
+---
+
+## 1. Guiding Principles for v2
+
+1. **Measure the critical path before changing prompts.** Track stage wall times, straggler skew, tool-call turn counts, token/cache hits, and deterministic overhead separately so optimizations target real bottlenecks.
+2. **Pre-stage deterministic context in Stage 0 rather than letting LLMs wander.** Static AST extraction, enclosed function context (`git diff -W`), sibling test resolution, and path-scoped contract docs cost milliseconds in Python and save minutes of repeated `Read`/`Grep` round-trips across parallel specialists.
+3. **Preserve blind separation of duties (`arXiv:2603.18740`) and Stage 4 verification.** Any new repository context (contracts, recent PR overlap, or PR-claim auditing) must keep Stage 2/3 code-correctness review strictly blind to PR descriptions (`pr_body`) and untrusted author framing; see [contracts.md](contracts.md) and [research-and-references.md](research-and-references.md).
+4. **Stay stdlib-only and single-host simple.** New indexes and caching use Python's standard library (`sqlite3` with WAL/FTS5, `ast`, `subprocess`, `fcntl`). Zero external vector databases, graph stores, or async frameworks.
+5. **Prove every change empirically against the frozen baseline.** Gate quality/latency regressions against the pinned Claude Opus 5.5 receipt (`benchmarks/v1-ablation-receipt.json`) using `anvil-review compare --baseline-receipt ...` and `anvil-review validate`.
+
+---
+
+## 2. Measured Wall-Clock Latency Diagnosis (v1 Baseline)
+
+### 2.1 Aggregate Latency & Noise Profile (`benchmarks/v1-ablation-receipt.json`)
+
+Measured across the frozen `anvil-family-public-v2.1` corpus (`15` defect PRs with `23` expected defects + `6` clean zero-defect controls, `claude-opus-5-5` `medium`, `max_workers=4`, `timeout=600`):
+
+| Profile | Stage Calls | Precision / Recall / F1 | Clean FPR | Defect PR p50 / Max | Clean PR p50 | Overall p50 / p95 | Judge-Dropped Claims |
+| --- | ---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| `single_pass` (`light`, Judge only) | `21` (`1/PR`) | `100% / 26% / 41%` | `0%` (`0/6`) | `41.5s` / `116.0s` | `14.3s` | **`32s / 100s`** | `2` |
+| `no_explorer_ablation` (`standard`, 3 specs + Judge) | `84` (`4/PR`) | `96% / 61% / 74%` | `0%` (`0/6`) | `180.4s` / `314.5s` | `81.1s` | **`130s / 277s`** | **`161`** (`~7.7/PR`) |
+
+Three immediate structural signals stand out:
+- **Cost of disproval overhead:** Moving from `single_pass` to `no_explorer_ablation` doubled recall (`26% -> 61%`), but Stage 2 specialists emitted **`161` speculative claims** across `21` PRs that Stage 3 had to inspect and reject — adding ~90s to median critical-path wall time.
+- **No clean-PR fast path:** Zero-defect clean PRs take `14.3s` under `single_pass` vs `81.1s` under `no_explorer_ablation` (`5.7x` slower) because all 3 Stage 2 specialists and Stage 3 run full cold exploration before confirming the diff is clean.
+- **Long tail on multi-hunk feature PRs:** Defect PRs range up to `243s–314.5s`, creating timeout pressure whenever models use deeper thinking budgets or run on shared local GPUs.
+
+### 2.2 Representative Per-Stage Critical-Path Breakdown
+
+Because Stage 2 runs specialists concurrently up to `max_workers`, round wall time equals `Stage 0 + max(Stage 2 specialists) + Stage 3 + Stage 4`:
+
+- **Cloud Round 1 (`standard`, ~10 modified files, ~178s critical-path LLM time):**
+  - `simplicity_scope`: `65.7s`
+  - `contracts_hygiene`: `91.8s`
+  - `correctness_invariants`: `112.6s` *(straggler = 63% of round time; 46.9s idle wait after `simplicity_scope`)*
+  - `verifier_judge`: `65.4s` *(37% of round time; checked 14 candidate claims, verified 4, dropped 10)*
+- **Cloud Round 2 small-fix follow-up (`standard`, small bugfix delta, ~158s critical-path LLM time):**
+  - `contracts_hygiene`: `102.8s` *(new straggler)* · `correctness_invariants`: `79.8s` · `simplicity_scope`: `66.4s`
+  - `verifier_judge`: `55.4s` *(re-checked full merge-base diff, verified 3 nits, dropped 9, marked 4 resolved)*
+  - **Finding:** Round 2 saved almost zero time (`158s` vs `178s`) despite only a small fix commit, because `standard` disables `explorer` and never passes `delta_diff` to Stage 2/3.
+- **Local GPU endpoint (`max` reasoning effort, parallel `max_workers=4`):**
+  - `contracts_hygiene`: `601.0s` (`exit_code=124` timeout)
+  - `correctness_invariants`: `601.0s` (`exit_code=124` timeout)
+  - `simplicity_scope`: `593.4s` (`exit_code=0`)
+  - `verifier_judge`: `415.3s` (`exit_code=0`) -> `~17 min` **`degraded`** round.
+  - **Finding:** Parallel Stage 2 requests saturated a single local GPU's KV cache / prefill queue simultaneously, while each specialist ran multi-turn repo `read`/`grep` loops.
+
+### 2.3 Six Concrete Code Bottlenecks in `src/anvil_review/`
+
+| # | Current Code Location | Mechanism Causing Latency / Degradation |
+| --- | --- | --- |
+| **B1** | [`git_context.py`](../src/anvil_review/git_context.py#L654) (`function_context: bool = False`), [`pipeline.py`](../src/anvil_review/pipeline.py#L973) (`collect_diff_context` called with defaults) | Enclosing functions (`git diff -W`), small modified files, callers/callees, and sibling tests are **not** pre-staged in Stage 0; every Stage 2 specialist and Stage 3 independently burns multiple CLI turns running `Read`/`Grep`/`Glob`. |
+| **B2** | [`prompts.py`](../src/anvil_review/prompts.py#L564-L588) (`build_stage_prompt`) | Each stage builds a slightly different prompt header and puts short role system prompts outside a canonical shared context block, limiting prompt-cache (cloud) and KV-prefix-cache (local) sharing across Stage 2 and Stage 3. |
+| **B3** | [`prompts.py`](../src/anvil_review/prompts.py#L140-L240), [`pipeline.py`](../src/anvil_review/pipeline.py#L1315-L1375) | Stage 2 outputs freeform Markdown fed verbatim into Stage 3 (`161` drops across `21` PRs). Stage 4 runs *after* Stage 3, so even out-of-bounds, suppressed, or duplicate claims consume Stage 3 tokens and `Read` calls. |
+| **B4** | [`pipeline.py`](../src/anvil_review/pipeline.py#L962-L1004), [`prompts.py`](../src/anvil_review/prompts.py#L532-L588) | `_collect_delta_detail` computes `delta_diff` / `range-diff` on Round 2+, and `_resolve_prior_round_context` collects `prior_findings`, **but `prompts.py` only injects `delta_diff` when `stage == "explorer"`**. Since `standard` and `light` skip `explorer`, Round 2+ re-reviews the entire merge-base diff cold. |
+| **B5** | [`models.py`](../src/anvil_review/models.py#L50-L98) (`HarnessResult`, `StageArtifact`) | Only coarse wall-clock `duration_s` is captured per stage; CLI turn count, tool-call count, input/cached/output tokens, time-to-first-token, Stage 0/4 duration, and sandbox create/upload/teardown times are invisible. |
+| **B6** | [`pipeline.py`](../src/anvil_review/pipeline.py#L580-L605) (`_maybe_stage_executor`), [`sandbox.py`](../src/anvil_review/sandbox.py) (`OpenShellExecutor`) | Inside `--sandbox-backend openshell`, each stage executor creates, uploads the full `git archive` tarball into, and tears down a fresh sandbox (`4x` sandbox lifecycle overhead in `standard`). |
+
+---
+
+## 3. Phase 1 (`v2.0`) — Telemetry & Wall-Clock Latency Optimization *(First Priority)*
+
+Target outcome: cut median `standard` cloud wall-clock from **`130s` -> `<= 75–90s`**, cut Round 2+ incremental follow-up latency by **`>= 50%`** (`<= 60s`), eliminate local-endpoint `exit_code=124` timeouts, and maintain **`P >= 90%`, `R >= 61%`, `F1 >= 74%`, `Clean FPR <= 5%`**.
+
+### M1 — Fine-Grained Stage Telemetry & `anvil-review profile`
+
+- **Files:** `src/anvil_review/models.py`, `src/anvil_review/harnesses.py`, `src/anvil_review/pipeline.py`, new `src/anvil_review/profile.py`, `src/anvil_review/cli.py`, plus [cli.md](cli.md) and [api-reference.md](api-reference.md).
+- **Design:**
+  - Extend `HarnessResult` and `StageArtifact` (additive optional fields so `SCHEMA_VERSION = "1.0"` stays backward-compatible) with `telemetry: StageTelemetry | None`:
+
+```python
+@dataclass(slots=True)
+class StageTelemetry:
+    """Normalized execution and token-cache breakdown for one CLI stage."""
+
+    prompt_chars: int = 0
+    output_chars: int = 0
+    ttft_s: float | None = None
+    turn_count: int | None = None
+    tool_call_count: int | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    sandbox_setup_s: float | None = None
+    sandbox_teardown_s: float | None = None
+```
+
+  - Parse stream/JSON stats emitted by `claude --output-format json`, `codex exec` JSON events, and `agy --output-format stream-json` without requiring extra subprocess calls.
+  - Record Stage 0 (`diff_collect_s`, `policy_load_s`, `context_pack_s`) and Stage 4 (`verify_s`, `render_s`) timings on `RoundRecord`.
+  - Add zero-LLM `anvil-review profile --case-dir <dir>` and `--eval-receipt <receipt.json>` to compute the critical-path waterfall (`stage_2_max_s`, straggler identity, idle barrier skew `max - min`, cache hit rate, judge drop ratio, and slowest PR breakdown).
+
+### M2 — Stage 0 Deterministic Context Pre-Staging & Prompt Prefix Alignment
+
+- **Files:** `src/anvil_review/git_context.py`, new `src/anvil_review/context_pack.py`, `src/anvil_review/prompts.py`, `src/anvil_review/pipeline.py`.
+- **Two complementary speedups:**
+  1. **Zero-LLM Context Pack (`context_pack.py`):** Pre-compute the exact context that specialists otherwise burn 2–4 tool calls hunting for:
+     - Pass `function_context=True` (`git diff -W`) when diff size stays comfortably inside `MAX_DIFF_CHARS`, or fallback cleanly per-hunk when large.
+     - For modified source files `<= 250` lines (within a strict `24 KB` total budget), snapshot full contents from `head_sha` (or regular worktree file when `HEAD=WORKTREE`) so models never need `Read` on small files.
+     - Extract modified/defined symbol names (stdlib `ast` for `.py`, compact regex extractors for `.rs`/`.ts`/`.go`/`.js`) and run bounded `git grep -n -F` (`max_matches = 20`, max `12 KB`) to attach caller/reference sites and matching sibling test paths (`test_*.py`, `*_test.go`, `tests/*.rs`).
+  2. **Shared Immutable Prefix Ordering (`prompts.py`):** Rearrange `build_stage_prompt` so every Stage 2 specialist and Stage 3 receives an **identical byte-for-byte shared user prompt prefix** (target metadata, diff stat, policy block, pre-staged context pack, merge-base diff), followed only at the tail by stage-specific additions (`explorer_dossier`, `specialist_reports` for Stage 3, and a concise role directive):
+
+```text
+[Shared Prefix — identical across Stage 2 & Stage 3 -> maximizes prompt/KV cache]
+  1. # Review Target (Blind Diff Context)
+  2. ## Trusted-Base Repository Policy (<untrusted_repo_policy>)
+  3. ## Pre-Staged Context Pack (functions, callers, small files, tests)
+  4. ## Full Diff Against Base (merge-base three-dot diff)
+[Variable Suffix — stage-specific tail]
+  5. ## Stage 1 Explorer Dossier (only when enabled)
+  6. ## Specialist Reports (Stage 3 only)
+  7. ## Stage Directive / Structured Output Contract
+```
+
+- **Expected impact:** Eliminates `3x–4x` redundant read/grep tool turns and repeated prefill latency on both cloud prompt caches and local prefix-caching engines.
+
+### M3 — Stage 2.5 Deterministic Pre-Filter & Clean-PR Fast Path
+
+- **Files:** `src/anvil_review/prompts.py`, `src/anvil_review/verify.py`, `src/anvil_review/pipeline.py`.
+- **Design:**
+  - Instruct Stage 2 specialists to emit a compact machine-readable summary block (`CANDIDATE_CLAIMS_JSON` — optional with graceful fallback to full Markdown) listing `(path, side, line_start, line_end, severity, category, title)` alongside concise analysis.
+  - Before launching Stage 3 `verifier_judge`:
+    1. Run a **zero-LLM pre-filter** normalizing paths, dropping obviously non-existent files/out-of-bounds lines, applying `.anvil-review.toml` `[[suppressions]]`, and collapsing obvious duplicate claims across specialists (`same (path, line_range +/- 3)`), annotating the merged candidate list passed to Stage 3.
+    2. **Clean-PR fast confirmation path:** When Stage 2 completes with zero failures and **zero actionable candidate claims** (`blocker`/`should_fix`), route Stage 3 through a compact confirmation prompt (re-checking only high-risk invariants rather than running exhaustive disproval tool loops over dozens of non-issues).
+- **Expected impact:** Targets cutting the `161` judge-dropped verification loops across `21` PRs and pulling clean-PR latency down from `81.1s` toward `~35–45s` while keeping `0%` clean FPR.
+
+### M4 — Round 2+ Incremental Delta-First Re-Review & Convergence Guard
+
+- **Files:** `src/anvil_review/pipeline.py`, `src/anvil_review/prompts.py`, `src/anvil_review/verify.py`.
+- **Design:**
+  - Today [`prompts.py`](../src/anvil_review/prompts.py#L532-L588) discards `diff_ctx.delta_diff`, `diff_ctx.delta_mode`, and `effective_prior_findings` whenever `run_explorer=False` (`light` and `standard`).
+  - When `round_number > 1` and `diff_ctx.delta_diff` is available:
+    - Inject a compact **Prior Round Findings & Resolved Summary** (`finding_id`, `fingerprint`, `path:lines`, `severity`, `status`, and concise decision rationale — still zero `pr_body`) plus **`prior_head_sha..head_sha` delta (`delta_mode`: `direct` or `rebased_fallback`)** directly into Stage 2 and Stage 3.
+    - Instruct specialists to focus adversarial depth on changed hunks in `delta_diff` and downstream callers affected by those hunks, while preserving already-verified persisting findings unless `delta_diff` fixes them.
+    - **Convergence guard:** Pass accepted architectural/design decisions from prior rounds (`prior_dropped` & `verified_findings` fingerprints) to Stage 3 so subsequent rounds do not re-raise previously disproved suggestions or oscillate across rounds.
+- **Expected impact:** Cuts Round 2+ follow-up wall time on small fix commits by `>= 50%` and stops cross-round thrashing.
+
+### M5 — Asymmetric Model/Effort Profiles, Local Concurrency & Shared OpenShell Sandbox
+
+- **Files:** `src/anvil_review/compare.py`, `src/anvil_review/sandbox.py`, `src/anvil_review/pipeline.py`, plus new `benchmarks/asymmetric-speed-matrix.example.toml`.
+- **Design:**
+  1. **Asymmetric Stage Routing:** Add first-class comparison matrix recipes pairing a fast/medium-effort model on Stage 2 specialists (higher parallelism, fast TTFT) with a frontier model on Stage 3 `verifier_judge`, verified head-to-head against the Opus 5.5 baseline receipt.
+  2. **Local Serving Concurrency Presets:** Add a CLI preset/warning when targeting local inference endpoints with `max_workers > 2` (defaulting serialized execution `max_workers = 1` cleanly when requested or detected in matrix profiles) so 3 parallel specialists cannot thrash single-GPU KV caches into `600s` timeouts.
+  3. **Shared Per-Round Read-Only OpenShell Sandbox:** Refactor `OpenShellExecutor` in [`sandbox.py`](../src/anvil_review/sandbox.py) and `_maybe_stage_executor` in [`pipeline.py`](../src/anvil_review/pipeline.py#L580-L605) so one round creates and uploads the `.git`-stripped `git archive <head_sha>` snapshot **once** (reused read-only across Stage 2 and Stage 3 `sandbox exec` calls via thread-safe `exec`), then performs one `stop` + `delete` + `get -o json` `custody_verified` teardown at round end (or immediate teardown on `cancel_event`).
+
+---
+
+## 4. Phase 2 (`v2.1`) — Repo-Native Contract Awareness & Early-Stop Charter Gate
+
+Why reviewers feel like senior maintainers when they catch subtle boundary violations: **they read the repository's own normative architecture specs and enforce them directly at review time**, instead of guessing conventions from the diff alone.
+
+### M6 — Path-Scoped `[[contract_docs]]` & `charter_docs` (`policy.py`)
+
+- **Files:** `src/anvil_review/policy.py`, `src/anvil_review/prompts.py`, [configuration.md](configuration.md), [contracts.md](contracts.md).
+- **Design:** Extend trusted `base_sha`-only reading in `policy.py` beyond root `AGENTS.md` / `CONTRIBUTING.md` (`MAX_POLICY_FILE_BYTES = 8192`) so maintainers can pin specific architecture/contract documents to changed path patterns:
+
+```toml
+# .anvil-review.toml (loaded strictly from base_sha, never from PR head)
+[policy_docs]
+# Always included (bounded summary/excerpts within MAX_POLICY_TOTAL_BYTES)
+always_include = ["docs/contracts.md", "docs/core-principles.md"]
+charter_doc = "AGENTS.md"
+
+[[contract_docs]]
+path_globs = ["src/anvil_review/router/**", "src/router/**"]
+doc = "docs/contracts.md"
+max_bytes = 8192
+
+[[contract_docs]]
+path_globs = [".github/workflows/**", "src/**/sandbox.py"]
+doc = "docs/contracts.md"
+```
+
+- **Security invariants:**
+  - Read **every** configured path strictly via `git ls-tree <base_sha>` + `git show <base_sha>:<path>` (rejecting symlinks, non-regular blobs, `..` traversal, and missing paths with a non-fatal warning).
+  - Match `path_globs` against `active_files` deterministically in Stage 0, deduplicate matched files, cap total injected contract bytes (`MAX_CONTRACT_TOTAL_BYTES = 24_576`), sanitize control chars/XML tags, and wrap inside `<untrusted_repo_policy source="base_sha" ...>` just like `AGENTS.md`.
+
+### M7 — Verifiable `contract_ref` Citations (`prompts.py`, `verify.py`)
+
+- **Files:** `src/anvil_review/prompts.py`, `src/anvil_review/verify.py`, `src/anvil_review/render.py`, [api-reference.md](api-reference.md).
+- **Design:**
+  - Add optional `contract_ref: str | None = None` (e.g., `"docs/contracts.md#3-blind-separation-of-duties"`) to `JUDGE_VERDICT_SCHEMA` and `Finding`.
+  - In Stage 4 (`verify_judge_verdict`), deterministically check that any non-empty `contract_ref` path exists at `base_sha` (and strip/downgrade hallucinated doc paths before rendering Case Files or PR comments).
+
+### M8 — Optional Stage 0.5 Charter & Scope Early-Stop Gate
+
+- **Files:** `src/anvil_review/policy.py`, `src/anvil_review/prompts.py`, `src/anvil_review/pipeline.py`, `src/anvil_review/models.py`.
+- **Design:**
+  - Add opt-in `[charter_gate]` (`enabled = false` by default, or enabled for `deep` / external fork PRs) running a single lightweight gate **before** Stage 2 when `charter_doc` defines explicit scope rules or non-goals:
+    - Evaluates **scope alignment** (against `base_sha` charter/non-goals), **bundling/separability** (whether an out-of-scope change is mixed with a clean, independently valuable fix), and **surface cost** (`> N` subsystems or unrequested API churn).
+    - Can short-circuit the round cleanly (`recommendation = "Comment"`, `status_reason = "charter_gate_stopped"`) with an actionable split recommendation *before* spending 4+ specialist/judge LLM calls.
+
+---
+
+## 5. Phase 3 (`v2.2`) — Stdlib Repo Memory & Isolated Provenance Lane
+
+### M9 — Lightweight SQLite + FTS5 Repo Activity Index (`queue_store.py` / `repo_index.py`)
+
+- **Files:** `src/anvil_review/queue_store.py` (or new `src/anvil_review/repo_index.py`), `src/anvil_review/coordinator.py`, `src/anvil_review/git_context.py`.
+- **Zero-dependency design:** Reuse `sqlite3` (bundled with FTS5 in standard Python 3.12+ builds) inside `QueueStore` to passively index open/recent PRs, file touch maps, and repository issues/ADRs from webhooks and `git log`:
+
+```sql
+CREATE TABLE IF NOT EXISTS pr_index (
+    repo_full_name TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    state TEXT NOT NULL,           -- open | closed | merged
+    title TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo_full_name, pr_number)
+);
+
+CREATE TABLE IF NOT EXISTS pr_files (
+    repo_full_name TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    PRIMARY KEY (repo_full_name, pr_number, path)
+);
+
+CREATE TABLE IF NOT EXISTS issue_index (
+    repo_full_name TEXT NOT NULL,
+    item_number INTEGER NOT NULL,
+    kind TEXT NOT NULL,            -- issue | pr | adr
+    state TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo_full_name, kind, item_number)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING fts5(
+    repo_full_name UNINDEXED,
+    kind UNINDEXED,
+    item_number UNINDEXED,
+    title,
+    summary
+);
+```
+
+- **What Stage 0 surfaces deterministically:**
+  - **Open sibling PR overlap:** *"Open PR #N modifies overlapping files `[a.py, b.py]` (`merge-order coordination hazard`)."*
+  - **Recent git history on touched files:** Top 5 recent commits touching `active_files` (from `git log -n 5 --oneline` at `base_sha`).
+  - **Related closed/declined items:** FTS5 query matching changed module/feature terms, injected strictly inside `<untrusted_repo_activity>` delimiters (`max 4 KB`).
+- **Trust invariant:** Activity summaries go to `explorer`, optional `charter_gate`, and Case File context — **never** allowing an external issue comment to suppress a Stage 2/3 correctness finding.
+
+### M10 — Isolated Claim-vs-Evidence Provenance Auditor (`evidence_provenance`)
+
+- **Files:** `src/anvil_review/prompts.py`, `src/anvil_review/pipeline.py`, [contracts.md](contracts.md).
+- **Problem solved:** Checking whether PR claims match the head commit (e.g., whether cited test runs were run on an older commit or missing dependencies, whether benchmark claims compare against `main` vs an old tag, or whether newly added fields are omitted from the summary) requires reading `pr_body` — yet feeding `pr_body` into correctness reviewers opens the `32/33` bias-injection vector documented in [research-and-references.md](research-and-references.md) (`arXiv:2603.18740`).
+- **Cleanroom resolution:** Keep `correctness_invariants`, `contracts_hygiene`, `simplicity_scope`, and code-defect `verifier_judge` **100% blind to `pr_body`**. Run `evidence_provenance` only as an **opt-in, strictly isolated Stage 2 governance pass** whose output:
+  1. Checks `pr_body` claims strictly *against* `diff_ctx` (`diff_stat`, `head_sha`, changed APIs/docs) for **undisclosed limitations, stale-SHA evidence, or missing claim support**.
+  2. **Can only add governance/evidence findings — it has zero authority to waive, downgrade, or dismiss any code defect** emitted by the blind code reviewers.
+
+---
+
+## 6. Phase 4 (`v2.3`–`v2.4`) — Interactive Refinement, Risk Escalation & Verification Plans
+
+### M11 — Evidence-Gated Review-Comment Thread Replies
+
+- **Files:** `src/anvil_review/github_app.py`, `src/anvil_review/queue_store.py`, `src/anvil_review/coordinator.py`, `src/anvil_review/github_publisher.py`.
+- **Design:**
+  - Route `pull_request_review_comment` (`created`, non-bot) webhook events replying to an `anvil-review` inline finding (`<!-- anvil-review:finding=<fingerprint> -->`).
+  - Pass the cited finding + author question + current `head_sha` repo access to a cold Stage 3 verification query configured to verify counter-arguments strictly against code (`anti-sycophancy rule`: withdraw a finding *only* with a concrete verified `file:line` call path proving unreachability; otherwise respond with the exact reproducing path).
+
+### M12 — Risk-Based Stage 3 Escalation, Label Routing & Post-`Approve` Verification Plans
+
+- **Risk-Based Judge Escalation (`pipeline.py`):** Automatically classify round risk (`low` / `medium_high`) from `diff_summary` (`high_risk_files`, changed lines, crate/subsystem spread, or initial blocker count) and optionally route Stage 3 `verifier_judge` to a configured `--escalation-stage-model` so cheap/fast judges handle trivial rounds while frontier judges gate complex diffs.
+- **Malicious Audit Line & Label Classification (`github_publisher.py`, `policy.py`):** Surface an explicit prompt-injection / untrusted-content screen summary in the Case File header and support optional `[labels]` taxonomy mapping from `.anvil-review.toml`.
+- **Post-`Approve` Verification Plan Generator (optional flag / `@anvil-review test-plan`):** For runtime, serving, or performance PRs that pass verification with zero blockers (`Approve`), synthesize a bounded post-review **Live/Hardware Verification Plan** naming concrete A/B configurations, existing observability metrics verified in the repo, and explicit *"do not run / stop when"* criteria so scarce hardware time is never wasted.
+
+---
+
+## 7. Implementation Sequencing & Promotion Gates
+
+| Order | Milestone | Primary Files | Latency / Value Target | Promotion Gate |
+| --- | --- | --- | --- | --- |
+| **1** | **M1** Stage telemetry & `profile` CLI | `models.py`, `harnesses.py`, `profile.py`, `cli.py` | Full per-turn/token/cache visibility | Offline unit tests + `--no-project` CI green |
+| **2** | **M2** Stage 0 context pack & prefix alignment | `context_pack.py`, `git_context.py`, `prompts.py` | Cut `standard` `p50` `130s -> <= 95s` | `compare --baseline-receipt benchmarks/v1-ablation-receipt.json` (`F1 >= 74%`, `P >= 90%`) |
+| **3** | **M3** Stage 2.5 pre-filter & clean fast-path | `verify.py`, `prompts.py`, `pipeline.py` | Halve judge drops (`161 -> <= 70`); clean `p50 <= 45s` | Clean-control FPR stays `<= 0–5%`; `R >= 61%` |
+| **4** | **M4** Round 2+ delta-first & convergence | `pipeline.py`, `prompts.py` | Cut Round 2+ wall `>= 50%` (`<= 60s`) | Zero dropped valid regressions on multi-round tests |
+| **5** | **M5** Asymmetric profiles & shared OpenShell | `compare.py`, `sandbox.py`, `pipeline.py` | `standard` `p50 <= 75s`; zero local GPU `124` timeouts | OpenShell single-archive `custody_verified` tests pass |
+| **6** | **M6–M8** Path-scoped contracts, `contract_ref`, charter pre-gate | `policy.py`, `verify.py`, `pipeline.py`, `configuration.md` | Catch contract drift automatically; fast out-of-scope exits | Expand `benchmarks/corpus.json` with contract-drift cases |
+| **7** | **M9–M10** SQLite FTS5 repo index & isolated provenance lane | `queue_store.py`, `repo_index.py`, `prompts.py` | Surface sibling-PR & stale-evidence issues | Blind code-review isolation invariant tests (`pr_body` absent) |
+| **8** | **M11–M12** Thread replies, risk escalation, verification plans | `github_app.py`, `coordinator.py`, `github_publisher.py` | Interactive refinement + actionable post-merge plans | Offline webhook/thread simulation tests + anti-sycophancy checks |
+
+### Standard Verification Checklist for Every Future PR
+
+Follow [CONTRIBUTING.md](../CONTRIBUTING.md#required-checks) and [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
+
+```bash
+# 1. Core stdlib-only suite (must pass without cryptography installed)
+PYTHONPATH=src uv run --no-project --with pytest pytest -q
+
+# 2. Full suite with [github] extra
+PYTHONPATH=src uv run --no-project --with pytest --with 'cryptography>=42' pytest -q
+
+# 3. Deterministic validation against the committed v2.1 corpus & baseline receipt
+PYTHONPATH=src python3 -m anvil_review validate \
+  --manifest benchmarks/corpus.json \
+  --eval-receipt benchmarks/v1-ablation-receipt.json \
+  --json
+
+# 4. Head-to-head challenger comparison against the frozen Opus 5.5 baseline (when pipeline/prompts change)
+PYTHONPATH=src python3 -m anvil_review compare \
+  --manifest benchmarks/corpus.json \
+  --baseline-receipt benchmarks/v1-ablation-receipt.json \
+  --baseline claude-opus-5-5-medium \
+  --candidate name=challenger,harness=<harness>,model=<model>,effort=<effort> \
+  --out-dir ./compare-v2 \
+  --strict --json
+```
+
+### Permanent Non-Goals
+
+- **No vector databases, embedding indices, or external graph stores** (`pyproject.toml` `dependencies = []`).
+- **No merging `pr_body` prose into code-correctness stages** (`evidence_provenance` stays strictly separated and non-waiving).
+- **No auto-approvals, auto-fixes, or silent commits** (`Approve` remains human-gated or explicit operator policy).
+- **No live cloud/API calls or host-specific paths in CI tests or tracked fixtures** (always `127.0.0.1` and `example.test`).

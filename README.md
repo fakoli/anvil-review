@@ -182,6 +182,7 @@ Open `./anvil-case/case.html` in a browser. It contains:
 | [System Contracts](docs/contracts.md) | Security, verification, and serving invariants the code enforces |
 | [Python API & Schemas](docs/api-reference.md) | Public Python functions and artifact JSON schemas |
 | [Research & References](docs/research-and-references.md) | The studies behind each design decision |
+| [Roadmap](docs/roadmap.md) | Measured latency diagnosis, wall-clock optimizations, and phased v2 engineering plan |
 
 ## Project Status
 
