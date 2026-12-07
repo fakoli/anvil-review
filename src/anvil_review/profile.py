@@ -135,6 +135,11 @@ def profile_case_dir(
     rnd = _select_round(case.rounds, round_number)
 
     ordered_names = _ordered_stage_names(rnd.stages)
+    stage_0_5_s = (
+        round(rnd.stages["charter_gate"].duration_s, 3)
+        if "charter_gate" in rnd.stages
+        else None
+    )
     stage_1_s = round(rnd.stages["explorer"].duration_s, 3) if "explorer" in rnd.stages else None
     stage_3_s = (
         round(rnd.stages["verifier_judge"].duration_s, 3)
@@ -148,7 +153,9 @@ def profile_case_dir(
             return True
         return False
 
-    specialist_names = [n for n in ordered_names if n not in {"explorer", "verifier_judge"}]
+    specialist_names = [
+        n for n in ordered_names if n not in {"charter_gate", "explorer", "verifier_judge"}
+    ]
     stage_2_durations = {n: round(rnd.stages[n].duration_s, 3) for n in specialist_names}
     completed_stage_2_durations = {
         n: stage_2_durations[n]
@@ -182,6 +189,7 @@ def profile_case_dir(
     stage_4_total_s = _sum_optional_floats([rnd.verify_s, rnd.render_s])
     critical_path_s = round(
         (stage_0_total_s or 0.0)
+        + (stage_0_5_s or 0.0)
         + (stage_1_s or 0.0)
         + (stage_2_max_s or 0.0)
         + (stage_3_s or 0.0)
@@ -247,6 +255,7 @@ def profile_case_dir(
             "policy_load_s": rnd.policy_load_s,
             "context_pack_s": rnd.context_pack_s,
             "stage_0_total_s": stage_0_total_s,
+            "stage_0_5_s": stage_0_5_s,
             "stage_1_s": stage_1_s,
             "stage_2_durations": stage_2_durations,
             "stage_2_max_s": stage_2_max_s,
@@ -631,9 +640,14 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
             f"Case Profile: {report.get('target_path')} (round {report.get('round_number')}, "
             f"tier={report.get('tier')}, status={report.get('status')})"
         )
+        stage_0_5_part = (
+            f"stage_0_5={wf.get('stage_0_5_s')}s, "
+            if wf.get("stage_0_5_s") is not None
+            else ""
+        )
         lines.append(
             f"  Critical path: {wf.get('critical_path_s')}s "
-            f"(stage_0={wf.get('stage_0_total_s')}s, stage_1={wf.get('stage_1_s')}s, "
+            f"(stage_0={wf.get('stage_0_total_s')}s, {stage_0_5_part}stage_1={wf.get('stage_1_s')}s, "
             f"stage_2_max={wf.get('stage_2_max_s')}s, stage_3={wf.get('stage_3_s')}s, "
             f"stage_4={wf.get('stage_4_total_s')}s)"
         )

@@ -3560,6 +3560,171 @@ def test_charter_gate_host_harness_pause_and_resume_stop_and_proceed(tmp_path: P
     assert validate_case_dir(proc_out, allow_host_delegated=True)["ok"] is True
 
 
+def test_charter_gate_ref_verification_timeout_fails_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+        ),
+    )
+
+    def _boom_ls_tree(*_args: Any, **_kwargs: Any) -> tuple[bool, bool, str | None]:
+        raise subprocess.TimeoutExpired(["git", "ls-tree"], 15)
+
+    monkeypatch.setattr("anvil_review.pipeline._ls_tree_entry", _boom_ls_tree)
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return _make_charter_gate_payload(
+                action="proceed",
+                contract_refs=["docs/CHARTER.md"],
+            )
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, [])
+    case_dir = tmp_path / "case-ref-timeout"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        harness_instances={"claude": h_claude},
+    )
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert "verifier_judge" in res["stages"]
+    assert any("failed to verify contract_ref" in n for n in res["notes"])
+
+
+def test_charter_gate_stopped_round_does_not_clobber_prior_findings_or_delta_base(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[policy_docs]\n"
+            'charter_doc = "docs/CHARTER.md"\n\n'
+            "[charter_gate]\n"
+            "enabled = true\n"
+        ),
+    )
+    head1 = _git(repo, "rev-parse", "HEAD")
+
+    def respond_round1(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return _make_charter_gate_payload(action="proceed", contract_refs=["docs/CHARTER.md"])
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Changes Requested",
+                findings=[
+                    _finding_dict(
+                        finding_id="F1",
+                        severity="should_fix",
+                        path="src/auth/login.py",
+                        line_start=1,
+                        line_end=2,
+                        side="RIGHT",
+                        title="Unchecked whitespace input",
+                    )
+                ],
+            )
+        return "No issues."
+
+    case_dir = tmp_path / "case-multi-round"
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        harness_instances={"claude": _RecordingHarness("claude", respond_round1, [])},
+    )
+    assert r1["status"] == "completed"
+    assert r1["verification_report"]["counts"]["verified"] == 1
+
+    # Round 2 stops at Stage 0.5 Charter Gate
+    (repo / "src" / "auth" / "login.py").write_text(
+        "def login(u):\n    return bool(u and u.strip())\n# round2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "src/auth/login.py")
+    _git(repo, "commit", "-m", "round2")
+
+    def respond_round2(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        assert "Charter & Scope Early-Stop Gate" in sys_prompt
+        return _make_charter_gate_payload(
+            action="stop",
+            scope_aligned=False,
+            bundled_unrelated_work=True,
+            subsystems_touched=["auth", "billing"],
+            summary_markdown="Stop round 2 for charter review.",
+            split_recommendations=["Split change."],
+            contract_refs=["docs/CHARTER.md"],
+        )
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        harness_instances={"claude": _RecordingHarness("claude", respond_round2, [])},
+    )
+    assert r2["status"] == "completed"
+    assert r2["status_reason"] == "charter_gate_stopped"
+
+    # Round 3 proceeds: must still diff/compare against Round 1 head and retain open Round 1 finding.
+    (repo / "src" / "auth" / "login.py").write_text(
+        "def login(u):\n    return bool(isinstance(u, str) and u.strip())\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "src/auth/login.py")
+    _git(repo, "commit", "-m", "round3")
+
+    calls_r3: list[dict[str, Any]] = []
+
+    def respond_round3(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Charter & Scope Early-Stop Gate" in sys_prompt:
+            return _make_charter_gate_payload(action="proceed", contract_refs=["docs/CHARTER.md"])
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve", findings=[])
+        return "No issues.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    r3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        harness_instances={"claude": _RecordingHarness("claude", respond_round3, calls_r3)},
+    )
+    assert r3["status"] == "completed"
+    assert r3["delta_mode"] == "direct"
+    assert r3["clean_pr_fast_path"] is False
+    assert r3["verification_report"]["counts"]["resolved"] == 1
+    judge_calls = [c for c in calls_r3 if "Verification Judge" in c["system_prompt"]]
+    assert len(judge_calls) == 1
+    assert head1[:12] in judge_calls[0]["user_prompt"]
+    assert "Unchecked whitespace input" in judge_calls[0]["user_prompt"]
+
+
 
 
 

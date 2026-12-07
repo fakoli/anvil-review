@@ -89,6 +89,8 @@ from .verify import (
     PreFilterResult,
     PriorRoundContext,
     VerificationReport,
+    _ls_tree_entry,
+    _normalize_contract_ref_path,
     build_prior_round_context,
     parse_judge_verdict,
     prefilter_candidate_claims,
@@ -351,7 +353,7 @@ def _resolve_prior_round_context(
     """Resolve prior head SHA, explorer dossier, verified findings, and convergence state."""
     last_completed: RoundRecord | None = None
     for rnd in reversed(case.rounds):
-        if rnd.status in {"completed", "degraded"}:
+        if rnd.status in {"completed", "degraded"} and rnd.status_reason != "charter_gate_stopped":
             last_completed = rnd
             break
 
@@ -375,7 +377,11 @@ def _resolve_prior_round_context(
     prior_reports = [
         rnd.verification_report
         for rnd in case.rounds
-        if rnd.status in {"completed", "degraded"} and rnd.verification_report is not None
+        if (
+            rnd.status in {"completed", "degraded"}
+            and rnd.status_reason != "charter_gate_stopped"
+            and rnd.verification_report is not None
+        )
     ]
     prior_round_ctx = build_prior_round_context(
         prior_reports,
@@ -1122,31 +1128,6 @@ _CHARTER_GATE_FENCE_CLOSE_RE = re.compile(r"^\s*(?:```|~~~)\s*$")
 _MAX_CHARTER_GATE_OUTPUT_CHARS = 512_000
 
 
-def _normalize_charter_contract_ref(raw_ref: Any) -> str | None:
-    """Normalize a repo-relative POSIX path for ``base_sha`` blob verification."""
-    if not isinstance(raw_ref, str):
-        return None
-    stripped = raw_ref.strip()
-    if not stripped:
-        return None
-    if "\x00" in stripped or "\\" in stripped or stripped.startswith("/") or stripped.endswith("/"):
-        return None
-    if stripped.lstrip().startswith(":"):
-        return None
-    if len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha():
-        return None
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-        return None
-    while stripped.startswith("./"):
-        stripped = stripped[2:]
-    if not stripped:
-        return None
-    parts = stripped.split("/")
-    if any(part in ("", ".", "..") or part.lower() == ".git" for part in parts):
-        return None
-    return "/".join(parts)
-
-
 def _extract_charter_gate_json(raw_output: str) -> dict[str, Any]:
     """Extract a JSON object from raw or Markdown-fenced Stage 0.5 output."""
     if not isinstance(raw_output, str) or not raw_output.strip():
@@ -1308,7 +1289,7 @@ def _verify_charter_contract_refs(
         return verified, ref_notes
 
     for raw_ref in raw_refs:
-        relpath = _normalize_charter_contract_ref(raw_ref)
+        relpath = _normalize_contract_ref_path(raw_ref)
         if relpath is None:
             ref_notes.append(
                 f"Stage 0.5 charter_gate stripped invalid contract_ref {raw_ref!r}."
@@ -1316,31 +1297,24 @@ def _verify_charter_contract_refs(
             continue
         if relpath in seen:
             continue
-        tree_proc = subprocess.run(
-            ["git", "-C", str(repo), "ls-tree", "-z", "--end-of-options", base_sha, "--", relpath],
-            capture_output=True,
-            timeout=15,
-        )
-        if tree_proc.returncode != 0 or not tree_proc.stdout:
+        try:
+            exists, is_regular, _ = _ls_tree_entry(repo, base_sha, relpath)
+        except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+            ref_notes.append(
+                f"Stage 0.5 charter_gate failed to verify contract_ref {raw_ref!r} ({exc}); "
+                "stripping unverified ref."
+            )
+            continue
+        if not exists:
             ref_notes.append(
                 f"Stage 0.5 charter_gate stripped unverified contract_ref {raw_ref!r} "
                 f"(not found at base_sha {base_sha[:12]})."
             )
             continue
-        first_entry = tree_proc.stdout.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        header, _, entry_path = first_entry.partition("\t")
-        parts = header.split()
-        if len(parts) < 3 or entry_path != relpath:
-            ref_notes.append(
-                f"Stage 0.5 charter_gate stripped unverified contract_ref {raw_ref!r} "
-                f"(not found at base_sha {base_sha[:12]})."
-            )
-            continue
-        mode, obj_type = parts[0], parts[1]
-        if obj_type != "blob" or mode not in ("100644", "100755"):
+        if not is_regular:
             ref_notes.append(
                 f"Stage 0.5 charter_gate stripped non-regular contract_ref {raw_ref!r} "
-                f"(mode={mode}, type={obj_type} at base_sha {base_sha[:12]})."
+                f"(at base_sha {base_sha[:12]})."
             )
             continue
         seen.add(relpath)
@@ -2018,8 +1992,7 @@ def run_review_pipeline(
             (resolved_tier == "deep") if run_explorer is None else bool(run_explorer)
         )
         run_charter_gate = (
-            resolved_tier != "skip"
-            and repo_policy.charter_gate.enabled
+            repo_policy.charter_gate.enabled
             and resolved_tier in repo_policy.charter_gate.tiers
         )
         active_specialists = (
@@ -2385,7 +2358,7 @@ def run_review_pipeline(
                     else:
                         try:
                             parsed_cg = _parse_charter_gate_output(cg_raw)
-                        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                        except (ValueError, TypeError) as exc:
                             fail_body = (
                                 f"> Stage 0.5 charter_gate output failed JSON parsing ({exc}); "
                                 "failing open to Stage 1/2/3.\n\n"
