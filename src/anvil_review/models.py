@@ -16,6 +16,7 @@ ROUND_STATUSES: tuple[str, ...] = ("completed", "skipped", "degraded", "failed")
 EXECUTION_MODES: tuple[str, ...] = ("cli", "host", "mixed")
 
 STAGE_ORDER: tuple[str, ...] = (
+    "charter_gate",
     "explorer",
     "value_charter",
     "subtraction",

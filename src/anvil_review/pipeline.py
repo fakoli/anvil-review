@@ -66,6 +66,7 @@ from .policy import (
     resolve_contract_docs,
 )
 from .prompts import (
+    CHARTER_GATE_SCHEMA,
     JUDGE_VERDICT_SCHEMA,
     TIER_SPECIALISTS,
     build_stage_prompt,
@@ -1113,6 +1114,282 @@ def run_stage_group(
     return result
 
 
+_CHARTER_GATE_FENCE_OPEN_RE = re.compile(
+    r"^\s*(?:```|~~~)\s*([A-Za-z0-9_-]*)\s*$",
+    re.MULTILINE,
+)
+_CHARTER_GATE_FENCE_CLOSE_RE = re.compile(r"^\s*(?:```|~~~)\s*$")
+_MAX_CHARTER_GATE_OUTPUT_CHARS = 512_000
+
+
+def _normalize_charter_contract_ref(raw_ref: Any) -> str | None:
+    """Normalize a repo-relative POSIX path for ``base_sha`` blob verification."""
+    if not isinstance(raw_ref, str):
+        return None
+    stripped = raw_ref.strip()
+    if not stripped:
+        return None
+    if "\x00" in stripped or "\\" in stripped or stripped.startswith("/") or stripped.endswith("/"):
+        return None
+    if stripped.lstrip().startswith(":"):
+        return None
+    if len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha():
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        return None
+    while stripped.startswith("./"):
+        stripped = stripped[2:]
+    if not stripped:
+        return None
+    parts = stripped.split("/")
+    if any(part in ("", ".", "..") or part.lower() == ".git" for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _extract_charter_gate_json(raw_output: str) -> dict[str, Any]:
+    """Extract a JSON object from raw or Markdown-fenced Stage 0.5 output."""
+    if not isinstance(raw_output, str) or not raw_output.strip():
+        raise ValueError("Charter Gate output is empty")
+    if len(raw_output) > _MAX_CHARTER_GATE_OUTPUT_CHARS:
+        raise ValueError(
+            f"Charter Gate output exceeds maximum size ({len(raw_output)} > {_MAX_CHARTER_GATE_OUTPUT_CHARS})"
+        )
+
+    stripped = raw_output.strip()
+    try:
+        direct = json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+    else:
+        if isinstance(direct, dict):
+            return direct
+        raise ValueError(
+            f"Charter Gate JSON root must be an object, got {type(direct).__name__}"
+        )
+
+    decoder = json.JSONDecoder()
+    candidates: list[tuple[tuple[int, int], int, dict[str, Any]]] = []
+    order = 0
+    decode_failures = 0
+
+    for match in _CHARTER_GATE_FENCE_OPEN_RE.finditer(raw_output):
+        if len(candidates) >= 16 or decode_failures >= 32:
+            break
+        lang = match.group(1).strip().lower()
+        priority = 0 if lang == "json" else (1 if lang == "" else 2)
+        body_start = match.end()
+        brace_idx = raw_output.find("{", body_start)
+        if brace_idx == -1 or raw_output[body_start:brace_idx].strip():
+            continue
+        try:
+            parsed, end_idx = decoder.raw_decode(raw_output, brace_idx)
+        except json.JSONDecodeError:
+            decode_failures += 1
+            continue
+        rest_line = raw_output[end_idx:].lstrip(" \t")
+        has_close = False
+        if rest_line.startswith("\r\n"):
+            rest_line = rest_line[2:]
+        elif rest_line.startswith("\n"):
+            rest_line = rest_line[1:]
+        first_close_line = rest_line.splitlines()[0] if rest_line else ""
+        if _CHARTER_GATE_FENCE_CLOSE_RE.match(first_close_line):
+            has_close = True
+        if isinstance(parsed, dict) and has_close:
+            has_action = 0 if "action" in parsed else 1
+            candidates.append(((has_action, priority), order, parsed))
+            order += 1
+
+    if candidates:
+        best_fenced = min(candidates, key=lambda item: (item[0], item[1]))
+        if best_fenced[0][0] == 0:
+            return best_fenced[2]
+
+    idx = 0
+    length = len(raw_output)
+    while idx < length and len(candidates) < 16 and decode_failures < 32:
+        brace_idx = raw_output.find("{", idx)
+        if brace_idx == -1:
+            break
+        try:
+            parsed, end_idx = decoder.raw_decode(raw_output, brace_idx)
+        except json.JSONDecodeError as exc:
+            decode_failures += 1
+            if exc.pos >= length - 1:
+                break
+            idx = brace_idx + 1
+            continue
+        if isinstance(parsed, dict):
+            has_action = 0 if "action" in parsed else 1
+            candidates.append(((has_action, 3), order, parsed))
+            order += 1
+        idx = max(end_idx, brace_idx + 1)
+
+    if candidates:
+        best = min(candidates, key=lambda item: (item[0], item[1]))
+        if best[0][0] == 0 or len(candidates) == 1:
+            return best[2]
+
+    raise ValueError("Could not parse Charter Gate JSON payload")
+
+
+def _parse_charter_gate_output(raw_output: str) -> dict[str, Any]:
+    """Parse and validate Stage 0.5 Charter Gate JSON output."""
+    payload = _extract_charter_gate_json(raw_output)
+    required_keys = {
+        "schema_version",
+        "action",
+        "scope_aligned",
+        "bundled_unrelated_work",
+        "subsystems_touched",
+        "summary_markdown",
+        "split_recommendations",
+        "contract_refs",
+    }
+    missing = sorted(required_keys - set(payload.keys()))
+    if missing:
+        raise ValueError(f"Charter Gate JSON missing required keys: {', '.join(missing)}")
+
+    schema_version = payload.get("schema_version")
+    if schema_version != SCHEMA_VERSION:
+        raise ValueError(f"Unsupported Charter Gate schema_version: {schema_version!r}")
+
+    action = payload.get("action")
+    if action not in {"proceed", "stop"}:
+        raise ValueError(f"Invalid Charter Gate action {action!r}; expected 'proceed' or 'stop'")
+
+    scope_aligned = payload.get("scope_aligned")
+    bundled_unrelated_work = payload.get("bundled_unrelated_work")
+    if not isinstance(scope_aligned, bool) or not isinstance(bundled_unrelated_work, bool):
+        raise ValueError("Charter Gate scope_aligned and bundled_unrelated_work must be booleans")
+
+    summary_markdown = payload.get("summary_markdown")
+    if not isinstance(summary_markdown, str):
+        raise ValueError("Charter Gate summary_markdown must be a string")
+
+    parsed_lists: dict[str, list[str]] = {}
+    for list_field in ("subsystems_touched", "split_recommendations", "contract_refs"):
+        raw_val = payload.get(list_field)
+        if not isinstance(raw_val, list) or not all(isinstance(x, str) for x in raw_val):
+            raise ValueError(f"Charter Gate {list_field} must be a list of strings")
+        parsed_lists[list_field] = [x.strip() for x in raw_val if x.strip()]
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "action": action,
+        "scope_aligned": scope_aligned,
+        "bundled_unrelated_work": bundled_unrelated_work,
+        "subsystems_touched": parsed_lists["subsystems_touched"],
+        "summary_markdown": summary_markdown,
+        "split_recommendations": parsed_lists["split_recommendations"],
+        "contract_refs": parsed_lists["contract_refs"],
+    }
+
+
+def _verify_charter_contract_refs(
+    repo: Path,
+    base_sha: str,
+    raw_refs: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Verify Charter Gate ``contract_refs`` strictly as regular blobs at ``base_sha``."""
+    verified: list[str] = []
+    seen: set[str] = set()
+    ref_notes: list[str] = []
+    if not raw_refs:
+        return verified, ref_notes
+
+    if not base_sha or base_sha.startswith("-"):
+        for raw_ref in raw_refs:
+            ref_notes.append(
+                f"Stage 0.5 charter_gate stripped contract_ref {raw_ref!r} "
+                "(invalid base_sha for verification)."
+            )
+        return verified, ref_notes
+
+    for raw_ref in raw_refs:
+        relpath = _normalize_charter_contract_ref(raw_ref)
+        if relpath is None:
+            ref_notes.append(
+                f"Stage 0.5 charter_gate stripped invalid contract_ref {raw_ref!r}."
+            )
+            continue
+        if relpath in seen:
+            continue
+        tree_proc = subprocess.run(
+            ["git", "-C", str(repo), "ls-tree", "-z", "--end-of-options", base_sha, "--", relpath],
+            capture_output=True,
+            timeout=15,
+        )
+        if tree_proc.returncode != 0 or not tree_proc.stdout:
+            ref_notes.append(
+                f"Stage 0.5 charter_gate stripped unverified contract_ref {raw_ref!r} "
+                f"(not found at base_sha {base_sha[:12]})."
+            )
+            continue
+        first_entry = tree_proc.stdout.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        header, _, entry_path = first_entry.partition("\t")
+        parts = header.split()
+        if len(parts) < 3 or entry_path != relpath:
+            ref_notes.append(
+                f"Stage 0.5 charter_gate stripped unverified contract_ref {raw_ref!r} "
+                f"(not found at base_sha {base_sha[:12]})."
+            )
+            continue
+        mode, obj_type = parts[0], parts[1]
+        if obj_type != "blob" or mode not in ("100644", "100755"):
+            ref_notes.append(
+                f"Stage 0.5 charter_gate stripped non-regular contract_ref {raw_ref!r} "
+                f"(mode={mode}, type={obj_type} at base_sha {base_sha[:12]})."
+            )
+            continue
+        seen.add(relpath)
+        verified.append(relpath)
+
+    return verified, ref_notes
+
+
+def _format_charter_gate_markdown(
+    parsed: Mapping[str, Any],
+    verified_refs: Sequence[str],
+    ref_notes: Sequence[str],
+) -> str:
+    """Format parsed Stage 0.5 Charter Gate output into a readable stage Markdown artifact."""
+    lines = [
+        "### Stage 0.5 Charter & Scope Gate",
+        "",
+        f"- **Action:** `{parsed['action']}`",
+        f"- **Scope aligned:** `{parsed['scope_aligned']}`",
+        f"- **Bundled unrelated work:** `{parsed['bundled_unrelated_work']}`",
+    ]
+    subsystems = parsed.get("subsystems_touched") or []
+    if subsystems:
+        lines.append(
+            "- **Subsystems touched:** " + ", ".join(f"`{s}`" for s in subsystems)
+        )
+    lines.append("")
+    summary_md = str(parsed.get("summary_markdown") or "").strip()
+    if summary_md:
+        lines.extend(["## Summary", summary_md, ""])
+    splits = parsed.get("split_recommendations") or []
+    if splits:
+        lines.append("## Split Recommendations")
+        for item in splits:
+            lines.append(f"- {item}")
+        lines.append("")
+    if verified_refs:
+        lines.append("## Verified Base-SHA Contract Refs")
+        for ref in verified_refs:
+            lines.append(f"- `{ref}`")
+        lines.append("")
+    if ref_notes:
+        lines.append("## Reference Verification Notes")
+        for note in ref_notes:
+            lines.append(f"- {note}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _format_verification_markdown(report: VerificationReport) -> str:
     """Format a deterministic Stage 4 VerificationReport as Markdown."""
     counts = report.counts
@@ -1740,13 +2017,19 @@ def run_review_pipeline(
         effective_run_explorer = (
             (resolved_tier == "deep") if run_explorer is None else bool(run_explorer)
         )
+        run_charter_gate = (
+            resolved_tier != "skip"
+            and repo_policy.charter_gate.enabled
+            and resolved_tier in repo_policy.charter_gate.tiers
+        )
         active_specialists = (
             tuple(specialists)
             if specialists is not None
             else TIER_SPECIALISTS[resolved_tier]
         )
         planned_stages = (
-            (["explorer"] if effective_run_explorer else [])
+            (["charter_gate"] if run_charter_gate else [])
+            + (["explorer"] if effective_run_explorer else [])
             + list(active_specialists)
             + ["verifier_judge"]
         )
@@ -2021,6 +2304,155 @@ def run_review_pipeline(
                     if callable(prepare_fn):
                         executor_prepared = True
                         prepare_fn()
+
+            # Stage 0.5: Optional Charter & Scope Early-Stop Gate
+            if not aborted and run_charter_gate:
+                cg_spec = _build_stage_spec("charter_gate", schema=CHARTER_GATE_SCHEMA)
+                cg_group, cg_pending, cg_stale, cg_tree_changed = (
+                    _execute_stage_group_with_host(
+                        [cg_spec],
+                        host_session=host_session,
+                        receipts_out=stage_receipts,
+                        receipts_lock=receipts_lock,
+                        repo_path=repo_path,
+                        case_path=case_path,
+                        round_number=round_number,
+                        timeout_s=timeout_s,
+                        max_workers=1,
+                        cancel_event=cancel_event,
+                        on_cancel=_trigger_executor_cancel,
+                        sandbox_backend=effective_sandbox_backend,
+                        sandbox_workspace_dir=sandbox_workspace_dir,
+                        stage_artifacts=stage_artifacts,
+                        notes=notes,
+                        save_outputs=False,
+                        stage_label_prefix="Stage 0.5",
+                    )
+                )
+                if cg_tree_changed:
+                    status = "failed"
+                    status_reason = "working tree changed during host-delegated review"
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+                elif cg_group.cancelled or _is_cancelled(cancel_event):
+                    _trigger_executor_cancel()
+                    cg_art = cg_group.artifacts.get("charter_gate")
+                    if cg_art is not None:
+                        _record_or_defer_stage(
+                            "charter_gate",
+                            cg_art,
+                            "> Stage 0.5 charter_gate cancelled.\n",
+                        )
+                    status = "failed"
+                    status_reason = (
+                        "Review run cancelled before Stage 0.5 charter_gate."
+                        if cg_art is None
+                        else "Review run cancelled during Stage 0.5 charter_gate."
+                    )
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+                elif cg_pending:
+                    return _make_awaiting_host_payload(
+                        stage_group="stage_0_5_charter_gate",
+                        pending_tasks=cg_pending,
+                        stale_stages=cg_stale,
+                        completed_stages=list(stage_artifacts.keys()),
+                    )
+                elif "charter_gate" in cg_group.errors:
+                    cg_art = cg_group.artifacts.get("charter_gate")
+                    cg_body = cg_group.bodies.get("charter_gate", "")
+                    if cg_art is not None:
+                        _record_or_defer_stage("charter_gate", cg_art, cg_body)
+                    notes.append(
+                        f"Stage 0.5 charter_gate failed ({cg_group.errors['charter_gate']}); "
+                        "failing open to Stage 1/2/3."
+                    )
+                else:
+                    cg_art = cg_group.artifacts["charter_gate"]
+                    cg_raw = cg_group.raw_outputs["charter_gate"]
+                    post_tree_ok = True
+                    if host_session is not None:
+                        post_tree_ok, _, _ = host_session.check_tree_unchanged()
+                    if not post_tree_ok:
+                        _record_or_defer_stage("charter_gate", cg_art, cg_raw)
+                        status = "failed"
+                        status_reason = "working tree changed during host-delegated review"
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+                    else:
+                        try:
+                            parsed_cg = _parse_charter_gate_output(cg_raw)
+                        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                            fail_body = (
+                                f"> Stage 0.5 charter_gate output failed JSON parsing ({exc}); "
+                                "failing open to Stage 1/2/3.\n\n"
+                                f"```\n{cg_raw}\n```\n"
+                            )
+                            _record_or_defer_stage("charter_gate", cg_art, fail_body)
+                            notes.append(
+                                f"Stage 0.5 charter_gate output failed JSON parsing ({exc}); "
+                                "failing open to Stage 1/2/3."
+                            )
+                        else:
+                            verified_refs, ref_notes = _verify_charter_contract_refs(
+                                repo_path,
+                                diff_ctx.base_sha,
+                                parsed_cg["contract_refs"],
+                            )
+                            notes.extend(ref_notes)
+                            cg_md = _format_charter_gate_markdown(
+                                parsed_cg,
+                                verified_refs,
+                                ref_notes,
+                            )
+                            _record_or_defer_stage("charter_gate", cg_art, cg_md)
+                            if parsed_cg["action"] == "stop":
+                                aborted = True
+                                status = "completed"
+                                status_reason = "charter_gate_stopped"
+                                summary = ReviewSummary(recommendation="Comment")
+                                stop_note = (
+                                    "Stage 0.5 charter_gate stopped review before Stage 1/2/3."
+                                )
+                                notes.append(stop_note)
+                                charter_notes = [stop_note, *ref_notes]
+                                charter_summary = parsed_cg["summary_markdown"].strip() or (
+                                    "Stopped by Stage 0.5 Charter & Scope Gate."
+                                )
+                                verification_report_dict = VerificationReport(
+                                    recommendation="Comment",
+                                    summary_markdown=charter_summary,
+                                    notes=charter_notes,
+                                    parse_mode="charter_gate",
+                                    counts={
+                                        "blockers": 0,
+                                        "should_fix": 0,
+                                        "subtract": 0,
+                                        "nits": 0,
+                                        "verified": 0,
+                                        "suppressed": 0,
+                                        "resolved": 0,
+                                        "inline_selected": 0,
+                                        "dropped_deterministic": 0,
+                                        "dropped_judge": 0,
+                                        "dropped": 0,
+                                    },
+                                ).to_dict()
+                                verification_report_dict["charter_gate"] = {
+                                    "schema_version": SCHEMA_VERSION,
+                                    "action": parsed_cg["action"],
+                                    "scope_aligned": parsed_cg["scope_aligned"],
+                                    "bundled_unrelated_work": parsed_cg["bundled_unrelated_work"],
+                                    "subsystems_touched": list(parsed_cg["subsystems_touched"]),
+                                    "summary_markdown": charter_summary,
+                                    "split_recommendations": list(
+                                        parsed_cg["split_recommendations"]
+                                    ),
+                                    "contract_refs": list(verified_refs),
+                                }
 
             # Stage 1: Explorer / Incremental Amendment
             exp_text: str | None = None

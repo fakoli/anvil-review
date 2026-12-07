@@ -25,6 +25,8 @@ _DEFAULT_LIGHT_MAX_FILES = 3
 _DEFAULT_DEEP_MIN_LINES = 1000
 _DEFAULT_DEEP_MIN_FILES = 15
 _DEFAULT_MAX_INLINE_COMMENTS = 5
+_DEFAULT_CHARTER_GATE_TIERS: tuple[str, ...] = ("light", "standard", "deep")
+_VALID_CHARTER_GATE_TIERS: frozenset[str] = frozenset(_DEFAULT_CHARTER_GATE_TIERS)
 
 
 @dataclass(slots=True)
@@ -63,6 +65,15 @@ class ContractDocRule:
     path_globs: list[str] = field(default_factory=list)
     doc: str = ""
     max_bytes: int = MAX_CONTRACT_FILE_BYTES
+
+
+@dataclass(slots=True)
+class CharterGateConfig:
+    """Optional Stage 0.5 Charter & Scope early-stop gate configuration."""
+
+    enabled: bool = False
+    tiers: list[str] = field(default_factory=lambda: list(_DEFAULT_CHARTER_GATE_TIERS))
+    max_subsystems: int | None = None
 
 
 def glob_match(pattern: str, relpath: str) -> bool:
@@ -110,6 +121,7 @@ class RepoPolicy:
     contract_docs: list[ContractDocRule] = field(default_factory=list)
     contract_excerpts: dict[str, str] = field(default_factory=dict)
     charter_excerpt: str = ""
+    charter_gate: CharterGateConfig = field(default_factory=CharterGateConfig)
 
     def is_ignored(self, relpath: str) -> bool:
         """Return True when ``relpath`` matches any configured ignore glob pattern."""
@@ -515,6 +527,82 @@ def _parse_contract_docs(raw: Any, warnings: list[str]) -> list[ContractDocRule]
     return rules
 
 
+def _parse_charter_gate(raw: Any, warnings: list[str]) -> CharterGateConfig:
+    if not isinstance(raw, dict):
+        warnings.append(
+            "policy_config_invalid_field: charter_gate must be a table; using defaults"
+        )
+        return CharterGateConfig()
+
+    allowed_keys = {"enabled", "tiers", "max_subsystems"}
+    for key in sorted(set(raw) - allowed_keys):
+        warnings.append(
+            f"policy_config_unknown_field: ignoring unknown charter_gate.{key}"
+        )
+
+    enabled = False
+    if "enabled" in raw:
+        raw_enabled = raw["enabled"]
+        if isinstance(raw_enabled, bool):
+            enabled = raw_enabled
+        else:
+            warnings.append(
+                "policy_config_invalid_field: charter_gate.enabled must be a boolean; "
+                "using default False"
+            )
+
+    tiers = list(_DEFAULT_CHARTER_GATE_TIERS)
+    if "tiers" in raw:
+        raw_tiers = raw["tiers"]
+        if not isinstance(raw_tiers, list) or not raw_tiers:
+            warnings.append(
+                "policy_config_invalid_field: charter_gate.tiers must be a non-empty list "
+                "of review tiers ('light', 'standard', 'deep'); using defaults"
+            )
+        else:
+            parsed_tiers: list[str] = []
+            for idx, item in enumerate(raw_tiers):
+                if not isinstance(item, str):
+                    warnings.append(
+                        f"policy_config_invalid_field: charter_gate.tiers[{idx}] must be one of "
+                        "('light', 'standard', 'deep'); ignoring entry"
+                    )
+                    continue
+                norm_tier = item.strip().lower()
+                if norm_tier not in _VALID_CHARTER_GATE_TIERS:
+                    warnings.append(
+                        f"policy_config_invalid_field: charter_gate.tiers[{idx}]={item!r} is not "
+                        "a valid review tier ('light', 'standard', 'deep'); ignoring entry"
+                    )
+                    continue
+                if norm_tier not in parsed_tiers:
+                    parsed_tiers.append(norm_tier)
+            if parsed_tiers:
+                tiers = parsed_tiers
+            else:
+                warnings.append(
+                    "policy_config_invalid_field: charter_gate.tiers contained no valid review "
+                    "tiers; using defaults"
+                )
+
+    max_subsystems: int | None = None
+    if "max_subsystems" in raw:
+        raw_max = raw["max_subsystems"]
+        if _is_positive_int(raw_max):
+            max_subsystems = raw_max
+        else:
+            warnings.append(
+                "policy_config_invalid_field: charter_gate.max_subsystems must be a positive "
+                "integer (>= 1); ignoring field"
+            )
+
+    return CharterGateConfig(
+        enabled=enabled,
+        tiers=tiers,
+        max_subsystems=max_subsystems,
+    )
+
+
 def _parse_policy_toml(
     raw_bytes: bytes,
     warnings: list[str],
@@ -525,6 +613,7 @@ def _parse_policy_toml(
     TierThresholds,
     PolicyDocsConfig,
     list[ContractDocRule],
+    CharterGateConfig,
 ]:
     ignore_paths: list[str] = []
     suppressions: list[SuppressionRule] = []
@@ -532,6 +621,7 @@ def _parse_policy_toml(
     tier_thresholds = TierThresholds()
     policy_docs = PolicyDocsConfig()
     contract_docs: list[ContractDocRule] = []
+    charter_gate = CharterGateConfig()
 
     try:
         toml_text = raw_bytes.decode("utf-8")
@@ -547,6 +637,7 @@ def _parse_policy_toml(
             tier_thresholds,
             policy_docs,
             contract_docs,
+            charter_gate,
         )
 
     try:
@@ -563,6 +654,7 @@ def _parse_policy_toml(
             tier_thresholds,
             policy_docs,
             contract_docs,
+            charter_gate,
         )
 
     known_top_level = {
@@ -572,6 +664,7 @@ def _parse_policy_toml(
         "suppressions",
         "policy_docs",
         "contract_docs",
+        "charter_gate",
     }
     for key in sorted(set(parsed) - known_top_level):
         warnings.append(
@@ -592,6 +685,8 @@ def _parse_policy_toml(
         policy_docs = _parse_policy_docs(parsed["policy_docs"], warnings)
     if "contract_docs" in parsed:
         contract_docs = _parse_contract_docs(parsed["contract_docs"], warnings)
+    if "charter_gate" in parsed:
+        charter_gate = _parse_charter_gate(parsed["charter_gate"], warnings)
 
     return (
         ignore_paths,
@@ -600,6 +695,7 @@ def _parse_policy_toml(
         tier_thresholds,
         policy_docs,
         contract_docs,
+        charter_gate,
     )
 
 
@@ -883,6 +979,7 @@ def load_repo_policy(
     tier_thresholds = TierThresholds()
     policy_docs = PolicyDocsConfig()
     contract_docs: list[ContractDocRule] = []
+    charter_gate = CharterGateConfig()
 
     config_bytes, config_warning = _read_blob_from_base(
         repo_path, base_sha, CONFIG_FILENAME
@@ -897,6 +994,7 @@ def load_repo_policy(
             tier_thresholds,
             policy_docs,
             contract_docs,
+            charter_gate,
         ) = _parse_policy_toml(config_bytes, warnings)
 
     workflow_files = _list_workflow_files_from_base(repo_path, base_sha)
@@ -945,6 +1043,7 @@ def load_repo_policy(
         warnings=warnings,
         policy_docs=policy_docs,
         contract_docs=contract_docs,
+        charter_gate=charter_gate,
     )
 
     if active_files is not None:
