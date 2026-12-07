@@ -1550,3 +1550,88 @@ def test_cli_model_pinning_flags_envvars_and_fail_closed_exit_codes(
     assert captured_eval["adjudicate_unmatched"] is True
     assert captured_eval["allow_default_model"] is False
 
+
+def test_cli_compare_and_validate_subcommands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import anvil_review.cli as cli
+    from anvil_review.cli import main
+
+    # 1. validate subcommand over an eval receipt + corpus manifest via CLI
+    corpus_path = Path(__file__).resolve().parents[1] / "benchmarks" / "corpus.json"
+    receipt_path = Path(__file__).resolve().parents[1] / "benchmarks" / "v1-ablation-receipt.json"
+    rc_val = main(
+        [
+            "validate",
+            "--manifest",
+            str(corpus_path),
+            "--eval-receipt",
+            str(receipt_path),
+            "--json",
+        ]
+    )
+    assert rc_val == 0
+    val_out = json.loads(capsys.readouterr().out)
+    assert val_out["ok"] is True
+    assert val_out["target_count"] == 2
+
+    # 2. compare subcommand parses candidates and strict flag cleanly
+    monkeypatch.setattr(
+        cli,
+        "run_diff_comparison",
+        lambda **_k: {
+            "schema_version": "1.0",
+            "kind": "diff_comparison",
+            "status": "measured",
+            "title": "Test Diff Compare",
+            "baseline": "base",
+            "target": {"repo_name": "repo", "base_ref": "main", "head_ref": "HEAD", "base_sha": "abc", "head_sha": "def"},
+            "candidates": [
+                {"name": "base", "harness": "claude", "model": "m1", "effort": "medium", "round_status": "completed", "recommendation": "Approve", "wall_time_s": 5.0, "counts": {}, "stages": {}, "pairwise_vs_baseline": {}},
+                {"name": "chal", "harness": "pi", "model": "m2", "effort": "high", "round_status": "degraded", "recommendation": "Comment", "wall_time_s": 60.0, "counts": {}, "stages": {}, "pairwise_vs_baseline": {}},
+            ],
+            "finding_overlap": {"total_clusters": 0, "clusters": [], "pairwise_vs_baseline": {}},
+            "decision": {"status": "degraded_candidates", "baseline": "base", "gate_passed": False},
+        },
+    )
+    out_dir = tmp_path / "cli-cmp"
+    rc_cmp = main(
+        [
+            "compare",
+            "--repo",
+            str(tmp_path),
+            "--base",
+            "main",
+            "--candidate",
+            "name=base,harness=claude,model=m1",
+            "--candidate",
+            "name=chal,harness=pi,model=m2",
+            "--out-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc_cmp == 0
+    cmp_out = json.loads(capsys.readouterr().out)
+    assert cmp_out["kind"] == "diff_comparison"
+    assert (out_dir / "comparison.json").is_file()
+
+    # --strict returns exit 1 when gate_passed is False
+    rc_strict = main(
+        [
+            "compare",
+            "--repo",
+            str(tmp_path),
+            "--base",
+            "main",
+            "--candidate",
+            "name=base,harness=claude,model=m1",
+            "--candidate",
+            "name=chal,harness=pi,model=m2",
+            "--strict",
+            "--json",
+        ]
+    )
+    assert rc_strict == 1
+    capsys.readouterr()
+

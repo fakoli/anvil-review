@@ -15,6 +15,16 @@ import threading
 from typing import Any, Callable, Sequence
 
 from .case_store import load_or_create_case
+from .compare import (
+    CompareConfigError,
+    ComparisonThresholds,
+    load_candidate_matrix,
+    parse_candidate_spec,
+    render_comparison_markdown,
+    run_corpus_comparison,
+    run_diff_comparison,
+    write_comparison_bundle,
+)
 from .coordinator import (
     CoordinatorConfig,
     CoordinatorError,
@@ -59,6 +69,13 @@ from .queue_store import QueueStore
 from .redact import redact_text
 from .render import render_case_bundle
 from .sandbox import SandboxConfig, SandboxError
+from .validate import (
+    combine_validation_reports,
+    validate_case_dir,
+    validate_comparison_receipt,
+    validate_corpus_manifest,
+    validate_eval_receipt,
+)
 from .verify import DEFAULT_MAX_INLINE_COMMENTS
 
 
@@ -521,6 +538,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
     p_eval.add_argument("--out-dir", default=None, help="Optional evaluation Case Files output dir")
     p_eval.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Compare multiple models/harnesses side-by-side on one diff or frozen corpus",
+    )
+    p_cmp.add_argument("--repo", default=None, help="Target git repo path for single-diff comparison")
+    p_cmp.add_argument("--base", default=None, help="Base git ref/SHA (required with --repo)")
+    p_cmp.add_argument("--head", default="HEAD", help="Head git ref/SHA or WORKTREE (for --repo)")
+    p_cmp.add_argument("--manifest", default=None, help="Frozen corpus manifest JSON for corpus comparison")
+    p_cmp.add_argument("--matrix", default=None, help="Path to TOML/JSON candidate matrix config")
+    p_cmp.add_argument(
+        "--candidate",
+        action="append",
+        default=[],
+        help="Candidate key=value spec (e.g. name=base,harness=claude,model=claude-opus-5-5,effort=medium)",
+    )
+    p_cmp.add_argument("--baseline", default=None, help="Baseline candidate name")
+    p_cmp.add_argument("--title", default="", help="Comparison report title")
+    p_cmp.add_argument("--out-dir", default=None, help="Output directory for candidate Case Files & comparison.{json,md,html}")
+    p_cmp.add_argument("--out", default=None, help="Optional output comparison receipt JSON path")
+    p_cmp.add_argument("--markdown-out", default=None, help="Optional output Markdown report path")
+    p_cmp.add_argument("--html-out", default=None, help="Optional output HTML report path")
+    p_cmp.add_argument("--line-tolerance", type=int, default=None, help="Line tolerance for matching findings")
+    p_cmp.add_argument("--adjudicate", "--adjudicate-unmatched", dest="adjudicate", action="store_true", help="Run cross-family judge adjudication")
+    p_cmp.add_argument("--judge-harness", default=None, help="Cross-family judge CLI harness")
+    p_cmp.add_argument("--judge-model", default=None, help="Cross-family judge model")
+    p_cmp.add_argument("--judge-effort", default=None, help="Cross-family judge reasoning/effort")
+    p_cmp.add_argument("--allow-default-model", action="store_true", help="Allow default unpinned models")
+    p_cmp.add_argument("--no-independent-judge", action="store_true", help="Disable independent-judge enforcement")
+    p_cmp.add_argument("--no-language-hints", action="store_true", help="Disable language hint overlays in diff mode")
+    p_cmp.add_argument("--min-precision", type=int, default=None, help="Corpus gate: min precision %% (default 75)")
+    p_cmp.add_argument("--min-recall", type=int, default=None, help="Corpus gate: min recall %% (default 50)")
+    p_cmp.add_argument("--max-clean-fpr", type=int, default=None, help="Corpus gate: max clean PR FPR %% (default 10)")
+    p_cmp.add_argument("--max-p50-latency", type=int, default=None, help="Corpus gate: max p50 latency (s) (default 360)")
+    p_cmp.add_argument("--max-failed-cases", type=int, default=None, help="Corpus gate: max failed cases (default 0)")
+    p_cmp.add_argument("--allow-degraded", action="store_true", help="Do not fail comparison gate on degraded runs")
+    p_cmp.add_argument("--strict", action="store_true", help="Exit non-zero if comparison gate does not pass")
+    p_cmp.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_val = sub.add_parser(
+        "validate",
+        help="Run zero-LLM deterministic validation gates on corpora, receipts, comparisons, or Case Files",
+    )
+    p_val.add_argument("--manifest", default=None, help="Corpus manifest JSON to validate")
+    p_val.add_argument("--eval-receipt", default=None, help="Evaluation/ablation receipt JSON to validate")
+    p_val.add_argument("--comparison-receipt", default=None, help="Model comparison receipt JSON to validate")
+    p_val.add_argument("--case-dir", default=None, help="Rendered Case File directory to validate")
+    p_val.add_argument("--check-repos", action="store_true", help="Verify local corpus refs and zero fix_sha leakage")
+    p_val.add_argument("--profile", default=None, help="Specific ablation profile to validate in eval receipt")
+    p_val.add_argument("--candidate", default=None, help="Specific candidate to validate in comparison receipt")
+    p_val.add_argument("--min-defect-prs", type=int, default=15, help="Min defect PRs in corpus manifest")
+    p_val.add_argument("--min-clean-prs", type=int, default=5, help="Min clean control PRs in corpus manifest")
+    p_val.add_argument("--min-precision", type=int, default=75, help="Min precision %% gate")
+    p_val.add_argument("--min-recall", type=int, default=50, help="Min recall %% gate")
+    p_val.add_argument("--max-clean-fpr", type=int, default=10, help="Max clean PR FPR %% gate")
+    p_val.add_argument("--max-p50-latency", type=int, default=360, help="Max p50 latency (s) gate")
+    p_val.add_argument("--max-failed-cases", type=int, default=0, help="Max failed cases in eval receipt")
+    p_val.add_argument("--max-adjudication-errors", type=int, default=0, help="Max adjudication errors in eval receipt")
+    p_val.add_argument("--allow-simulated", action="store_true", help="Allow mock/simulated eval receipts")
+    p_val.add_argument("--allow-non-independent", action="store_true", help="Allow non-independent judge flags")
+    p_val.add_argument("--allow-degraded", action="store_true", help="Allow degraded rounds in Case Files/comparisons")
+    p_val.add_argument("--require-winner", action="store_true", help="Require a selected winner in corpus comparison")
+    p_val.add_argument("--skip-redaction-check", action="store_true", help="Skip secret-redaction scan on Case Files")
+    p_val.add_argument("--out", default=None, help="Optional output validation JSON report path")
+    p_val.add_argument("--json", action="store_true", help="Emit JSON output")
 
     return parser
 
@@ -1037,6 +1119,190 @@ def _handle_eval(args: argparse.Namespace) -> int:
     return 0 if receipt.get("status") != "failed" else 1
 
 
+def _handle_compare(args: argparse.Namespace) -> int:
+    has_repo = bool(args.repo)
+    has_manifest = bool(args.manifest)
+    if has_repo == has_manifest:
+        raise ValueError("compare requires exactly one of --repo or --manifest")
+    if has_repo and not args.base:
+        raise ValueError("compare with --repo requires --base")
+
+    candidates = []
+    baseline = args.baseline
+    matrix_meta: dict[str, Any] = {}
+    if args.matrix:
+        candidates, matrix_baseline, matrix_meta = load_candidate_matrix(args.matrix)
+        if baseline is None:
+            baseline = matrix_baseline
+    for raw_spec in args.candidate:
+        candidates.append(parse_candidate_spec(raw_spec))
+
+    if not candidates:
+        raise ValueError("compare requires at least 2 candidates via --matrix or --candidate")
+
+    title = args.title or str(matrix_meta.get("title") or "")
+    judge_cfg = matrix_meta.get("judge") or {}
+    judge_harness = args.judge_harness or judge_cfg.get("harness")
+    judge_model = args.judge_model or judge_cfg.get("model")
+    judge_effort = args.judge_effort or judge_cfg.get("effort")
+    adjudicate = bool(args.adjudicate or judge_cfg.get("adjudicate"))
+
+    if has_repo:
+        tol = 5 if args.line_tolerance is None else int(args.line_tolerance)
+        receipt = run_diff_comparison(
+            repo=args.repo,
+            base_ref=args.base,
+            head_ref=args.head,
+            candidates=candidates,
+            baseline=baseline,
+            title=title,
+            out_dir=args.out_dir,
+            line_tolerance=tol,
+            require_no_degraded=not args.allow_degraded,
+            adjudicate=adjudicate,
+            judge_harness=judge_harness,
+            judge_model=judge_model,
+            judge_effort=judge_effort,
+            allow_default_model=args.allow_default_model,
+            include_language_hints=not args.no_language_hints,
+        )
+    else:
+        tol = 3 if args.line_tolerance is None else int(args.line_tolerance)
+        base_thresh: ComparisonThresholds = matrix_meta.get("thresholds") or ComparisonThresholds()
+        thresholds = ComparisonThresholds(
+            min_precision_pct=(
+                args.min_precision if args.min_precision is not None else base_thresh.min_precision_pct
+            ),
+            min_recall_pct=(
+                args.min_recall if args.min_recall is not None else base_thresh.min_recall_pct
+            ),
+            max_clean_fpr_pct=(
+                args.max_clean_fpr if args.max_clean_fpr is not None else base_thresh.max_clean_fpr_pct
+            ),
+            max_p50_latency_s=(
+                args.max_p50_latency if args.max_p50_latency is not None else base_thresh.max_p50_latency_s
+            ),
+            max_failed_cases=(
+                args.max_failed_cases if args.max_failed_cases is not None else base_thresh.max_failed_cases
+            ),
+            require_no_degraded=(False if args.allow_degraded else base_thresh.require_no_degraded),
+        )
+        receipt = run_corpus_comparison(
+            args.manifest,
+            candidates=candidates,
+            baseline=baseline,
+            title=title,
+            thresholds=thresholds,
+            judge_harness=judge_harness,
+            judge_model=judge_model,
+            judge_effort=judge_effort,
+            adjudicate_unmatched=adjudicate,
+            independent_judge=not args.no_independent_judge,
+            line_tolerance=tol,
+            out_dir=args.out_dir,
+        )
+
+    written = write_comparison_bundle(
+        receipt,
+        out_dir=args.out_dir,
+        json_path=args.out,
+        markdown_path=args.markdown_out,
+        html_path=args.html_out,
+    )
+    if written:
+        receipt["outputs"] = written
+
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        print(render_comparison_markdown(receipt))
+        if written:
+            print(f"Outputs: {json.dumps(written)}")
+
+    decision = receipt.get("decision") or {}
+    if receipt.get("status") == "failed":
+        return 1
+    if args.strict and not decision.get("gate_passed"):
+        return 1
+    return 0
+
+
+def _handle_validate(args: argparse.Namespace) -> int:
+    reports: list[dict[str, Any]] = []
+    if args.manifest:
+        reports.append(
+            validate_corpus_manifest(
+                args.manifest,
+                min_defect_prs=args.min_defect_prs,
+                min_clean_prs=args.min_clean_prs,
+                check_repos=args.check_repos,
+            )
+        )
+    if args.eval_receipt:
+        reports.append(
+            validate_eval_receipt(
+                args.eval_receipt,
+                manifest_path=args.manifest,
+                profile=args.profile,
+                min_precision_pct=args.min_precision,
+                min_recall_pct=args.min_recall,
+                max_clean_fpr_pct=args.max_clean_fpr,
+                max_p50_latency_s=args.max_p50_latency,
+                allow_simulated=args.allow_simulated,
+                allow_non_independent=args.allow_non_independent,
+                max_failed_cases=args.max_failed_cases,
+                max_adjudication_errors=args.max_adjudication_errors,
+            )
+        )
+    if args.comparison_receipt:
+        reports.append(
+            validate_comparison_receipt(
+                args.comparison_receipt,
+                candidate=args.candidate,
+                min_precision_pct=args.min_precision,
+                min_recall_pct=args.min_recall,
+                max_clean_fpr_pct=args.max_clean_fpr,
+                max_p50_latency_s=args.max_p50_latency,
+                require_no_degraded=not args.allow_degraded,
+                require_winner=args.require_winner,
+            )
+        )
+    if args.case_dir:
+        reports.append(
+            validate_case_dir(
+                args.case_dir,
+                require_completed=not args.allow_degraded,
+                check_redaction=not args.skip_redaction_check,
+            )
+        )
+    if not reports:
+        raise ValueError(
+            "validate requires at least one of --manifest, --eval-receipt, --comparison-receipt, or --case-dir"
+        )
+
+    bundle = reports[0] if len(reports) == 1 else combine_validation_reports(reports)
+    if args.out:
+        target = Path(args.out).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(bundle, indent=2))
+    else:
+        ok_lbl = "PASS" if bundle["ok"] else "FAIL"
+        print(
+            f"Validation {ok_lbl}: {bundle['passed_count']} passed, "
+            f"{bundle['failed_count']} failed"
+        )
+        rep_items = bundle["reports"] if "reports" in bundle else [bundle]
+        for rep in rep_items:
+            for chk in rep["checks"]:
+                mark = "PASS" if chk["passed"] else "FAIL"
+                print(f"  [{mark}] {rep['target_kind']}.{chk['id']}: {chk['detail']}")
+
+    return 0 if bundle["ok"] else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
@@ -1049,6 +1315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "webhook-check": _handle_webhook_check,
         "serve": _handle_serve,
         "eval": _handle_eval,
+        "compare": _handle_compare,
+        "validate": _handle_validate,
     }
     handler = handlers.get(args.command)
     if handler is None:
@@ -1056,7 +1324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return handler(args)
-    except (ValueError, json.JSONDecodeError) as exc:
+    except (ValueError, CompareConfigError, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
         return 2
     except (

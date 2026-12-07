@@ -1,0 +1,66 @@
+# Example model-comparison matrix for `anvil-review compare`
+#
+# Use either:
+#   PYTHONPATH=src python3 -m anvil_review compare \
+#     --repo /path/to/repo --base main --head HEAD \
+#     --matrix benchmarks/model-matrix.example.toml \
+#     --out-dir ./compare-diff-out --strict
+# or against a frozen corpus:
+#   PYTHONPATH=src python3 -m anvil_review compare \
+#     --manifest benchmarks/corpus.json \
+#     --matrix benchmarks/model-matrix.example.toml \
+#     --out-dir ./compare-corpus-out --strict
+
+title = "Model Bakeoff: Claude Opus 5.5 vs Local Anvil Primary vs Codex"
+baseline = "claude-opus-medium"
+
+[thresholds]
+min_precision_pct = 75
+min_recall_pct = 50
+max_clean_fpr_pct = 10
+max_p50_latency_s = 360
+max_failed_cases = 0
+require_no_degraded = true
+
+[judge]
+# Independent cross-family judge used when --adjudicate is passed (or adjudicate = true).
+# Note: when evaluating a codex candidate inside the same matrix, override --judge-harness
+# at the CLI or exclude conflicting candidates so the judge never evaluates its own family.
+adjudicate = false
+harness = "codex"
+model = "gpt-6-astra"
+effort = "medium"
+
+[[candidates]]
+name = "claude-opus-medium"
+harness = "claude"
+model = "claude-opus-5-5"
+effort = "medium"
+tier = "standard"
+profile = "no_explorer_ablation"
+max_workers = 4
+timeout_s = 600
+notes = "Calibrated v1 cloud baseline"
+
+[[candidates]]
+name = "pi-local-primary-seq"
+harness = "pi"
+model = "anvil/llm.primary"
+effort = "high"
+tier = "standard"
+profile = "no_explorer_ablation"
+# Serial specialist execution avoids local GPU contention across Stage 2 workers.
+max_workers = 1
+timeout_s = 900
+notes = "Local serving endpoint serialized for latency stability"
+
+[[candidates]]
+name = "codex-astra-medium"
+harness = "codex"
+model = "gpt-6-astra"
+effort = "medium"
+tier = "standard"
+profile = "no_explorer_ablation"
+max_workers = 4
+timeout_s = 600
+notes = "Codex cloud challenger (pass a non-codex --judge-harness if adjudicating)"
