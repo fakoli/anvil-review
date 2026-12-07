@@ -141,14 +141,23 @@ def profile_case_dir(
         if "verifier_judge" in rnd.stages
         else None
     )
+    def _stage_2_specialist_failed(art: StageArtifact) -> bool:
+        if art.exit_code != 0:
+            return True
+        if art.telemetry is not None and art.telemetry.output_chars == 0:
+            return True
+        return False
+
     specialist_names = [n for n in ordered_names if n not in {"explorer", "verifier_judge"}]
     stage_2_durations = {n: round(rnd.stages[n].duration_s, 3) for n in specialist_names}
     completed_stage_2_durations = {
         n: stage_2_durations[n]
         for n in specialist_names
-        if rnd.stages[n].exit_code == 0
+        if not _stage_2_specialist_failed(rnd.stages[n])
     }
-    stage_2_failed = [n for n in specialist_names if rnd.stages[n].exit_code != 0]
+    stage_2_failed = [
+        n for n in specialist_names if _stage_2_specialist_failed(rnd.stages[n])
+    ]
 
     stage_2_max_s = max(stage_2_durations.values()) if stage_2_durations else None
     if completed_stage_2_durations:

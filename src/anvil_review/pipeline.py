@@ -753,8 +753,10 @@ def _run_stage(
     if telemetry is None:
         telemetry = StageTelemetry(
             prompt_chars=stage_prompt_chars,
-            output_chars=len(raw_stdout),
+            output_chars=len(raw_stdout.strip()),
         )
+    elif not raw_stdout.strip():
+        telemetry = replace(telemetry, output_chars=0)
     artifact = StageArtifact(
         stage=stage,
         harness=res.harness,

@@ -623,6 +623,14 @@ def test_profile_case_dir_lock_free_readonly_and_sandbox_timings(
     assert degraded_tel["input_tokens"] == 30
     assert degraded_tel["tool_call_count"] == 1
     assert degraded_tel["output_chars"] == 0
+    assert prof_degraded["waterfall"]["stage_2_failed"] == ["correctness_invariants"]
+    assert prof_degraded["waterfall"]["stage_2_straggler"] == "contracts_simplicity"
+    assert (
+        prof_degraded["waterfall"]["stage_2_min_s"]
+        == prof_degraded["waterfall"]["stage_2_durations"]["contracts_simplicity"]
+    )
+    assert prof_degraded["waterfall"]["stage_2_barrier_skew_s"] == 0.0
+    assert "failed=correctness_invariants" in format_profile_text(prof_degraded)
 
 
 def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
@@ -668,6 +676,7 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
                         duration_s=1.0,
                         report_relpath="rounds/round-01/correctness_invariants.md",
                         telemetry=StageTelemetry(
+                            output_chars=100,
                             input_tokens=None,
                             cached_input_tokens=5000,
                         ),
@@ -680,6 +689,7 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
                         duration_s=2.0,
                         report_relpath="rounds/round-01/verifier_judge.md",
                         telemetry=StageTelemetry(
+                            output_chars=100,
                             input_tokens=1000,
                             cached_input_tokens=800,
                         ),
