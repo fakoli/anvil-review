@@ -10,7 +10,9 @@ import subprocess
 
 
 MAX_DIFF_CHARS = 120_000
-MAX_FUNCTION_CONTEXT_CHARS = 16_384
+MAX_FUNCTION_CONTEXT_BYTES = 16_384
+_DEFAULT_GIT_TIMEOUT_S = 15
+_DOC_SUFFIXES: frozenset[str] = frozenset({".md", ".rst", ".txt", ".adoc"})
 
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
@@ -145,24 +147,40 @@ def is_generated_or_lockfile(path: str) -> bool:
     return bool(parts_lower & _GENERATED_DIRS)
 
 
-def _git_run(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _is_doc_path(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in _DOC_SUFFIXES
+
+
+def _git_run(
+    repo: Path,
+    args: list[str],
+    *,
+    timeout_s: int | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout_s,
         check=False,
     )
 
 
-def _git(repo: Path, args: list[str]) -> str:
+def _git(
+    repo: Path,
+    args: list[str],
+    *,
+    timeout_s: int | None = None,
+) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout_s,
         check=True,
     )
     return proc.stdout.strip("\n")
@@ -568,21 +586,121 @@ def is_safe_repo_relpath(path: str) -> bool:
     return not any(part in {"", ".", ".."} or part.lower() == ".git" for part in parts)
 
 
-def _trim_utf8_bytes_by_line(text: str, max_bytes: int) -> str:
-    if max_bytes <= 0:
-        return ""
-    if len(text.encode("utf-8")) <= max_bytes:
-        return text
-    kept: list[str] = []
-    used = 0
-    for line in text.splitlines():
-        encoded_line = line.encode("utf-8")
-        add_len = len(encoded_line) + (1 if kept else 0)
-        if used + add_len > max_bytes:
-            break
-        kept.append(line)
-        used += add_len
-    return "\n".join(kept)
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _format_byte_budget_manifest(
+    max_bytes: int,
+    truncated_files: Sequence[str],
+    omitted_files: Sequence[str],
+) -> str:
+    truncated_set = set(truncated_files)
+    omitted_only = [p for p in omitted_files if p not in truncated_set]
+    manifest_parts: list[str] = []
+    if truncated_files:
+        manifest_parts.append(f"truncated: {', '.join(truncated_files)}")
+    if omitted_only:
+        manifest_parts.append(f"omitted: {', '.join(omitted_only)}")
+    full_footer = (
+        f"[diff budget manifest (max_bytes={max_bytes}): {'; '.join(manifest_parts)}]"
+    )
+    if _utf8_len(full_footer) <= max_bytes:
+        return full_footer
+    compact = f"[diff budget manifest (max_bytes={max_bytes}): {len(omitted_files)} omitted]"
+    if _utf8_len(compact) <= max_bytes:
+        return compact
+    raw = compact.encode("utf-8")[:max_bytes]
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _budget_diff_bytes(
+    file_diffs: Sequence[FileDiff],
+    *,
+    max_bytes: int,
+    deprioritize_docs: bool = True,
+) -> tuple[str, list[str], list[str]]:
+    """Assemble whole-hunk diff text + manifest footer strictly within UTF-8 ``max_bytes``."""
+    if not file_diffs or max_bytes <= 0:
+        return "", [], []
+
+    prioritized = [
+        fd
+        for _, fd in sorted(
+            enumerate(file_diffs),
+            key=lambda item: (
+                item[1].is_generated_or_lockfile,
+                _is_doc_path(item[1].path) if deprioritize_docs else False,
+                item[1].path,
+                item[0],
+            ),
+        )
+    ]
+
+    kept_items: list[list[Any]] = []
+    omitted_files: list[str] = []
+    truncated_files: list[str] = []
+    used_bytes = 0
+
+    for fd in prioritized:
+        file_header = "\n".join(fd.header_lines)
+        sep_len = 1 if kept_items else 0
+
+        if not fd.hunks:
+            hdr_bytes = _utf8_len(file_header)
+            if used_bytes + sep_len + hdr_bytes <= max_bytes:
+                kept_items.append([fd.path, file_header, [], file_header])
+                used_bytes += sep_len + hdr_bytes
+            else:
+                omitted_files.append(fd.path)
+            continue
+
+        hunk_texts = [_render_hunk(h) for h in fd.hunks]
+        kept_hunks: list[str] = []
+        for h_text in hunk_texts:
+            cand_block = "\n".join([file_header, *kept_hunks, h_text])
+            if used_bytes + sep_len + _utf8_len(cand_block) <= max_bytes:
+                kept_hunks.append(h_text)
+            else:
+                break
+
+        if kept_hunks:
+            block = "\n".join([file_header, *kept_hunks])
+            kept_items.append([fd.path, file_header, kept_hunks, block])
+            used_bytes += sep_len + _utf8_len(block)
+            if len(kept_hunks) < len(hunk_texts):
+                truncated_files.append(fd.path)
+                omitted_files.append(fd.path)
+        else:
+            omitted_files.append(fd.path)
+
+    if not omitted_files:
+        return "\n".join(item[3] for item in kept_items), [], []
+
+    while kept_items:
+        body = "\n".join(item[3] for item in kept_items)
+        footer = _format_byte_budget_manifest(max_bytes, truncated_files, omitted_files)
+        candidate = f"{body}\n\n{footer}"
+        if _utf8_len(candidate) <= max_bytes:
+            return candidate, omitted_files, truncated_files
+
+        last = kept_items[-1]
+        if len(last[2]) > 1:
+            last[2].pop()
+            last[3] = "\n".join([last[1], *last[2]])
+            if last[0] not in truncated_files:
+                truncated_files.append(last[0])
+            if last[0] not in omitted_files:
+                omitted_files.append(last[0])
+        else:
+            kept_items.pop()
+            if last[0] in truncated_files:
+                truncated_files.remove(last[0])
+            if last[0] not in omitted_files:
+                omitted_files.append(last[0])
+
+    footer_only = _format_byte_budget_manifest(max_bytes, truncated_files, omitted_files)
+    return footer_only, omitted_files, truncated_files
 
 
 def collect_function_context_diff(
@@ -591,17 +709,20 @@ def collect_function_context_diff(
     head_ref: str = "HEAD",
     *,
     paths: Sequence[str] | None = None,
-    max_chars: int = MAX_FUNCTION_CONTEXT_CHARS,
+    max_bytes: int = MAX_FUNCTION_CONTEXT_BYTES,
 ) -> str:
     """Collect a bounded ``git diff -W`` function-context patch without mutating caller diffs."""
-    if max_chars <= 0:
+    if max_bytes <= 0:
         return ""
     _validate_git_ref(base_ref, allow_worktree=False)
     _validate_git_ref(head_ref, allow_worktree=True)
 
     pathspecs: list[str] | None = None
     if paths is not None:
-        valid_paths = sorted({p for p in paths if is_safe_repo_relpath(p)})
+        valid_paths = sorted(
+            {p for p in paths if is_safe_repo_relpath(p)},
+            key=lambda p: (is_generated_or_lockfile(p), _is_doc_path(p), p),
+        )
         if not valid_paths:
             return ""
         pathspecs = valid_paths
@@ -633,12 +754,14 @@ def collect_function_context_diff(
     ]
     if pathspecs is not None:
         cmd.extend(pathspecs)
-    raw_diff = _git(repo_path, cmd)
+    raw_diff = _git(repo_path, cmd, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
     if not raw_diff.strip():
         return ""
     parsed = parse_unified_diff(raw_diff)
-    budgeted, _, _ = _budget_diff_text(parsed, max_chars=max_chars)
-    return _trim_utf8_bytes_by_line(budgeted, max_chars)
+    budgeted, _, _ = _budget_diff_bytes(
+        parsed, max_bytes=max_bytes, deprioritize_docs=True
+    )
+    return budgeted
 
 
 def _collect_delta_detail(

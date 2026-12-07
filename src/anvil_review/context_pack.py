@@ -10,10 +10,11 @@ import re
 import subprocess
 
 from .git_context import (
+    MAX_FUNCTION_CONTEXT_BYTES,
     DiffContext,
     FileDiff,
-    _budget_diff_text,
-    _trim_utf8_bytes_by_line,
+    _budget_diff_bytes,
+    _is_doc_path,
     _validate_git_ref,
     collect_function_context_diff,
     is_generated_or_lockfile,
@@ -25,7 +26,6 @@ from .policy import RepoPolicy
 
 MAX_SNAPSHOT_LINES = 250
 MAX_SNAPSHOT_TOTAL_BYTES = 24 * 1024
-MAX_FUNCTION_CONTEXT_BYTES = 16 * 1024
 MAX_GREP_MATCHES = 20
 MAX_GREP_BYTES = 12 * 1024
 MAX_SYMBOLS = 16
@@ -141,21 +141,22 @@ def _filter_candidate_files(
     files: Sequence[str],
     repo_policy: RepoPolicy | None,
     *,
-    apply_policy_filters: bool = True,
+    high_risk_files: Sequence[str] | None = None,
 ) -> list[str]:
     selected: list[str] = []
     seen: set[str] = set()
+    high_risk_set = set(high_risk_files or ())
     for raw in files:
         if raw in seen or not is_safe_repo_relpath(raw):
             continue
-        if apply_policy_filters:
+        if raw not in high_risk_set:
             if is_generated_or_lockfile(raw):
                 continue
             if repo_policy is not None and repo_policy.is_ignored(raw):
                 continue
         seen.add(raw)
         selected.append(raw)
-    selected.sort()
+    selected.sort(key=lambda p: (_is_doc_path(p), p))
     return selected
 
 
@@ -419,12 +420,47 @@ def _extract_symbols_from_text(
     return []
 
 
+def _scan_files_for_pack(
+    repo_path: Path,
+    target_ref: str,
+    diff_ctx: DiffContext,
+    candidates: Sequence[str],
+    warnings: list[str],
+) -> tuple[
+    list[tuple[str, str, int]],
+    list[str],
+    dict[str, set[int]],
+    set[str],
+]:
+    file_diffs = diff_ctx.file_diffs or (
+        parse_unified_diff(diff_ctx.diff_text) if diff_ctx.diff_text else []
+    )
+    ranges_by_path = _right_side_ranges_by_path(file_diffs)
+    mod_lines_by_path = _right_side_modified_line_sets(file_diffs)
+    read_files: list[tuple[str, str, int]] = []
+    oversized_paths: list[str] = []
+    symbols_set: set[str] = set()
+    for relpath in candidates:
+        text, byte_size = _read_repo_text_file(repo_path, target_ref, relpath, warnings)
+        if text is None:
+            if byte_size > _MAX_SCAN_FILE_BYTES:
+                oversized_paths.append(relpath)
+            continue
+        line_ranges = ranges_by_path.get(relpath, [])
+        if line_ranges:
+            for sym in _extract_symbols_from_text(relpath, text, line_ranges):
+                symbols_set.add(sym)
+        read_files.append((relpath, text, byte_size))
+    return read_files, oversized_paths, mod_lines_by_path, symbols_set
+
+
 def extract_modified_symbols(
     repo: str | Path,
     diff_ctx: DiffContext,
     *,
     active_files: Sequence[str] | None = None,
     repo_policy: RepoPolicy | None = None,
+    high_risk_files: Sequence[str] | None = None,
     max_symbols: int = MAX_SYMBOLS,
 ) -> list[str]:
     """Extract sorted modified symbol names across active changed files using AST/regex."""
@@ -437,27 +473,16 @@ def extract_modified_symbols(
     if target_ref is None:
         return []
 
-    file_diffs = diff_ctx.file_diffs or (
-        parse_unified_diff(diff_ctx.diff_text) if diff_ctx.diff_text else []
-    )
-    ranges_by_path = _right_side_ranges_by_path(file_diffs)
     candidates = _filter_candidate_files(
         list(active_files) if active_files is not None else diff_ctx.changed_files,
         repo_policy,
-        apply_policy_filters=(active_files is None),
+        high_risk_files=high_risk_files,
     )
     warnings: list[str] = []
-    symbols: set[str] = set()
-    for relpath in candidates:
-        line_ranges = ranges_by_path.get(relpath, [])
-        if not line_ranges:
-            continue
-        text, _ = _read_repo_text_file(repo_path, target_ref, relpath, warnings)
-        if text is None:
-            continue
-        for sym in _extract_symbols_from_text(relpath, text, line_ranges):
-            symbols.add(sym)
-    return sorted(symbols)[:max_symbols]
+    _, _, _, symbols_set = _scan_files_for_pack(
+        repo_path, target_ref, diff_ctx, candidates, warnings
+    )
+    return sorted(symbols_set)[:max_symbols]
 
 
 def _sanitize_inline_snippet(text: str, max_chars: int = MAX_GREP_LINE_CHARS) -> str:
@@ -613,6 +638,7 @@ def build_context_pack(
     *,
     active_files: Sequence[str] | None = None,
     repo_policy: RepoPolicy | None = None,
+    high_risk_files: Sequence[str] | None = None,
     max_snapshot_lines: int = MAX_SNAPSHOT_LINES,
     max_file_bytes: int = MAX_SNAPSHOT_TOTAL_BYTES,
     max_function_context_bytes: int = MAX_FUNCTION_CONTEXT_BYTES,
@@ -635,31 +661,16 @@ def build_context_pack(
     candidates = _filter_candidate_files(
         list(active_files) if active_files is not None else diff_ctx.changed_files,
         repo_policy,
-        apply_policy_filters=(active_files is None),
+        high_risk_files=high_risk_files,
     )
-    file_diffs = diff_ctx.file_diffs or (
-        parse_unified_diff(diff_ctx.diff_text) if diff_ctx.diff_text else []
+    read_files, skipped_large_files, mod_lines_by_path, symbols_set = _scan_files_for_pack(
+        repo_path, target_ref, diff_ctx, candidates, warnings
     )
-    ranges_by_path = _right_side_ranges_by_path(file_diffs)
-    mod_lines_by_path = _right_side_modified_line_sets(file_diffs)
 
     snapshots: list[FileSnapshot] = []
     snapshot_bytes = 0
-    skipped_large_files: list[str] = []
-    symbols_set: set[str] = set()
 
-    for relpath in candidates:
-        text, byte_size = _read_repo_text_file(repo_path, target_ref, relpath, warnings)
-        if text is None:
-            if byte_size > _MAX_SCAN_FILE_BYTES:
-                skipped_large_files.append(relpath)
-            continue
-
-        line_ranges = ranges_by_path.get(relpath, [])
-        if line_ranges:
-            for sym in _extract_symbols_from_text(relpath, text, line_ranges):
-                symbols_set.add(sym)
-
+    for relpath, text, byte_size in read_files:
         line_count = len(text.splitlines())
         if (
             max_snapshot_lines > 0
@@ -690,7 +701,7 @@ def build_context_pack(
                 diff_ctx.base_sha or diff_ctx.base_ref,
                 diff_head_arg,
                 paths=skipped_large_files,
-                max_chars=max_function_context_bytes,
+                max_bytes=max_function_context_bytes,
             )
             if not function_context_diff and diff_ctx.file_diffs:
                 # Re-budget fallback diff_ctx diffs for skipped large files if commit range had none.
@@ -698,11 +709,10 @@ def build_context_pack(
                     fd for fd in diff_ctx.file_diffs if fd.path in set(skipped_large_files)
                 ]
                 if subset_diffs:
-                    function_context_diff, _, _ = _budget_diff_text(
-                        subset_diffs, max_chars=max_function_context_bytes
-                    )
-                    function_context_diff = _trim_utf8_bytes_by_line(
-                        function_context_diff, max_function_context_bytes
+                    function_context_diff, _, _ = _budget_diff_bytes(
+                        subset_diffs,
+                        max_bytes=max_function_context_bytes,
+                        deprioritize_docs=True,
                     )
         except Exception as exc:  # pragma: no cover - defensive git degradation
             warnings.append(f"Function-context fallback failed: {exc}")
@@ -739,7 +749,8 @@ def build_context_pack(
     )
 
 
-def _dynamic_fence(text: str) -> str:
+def markdown_code_fence(text: str) -> str:
+    """Return a backtick fence strictly longer than any backtick run inside ``text``."""
     max_run = 0
     for match in _BACKTICK_RUN_RE.finditer(text):
         run_len = len(match.group(0))
@@ -777,7 +788,7 @@ def format_context_pack_markdown(pack: ContextPack) -> str:
         ]
         for snap in pack.file_snapshots:
             safe_body = _neutralize_context_prose(snap.content)
-            fence = _dynamic_fence(safe_body)
+            fence = markdown_code_fence(safe_body)
             ext = re.sub(
                 r"[^a-z0-9_+-]",
                 "",
@@ -791,7 +802,7 @@ def format_context_pack_markdown(pack: ContextPack) -> str:
 
     if pack.function_context_diff:
         safe_fn_diff = _neutralize_context_prose(pack.function_context_diff)
-        fence = _dynamic_fence(safe_fn_diff)
+        fence = markdown_code_fence(safe_fn_diff)
         inner.append(
             f"### Function-Context Fallback Diff (`git diff -W`)\n"
             f"{fence}diff\n{safe_fn_diff.rstrip()}\n{fence}"
@@ -811,7 +822,7 @@ def format_context_pack_markdown(pack: ContextPack) -> str:
             f"{_neutralize_context_prose(m.text)}"
             for m in pack.caller_matches
         )
-        fence = _dynamic_fence(grep_body)
+        fence = markdown_code_fence(grep_body)
         match_lines.append(f"{fence}text\n{grep_body}\n{fence}")
         inner.append("\n".join(match_lines))
 

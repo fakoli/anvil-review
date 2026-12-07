@@ -47,7 +47,7 @@ from .models import (
     StageArtifact,
     StageTelemetry,
 )
-from .policy import RepoPolicy, glob_match, load_repo_policy
+from .policy import RepoPolicy, load_repo_policy
 from .prompts import (
     JUDGE_VERDICT_SCHEMA,
     TIER_SPECIALISTS,
@@ -192,14 +192,6 @@ def _is_cancelled(cancel_event: Any) -> bool:
     return bool(getattr(cancel_event, "cancelled", False))
 
 
-def _glob_match(pattern: str, relpath: str) -> bool:
-    return glob_match(pattern, relpath)
-
-
-def _path_matches_any_glob(relpath: str, patterns: Sequence[str]) -> bool:
-    return any(_glob_match(pat, relpath) for pat in patterns)
-
-
 def _normalize_relpath(relpath: str) -> str:
     norm = relpath.replace("\\", "/")
     while norm.startswith("./"):
@@ -261,7 +253,7 @@ def _resolve_tier_and_diff_summary(
         )
 
         # Trusted-base ignore_paths applies only when neither new nor old path is high-risk.
-        if not is_high_risk and _path_matches_any_glob(norm, repo_policy.ignore_paths):
+        if not is_high_risk and repo_policy.is_ignored(norm):
             ignored_files.append(raw_path)
             continue
 
@@ -1022,13 +1014,13 @@ def run_review_pipeline(
             context_pack = build_context_pack(
                 repo_path,
                 prompt_diff_ctx,
-                active_files=hint_paths,
+                active_files=active_files,
                 repo_policy=repo_policy,
+                high_risk_files=diff_summary["high_risk_files"],
             )
             context_pack_md = context_pack.to_markdown() or None
             notes.extend(context_pack.warnings)
-        except Exception as exc:  # pragma: no cover - defensive Stage 0 degradation
-            context_pack_md = None
+        except Exception as exc:
             notes.append(f"Stage 0 context pack failed; degraded to empty: {exc}")
         finally:
             context_pack_s = round(time.monotonic() - t_ctx, 3)

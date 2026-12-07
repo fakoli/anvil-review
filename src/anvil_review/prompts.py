@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 import re
 from typing import TYPE_CHECKING, Any
 
+from .context_pack import markdown_code_fence
 from .git_context import DiffContext
 from .policy import RepoPolicy
 
@@ -533,7 +534,8 @@ def build_blind_shared_prefix(
         parts.append(policy_section)
     if context_section:
         parts.append(context_section)
-    parts.append(f"## Full Diff Against Base\n```diff\n{diff_ctx.diff_text}\n```\n")
+    diff_fence = markdown_code_fence(diff_ctx.diff_text)
+    parts.append(f"## Full Diff Against Base\n{diff_fence}diff\n{diff_ctx.diff_text}\n{diff_fence}\n")
     return "\n".join(parts)
 
 
@@ -619,7 +621,8 @@ def build_stage_prompt(
             )
         if context_section:
             parts.append(context_section)
-        parts.append(f"## Full Diff Against Base\n```diff\n{diff_ctx.diff_text}\n```\n")
+        diff_fence = markdown_code_fence(diff_ctx.diff_text)
+        parts.append(f"## Full Diff Against Base\n{diff_fence}diff\n{diff_ctx.diff_text}\n{diff_fence}\n")
         return sys_prompt, "\n".join(parts)
 
     # Stage 2 specialists and Stage 3 judge share an immutable canonical prefix

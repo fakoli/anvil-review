@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from fnmatch import fnmatchcase
 import hashlib
 import json
 from pathlib import Path
@@ -14,7 +13,7 @@ from typing import Any
 
 from .git_context import DiffContext, FileDiff
 from .models import ReviewSummary
-from .policy import RepoPolicy, SuppressionRule
+from .policy import RepoPolicy, SuppressionRule, glob_match
 
 
 SCHEMA_VERSION = "1.0"
@@ -1081,36 +1080,6 @@ def _deduplicate_findings(
     return [item[1] for item in kept], dropped
 
 
-def _glob_match(pattern: str, relpath: str) -> bool:
-    norm_pat = pattern.replace("\\", "/").lstrip("/")
-    norm_path = relpath.replace("\\", "/").lstrip("/")
-    if not norm_pat or not norm_path:
-        return False
-
-    pat_parts = [p for p in norm_pat.split("/") if p]
-    path_parts = [p for p in norm_path.split("/") if p]
-    if not pat_parts or not path_parts:
-        return False
-
-    if len(pat_parts) == 1 and "**" not in pat_parts[0]:
-        return fnmatchcase(path_parts[-1], pat_parts[0])
-
-    n = len(path_parts)
-    dp = [False] * (n + 1)
-    dp[0] = True
-    for pat in pat_parts:
-        if pat == "**":
-            for j in range(1, n + 1):
-                dp[j] = dp[j] or dp[j - 1]
-        else:
-            next_dp = [False] * (n + 1)
-            for j in range(1, n + 1):
-                if dp[j - 1] and fnmatchcase(path_parts[j - 1], pat):
-                    next_dp[j] = True
-            dp = next_dp
-    return dp[n]
-
-
 def _format_suppression_rule(rule: SuppressionRule) -> str:
     parts: list[str] = []
     if rule.path_glob is not None:
@@ -1215,7 +1184,7 @@ def _is_safe_title_regex(pattern: str) -> bool:
 def _matches_suppression_rule(finding: Finding, rule: SuppressionRule) -> bool:
     if not any((rule.path_glob, rule.category, rule.severity, rule.title_pattern)):
         return False
-    if rule.path_glob is not None and not _glob_match(rule.path_glob, finding.path):
+    if rule.path_glob is not None and not glob_match(rule.path_glob, finding.path):
         return False
     if rule.category is not None:
         if finding.category.strip().lower() != rule.category.strip().lower():

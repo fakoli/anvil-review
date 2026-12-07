@@ -313,14 +313,92 @@ def test_context_pack_worktree_symlink_traversal_binary_and_non_git(
     assert "app/users/[id]/page.tsx" in fn_bracket
 
     wf_policy = RepoPolicy(base_sha=base_sha, ignore_paths=[".github/**"])
-    assert build_context_pack(repo, literal_diff_ctx, repo_policy=wf_policy).file_snapshots != []
+    without_hr = build_context_pack(repo, literal_diff_ctx, repo_policy=wf_policy)
+    assert ".github/workflows/ci.yml" not in [s.path for s in without_hr.file_snapshots]
+    assert "app/users/[id]/page.tsx" in [s.path for s in without_hr.file_snapshots]
     routed_pack = build_context_pack(
         repo,
         literal_diff_ctx,
         active_files=[".github/workflows/ci.yml"],
         repo_policy=wf_policy,
+        high_risk_files=[".github/workflows/ci.yml"],
     )
     assert [s.path for s in routed_pack.file_snapshots] == [".github/workflows/ci.yml"]
+
+    # Explicit tier when all changed files are ignored must still keep Stage 0 filtered (no ignored leak)
+    (repo / "ignored.log").write_text("secret_ignored_line = 1\n", encoding="utf-8")
+    (repo / "dist").mkdir(exist_ok=True)
+    (repo / "dist" / "bundle.min.js").write_text("var x=1;\n", encoding="utf-8")
+    _git(repo, "add", "ignored.log", "dist/bundle.min.js")
+    _git(repo, "commit", "-m", "ignored and minified bundle")
+    ign_base = _git(repo, "rev-parse", "HEAD~1")
+    explicit_prompts: list[str] = []
+
+    def _capture_explicit(system_prompt: str, prompt: str) -> str:
+        explicit_prompts.append(prompt)
+        if "Verification Judge" in system_prompt:
+            return json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "recommendation": "Approve",
+                    "summary_markdown": "Clean.",
+                    "findings": [],
+                    "dropped_findings": [],
+                }
+            )
+        return "Checked."
+
+    exp_res = run_review_pipeline(
+        repo=repo,
+        base_ref=ign_base,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-explicit-ignored",
+        harness_name="mock",
+        tier="light",
+        repo_policy=RepoPolicy(base_sha=ign_base, ignore_paths=["*.log"]),
+        harness_instances={"mock": MockHarness(responder=_capture_explicit)},
+    )
+    assert exp_res["status"] == "completed"
+    assert all("## Stage 0 Context Pack" not in p for p in explicit_prompts)
+    # Generated bundle is excluded from Stage 0 snapshots even if passed in active_files
+    gen_ctx = collect_diff_context(repo, ign_base, "HEAD")
+    gen_pack = build_context_pack(repo, gen_ctx, active_files=["dist/bundle.min.js"])
+    assert gen_pack.file_snapshots == []
+
+    # Code files take snapshot and -W priority ahead of docs (.md)
+    (repo / "README.md").write_text("# Docs\n" + ("word " * 120) + "\n", encoding="utf-8")
+    (repo / "docs").mkdir(exist_ok=True)
+    (repo / "docs" / "guide.md").write_text("# Guide\n" + ("text " * 120) + "\n", encoding="utf-8")
+    (repo / "core.py").write_text("def core_fn():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "README.md", "docs/guide.md", "core.py")
+    _git(repo, "commit", "-m", "base docs vs code")
+    prio_base = _git(repo, "rev-parse", "HEAD")
+    (repo / "README.md").write_text("# Docs\n" + ("word " * 120) + "\nmore\n", encoding="utf-8")
+    (repo / "docs" / "guide.md").write_text("# Guide\n" + ("text " * 120) + "\nmore\n", encoding="utf-8")
+    (repo / "core.py").write_text("def core_fn():\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "README.md", "docs/guide.md", "core.py")
+    _git(repo, "commit", "-m", "update docs and code")
+    prio_ctx = collect_diff_context(repo, prio_base, "HEAD")
+    prio_pack = build_context_pack(repo, prio_ctx, max_file_bytes=80)
+    assert [s.path for s in prio_pack.file_snapshots] == ["core.py"]
+
+    # Multibyte UTF-8 -W diff never cuts mid-hunk and retains manifest footer within max_bytes
+    (repo / "box.md").write_text("┌" * 120 + "\n", encoding="utf-8")
+    (repo / "zcode.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "box.md", "zcode.py")
+    _git(repo, "commit", "-m", "mb base")
+    mb_base = _git(repo, "rev-parse", "HEAD")
+    (repo / "box.md").write_text("┌" * 120 + "\n└" * 60 + "\n", encoding="utf-8")
+    (repo / "zcode.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "box.md", "zcode.py")
+    _git(repo, "commit", "-m", "mb head")
+    fn_mb = collect_function_context_diff(
+        repo, mb_base, "HEAD", paths=["box.md", "zcode.py"], max_bytes=320
+    )
+    assert len(fn_mb.encode("utf-8")) <= 320
+    assert "[diff budget manifest (max_bytes=320):" in fn_mb
+    assert "zcode.py" in fn_mb
+    assert "@@ " in fn_mb
 
     assert is_safe_repo_relpath(":(glob)*") is False
     assert is_safe_repo_relpath("dir/") is False
@@ -329,7 +407,7 @@ def test_context_pack_worktree_symlink_traversal_binary_and_non_git(
     # Function context diff works safely with invalid paths filtered & utf8 cap respected
     fn_empty = collect_function_context_diff(repo, base_sha, "WORKTREE", paths=["../outside.py"])
     assert fn_empty == ""
-    fn_capped = collect_function_context_diff(repo, base_sha, "WORKTREE", paths=["clean.py"], max_chars=256)
+    fn_capped = collect_function_context_diff(repo, base_sha, "WORKTREE", paths=["clean.py"], max_bytes=256)
     assert len(fn_capped.encode("utf-8")) <= 256
 
     # Non-git synthetic directory degrades cleanly with warning instead of crashing
