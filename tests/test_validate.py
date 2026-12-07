@@ -270,3 +270,32 @@ def test_validate_case_dir_gates_host_delegated_and_mixed_rounds(tmp_path: Path)
     rep_multi_allowed = validate_case_dir(case_dir, allow_host_delegated=True)
     assert rep_multi_allowed["ok"] is True
     assert rep_multi_allowed["metadata"]["execution_mode"] == "cli"
+
+    # Skip-tier round invoked with --harness host has execution_mode="cli" and zero host stages:
+    # must validate as a normal CLI/skipped round without requiring --allow-host-delegated.
+    skip_case = tmp_path / "skip-host-case"
+    (skip_case / "assets").mkdir(parents=True)
+    (skip_case / "rounds" / "round-01").mkdir(parents=True)
+    for fname in ("case.html", "case.md", "pr-comment.md"):
+        (skip_case / fname).write_text("clean\n", encoding="utf-8")
+    (skip_case / "assets" / "style.css").write_text("body{}\n", encoding="utf-8")
+    skip_round = {
+        "round_number": 1,
+        "status": "skipped",
+        "execution_mode": "cli",
+        "harness": "host",
+        "stage_harnesses": {},
+        "stages": {},
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": True,
+            "teardown_status": "completed",
+            "stages": {},
+        },
+    }
+    (skip_case / "case.json").write_text(json.dumps({"rounds": [skip_round]}), encoding="utf-8")
+    (skip_case / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(skip_round), encoding="utf-8"
+    )
+    rep_skip = validate_case_dir(skip_case, require_completed=False)
+    assert rep_skip["ok"] is True

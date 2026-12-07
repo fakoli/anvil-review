@@ -1705,8 +1705,6 @@ def run_review_pipeline(
     execution_mode = "cli"
     host_session: HostSession | None = None
     deferred_stage_bodies: dict[str, str] = {}
-    awaiting_host = False
-    protocol_error = False
 
     if resolved_tier == "skip":
         status = "skipped"
@@ -1735,20 +1733,6 @@ def run_review_pipeline(
             st: overrides.get(st, norm_harness) for st in planned_stages
         }
         round_uses_host = any(h == "host" for h in planned_stage_harnesses.values())
-        if round_uses_host and validated_host_dir is None:
-            if normalized_trust != "trusted":
-                raise ValueError(
-                    "Host-delegated reviews require trusted inputs and cannot run with --trust untrusted"
-                )
-            if effective_sandbox_backend == "openshell":
-                raise ValueError(
-                    "Host-delegated reviews cannot be combined with --sandbox-backend openshell"
-                )
-            validated_host_dir = resolve_host_dir(
-                repo=repo_path,
-                out_dir=case_path,
-                host_dir=host_dir,
-            )
 
         validate_explicit_stage_models(
             planned_stages,
@@ -2078,7 +2062,6 @@ def run_review_pipeline(
                     exp_text = None
                     aborted = True
                 elif exp_pending:
-                    awaiting_host = True
                     return _make_awaiting_host_payload(
                         stage_group="stage_1_explorer",
                         pending_tasks=exp_pending,
@@ -2179,7 +2162,6 @@ def run_review_pipeline(
                         summary = ReviewSummary(recommendation="Error")
                         aborted = True
                     elif spec_pending:
-                        awaiting_host = True
                         completed_in_round = sorted(
                             set(stage_artifacts.keys()) | set(spec_outputs.keys())
                         )
@@ -2300,7 +2282,6 @@ def run_review_pipeline(
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                     elif judge_pending:
-                        awaiting_host = True
                         return _make_awaiting_host_payload(
                             stage_group="stage_3_verifier_judge",
                             pending_tasks=judge_pending,
@@ -2368,9 +2349,6 @@ def run_review_pipeline(
                                 verification_report_dict = verification_report.to_dict()
                                 summary = _summary_from_verification_report(verification_report)
                                 notes.extend(verification_report.notes)
-        except HostProtocolError:
-            protocol_error = True
-            raise
         except SandboxError as exc:
             _trigger_executor_cancel()
             sandbox_error = str(exc) or "Sandbox execution failed."
@@ -2408,12 +2386,6 @@ def run_review_pipeline(
                     notes.append(f"Sandbox cleanup failed: {clean_exc}")
             if status == "failed" and not (_is_cancelled(cancel_event) or unexpected_exc):
                 _trigger_executor_cancel(mark_cleanup_failed=cleanup_failed)
-            if host_session is not None and not awaiting_host and not protocol_error:
-                try:
-                    host_session.cleanup()
-                except Exception as host_clean_exc:
-                    cleanup_failed = True
-                    notes.append(f"Host session cleanup failed: {host_clean_exc}")
 
         host_attested_list = sorted(
             st for st, art in stage_artifacts.items() if art.harness == "host"
@@ -2541,6 +2513,8 @@ def run_review_pipeline(
     round_record.render_s = round(time.monotonic() - t_render, 3)
     save_round_record(case_path, round_record)
     save_case(case_path, case)
+    if host_session is not None:
+        host_session.cleanup()
     round_dict = round_record.to_dict()
 
     return {

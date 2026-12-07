@@ -21,6 +21,7 @@ from anvil_review.models import CaseRecord, HarnessResult
 from anvil_review.pipeline import parse_judge_summary, run_review_pipeline
 from anvil_review.prompts import DEEP_SPECIALISTS, LIGHT_SPECIALISTS, STANDARD_SPECIALISTS
 from anvil_review.sandbox import OpenShellExecutor, SandboxConfig, SandboxExecutor, SandboxReceipt
+from anvil_review.validate import validate_case_dir
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -2871,6 +2872,95 @@ def test_host_delegated_stale_tree_mutation_failure_cleanup_and_guards(
             harness_name="host",
             model="m1",
         )
+
+
+def test_host_unexpected_exception_preserves_host_dir_and_skip_tier_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+
+    # 1. Skip-tier review with --harness host produces a CLI-custody round with no host banner.
+    skip_out = tmp_path / "case-skip-host"
+    skip_res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=skip_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="skip",
+    )
+    assert skip_res["status"] == "skipped"
+    assert skip_res["execution_mode"] == "cli"
+    assert skip_res["sandbox_receipt"]["custody_verified"] is True
+    assert "Host-delegated review" not in (skip_out / "case.md").read_text(encoding="utf-8")
+    assert validate_case_dir(skip_out, require_completed=False)["ok"] is True
+
+    # 2. Unexpected BaseException/RuntimeError before persistence must not delete <host-dir>.
+    exc_out = tmp_path / "case-exc-preserve"
+    s1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=exc_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert s1["status"] == "awaiting_host"
+    _write_fake_host_answers(
+        s1["pending_tasks"],
+        responder=lambda _st, _p: "### Verdict\nNone.",
+    )
+    s2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=exc_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert s2["status"] == "awaiting_host"
+    _write_fake_host_answers(
+        s2["pending_tasks"],
+        responder=lambda _st, _p: _make_judge_payload(),
+    )
+
+    from anvil_review import pipeline as pipeline_mod
+
+    monkeypatch.setattr(
+        pipeline_mod,
+        "verify_judge_verdict",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("transient verify crash")),
+    )
+    with pytest.raises(RuntimeError, match="transient verify crash"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref="HEAD",
+            out_dir=exc_out,
+            harness_name="host",
+            model="claude-opus-5-5",
+            tier="light",
+        )
+    assert (exc_out / ".host" / "session.json").is_file()
+    assert not (exc_out / "case.json").exists()
+
+    # Retry succeeds using the preserved host answers, then cleans up <host-dir>.
+    monkeypatch.undo()
+    s3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=exc_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert s3["ok"] is True
+    assert s3["status"] == "completed"
+    assert not (exc_out / ".host").exists()
 
 
 

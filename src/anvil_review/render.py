@@ -1191,8 +1191,7 @@ def _is_host_delegated_round(rnd: RoundRecord) -> bool:
     receipt = rnd.sandbox_receipt or {}
     return (
         rnd.execution_mode in {"host", "mixed"}
-        or rnd.harness == "host"
-        or any(v == "host" for v in rnd.stage_harnesses.values())
+        or any(art.harness == "host" for art in rnd.stages.values())
         or receipt.get("teardown_status") == "host_attested"
         or bool(receipt.get("host_attested_stages"))
     )

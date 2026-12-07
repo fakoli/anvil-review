@@ -468,13 +468,6 @@ def _is_host_round_dict(round_obj: Mapping[str, Any] | None) -> bool:
     exec_mode = str(round_obj.get("execution_mode") or "cli")
     if exec_mode in {"host", "mixed"}:
         return True
-    if str(round_obj.get("harness") or "") == "host":
-        return True
-    stage_harnesses = round_obj.get("stage_harnesses")
-    if isinstance(stage_harnesses, Mapping) and any(
-        str(v) == "host" for v in stage_harnesses.values()
-    ):
-        return True
     stages = round_obj.get("stages")
     if isinstance(stages, Mapping) and any(
         isinstance(v, Mapping) and str(v.get("harness") or "") == "host"
@@ -557,7 +550,7 @@ def validate_case_dir(
                 and receipt.get("teardown_status") == "host_attested"
             )
             custody_name = "Latest round.json records honest host attestation"
-        elif exec_mode == "mixed" or (latest_is_host and exec_mode == "cli"):
+        elif exec_mode in {"mixed", "cli"}:
             stage_recs = (
                 [v for v in (receipt.get("stages") or {}).values() if isinstance(v, Mapping)]
                 if isinstance(receipt, Mapping) and isinstance(receipt.get("stages"), Mapping)
