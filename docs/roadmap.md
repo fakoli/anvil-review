@@ -2,7 +2,7 @@
 
 > **Baseline:** `v0.1.0` (`main` @ `73938c9`), measured `v2.1` corpus ablation receipt [`benchmarks/v1-ablation-receipt.json`](../benchmarks/v1-ablation-receipt.json) (`P=96%`, `strict=61%`, `R=61%`, `F1=74%`, `Clean FPR=0%`, `p50=130s`, `p95=277s` on `no_explorer_ablation`), Python `>=3.12` stdlib-only core (`dependencies = []`).
 
-This roadmap defines the next engineering phases for `anvil-review` as a **self-contained reference across sessions**. It starts with a concrete diagnosis of where v1 spends wall-clock time, lays out a phased plan to cut median review latency and incremental re-review cost without giving up precision, and specifies how to add repo-native contract awareness, lightweight institutional memory, evidence-gated refinement, and verification planning while preserving every v1 security invariant.
+This roadmap defines the next engineering phases for `anvil-review` as a **self-contained reference across sessions**. It starts with a concrete diagnosis of where v1 spends wall-clock time, establishes immediate GitHub App hardening (`v0.2`), lays out a phased plan to cut median review latency and incremental re-review cost without giving up precision, adds operator-trusted in-session host-delegated execution (`--harness host`), and specifies how to add repo-native contract awareness, lightweight institutional memory, evidence-gated refinement, and verification planning while preserving every v1 security invariant.
 
 ---
 
@@ -12,7 +12,8 @@ This roadmap defines the next engineering phases for `anvil-review` as a **self-
 2. **Pre-stage deterministic context in Stage 0 rather than letting LLMs wander.** Static AST extraction, enclosed function context (`git diff -W`), sibling test resolution, and path-scoped contract docs cost milliseconds in Python and save minutes of repeated `Read`/`Grep` round-trips across parallel specialists.
 3. **Preserve blind separation of duties (`arXiv:2603.18740`) and Stage 4 verification.** Any new repository context (contracts, recent PR overlap, or PR-claim auditing) must keep Stage 2/3 code-correctness review strictly blind to PR descriptions (`pr_body`) and untrusted author framing; see [contracts.md](contracts.md) and [research-and-references.md](research-and-references.md).
 4. **Stay stdlib-only and single-host simple.** New indexes and caching use Python's standard library (`sqlite3` with WAL/FTS5, `ast`, `subprocess`, `fcntl`). Zero external vector databases, graph stores, or async frameworks.
-5. **Prove every change empirically against the frozen baseline.** Gate quality/latency regressions against the pinned Claude Opus 5.5 receipt (`benchmarks/v1-ablation-receipt.json`) using `anvil-review compare --baseline-receipt ...` and `anvil-review validate`.
+5. **Keep external untrusted App execution strictly isolated (`openshell`).** `anvil-review serve` remains the sole external PR path (no GitHub Actions workflow surface due to workflow-tampering / `pull_request` runner exposure) and requires OpenShell isolation for every external PR.
+6. **Prove every change empirically against the frozen baseline.** Gate quality/latency regressions against the pinned Claude Opus 5.5 receipt (`benchmarks/v1-ablation-receipt.json`) using `anvil-review compare --baseline-receipt ...` and `anvil-review validate`.
 
 ---
 
@@ -65,7 +66,21 @@ Because Stage 2 runs specialists concurrently up to `max_workers`, round wall ti
 
 ---
 
-## 3. Phase 1 (`v2.0`) — Telemetry & Wall-Clock Latency Optimization *(First Priority)*
+## 3. Phase 0 (`v0.2`) — GitHub App Hardening & Interrupt Safety (`M0`)
+
+Tracked in [GitHub Issue #5 (Part 1)](https://github.com/fakoli/anvil-review/issues/5). Small, self-contained security and reliability hardening landed ahead of `v2.0` feature work.
+
+### M0 — App Sandbox Enforcement, Crash Recovery & Interrupt Teardown
+
+- **Files:** `src/anvil_review/coordinator.py`, `src/anvil_review/queue_store.py`, `src/anvil_review/github_client.py`, `src/anvil_review/github_publisher.py`, `src/anvil_review/cli.py`, `src/anvil_review/compare.py`, plus [cli.md](cli.md), [contracts.md](contracts.md), [github-app.md](github-app.md), and [api-reference.md](api-reference.md).
+- **Design:**
+  - **`M0.1` — Require OpenShell for every external PR:** Rename `--allow-unsandboxed-forks` / `allow_unsandboxed_forks` to `--allow-unsandboxed-reviews` / `allow_unsandboxed_reviews` without a silent alias, update `CoordinatorStats.rejected_unsandboxed`, and enforce OpenShell on **all** `serve` PRs (not only cross-repo forks) except when every resolved stage harness is `"mock"` (`harness_name == "mock"` and all `stage_harnesses` values == `"mock"`, safe under `tier="auto"`). Fail fast with exit `2` in both `build_serve_runtime` (`serve` + `--check-config`) and `_execute_job` defense-in-depth (`external_review_requires_openshell`).
+  - **`M0.2` — Crash-resilient startup recovery & durable Check Run IDs:** Add nullable `check_run_id INTEGER` to `review_jobs` (with idempotent `ALTER TABLE` migration) and `QueueStore.fail_interrupted_jobs()` on startup before `coordinator.start()` to mark leftover `running` rows `failed` (`"interrupted: server restarted"`, never auto-requeueing). Add `"cancelled"` to `VALID_CHECK_CONCLUSIONS`, a typed `GitHubAppClient.list_check_runs(...)` helper (`urllib.parse.quote` on `check_name`), and `ReviewPublisher.on_interrupted(job)` (`NoOpPublisher` / `GitHubReviewPublisher`) that PATCHes the persisted `check_run_id` directly (or falls back to `list_check_runs` filtered strictly by `external_id == job.job_id` / own `app.id`). Wrap each startup closure in `try/except` with redacted warning logging so GitHub API errors never crash-loop `serve` startup. Document one-`serve`-per-queue-DB and defer orphaned OpenShell sandbox sweeping to per-job sandbox ownership tracking.
+  - **`M0.3` — Structural `host` refusal outside `run` & cooperative `run` interrupt teardown:** Keep `host` out of `_REGISTRY` and raise explicit exit `2` (`"host harness is only available for 'anvil-review run'"`) across `serve`, `eval`, and `compare` (`CandidateSpec.__post_init__` + `--judge-harness` / matrix `judge.harness`). In `_handle_run`, install main-thread-guarded `SIGINT`/`SIGTERM` handlers forwarding `cancel_event` to `run_review_pipeline`, restoring the previous `SIGINT` handler on the first interrupt so a second Ctrl-C force-exits if OpenShell teardown hangs.
+
+---
+
+## 4. Phase 1 (`v2.0`) — Telemetry & Wall-Clock Latency Optimization *(M1–M5)*
 
 Target outcome: cut median `standard` cloud wall-clock from **`130s` -> `<= 75–90s`**, cut Round 2+ incremental follow-up latency by **`>= 50%`** (`<= 60s`), eliminate local-endpoint `exit_code=124` timeouts, and maintain **`P >= 90%`, `R >= 61%`, `F1 >= 74%`, `Clean FPR <= 5%`**.
 
@@ -104,7 +119,7 @@ class StageTelemetry:
      - Pass `function_context=True` (`git diff -W`) when diff size stays comfortably inside `MAX_DIFF_CHARS`, or fallback cleanly per-hunk when large.
      - For modified source files `<= 250` lines (within a strict `24 KB` total budget), snapshot full contents from `head_sha` (or regular worktree file when `HEAD=WORKTREE`) so models never need `Read` on small files.
      - Extract modified/defined symbol names (stdlib `ast` for `.py`, compact regex extractors for `.rs`/`.ts`/`.go`/`.js`) and run bounded `git grep -n -F` (`max_matches = 20`, max `12 KB`) to attach caller/reference sites and matching sibling test paths (`test_*.py`, `*_test.go`, `tests/*.rs`).
-  2. **Shared Immutable Prefix Ordering (`prompts.py`):** Rearrange `build_stage_prompt` so every Stage 2 specialist and Stage 3 receives an **identical byte-for-byte shared user prompt prefix** (target metadata, diff stat, policy block, pre-staged context pack, merge-base diff), followed only at the tail by stage-specific additions (`explorer_dossier`, `specialist_reports` for Stage 3, and a concise role directive):
+  2. **Shared Immutable Prefix Ordering & Deterministic Canonical Serialization (`prompts.py`):** Rearrange `build_stage_prompt` so every Stage 2 specialist and Stage 3 receives an **identical byte-for-byte shared user prompt prefix** (target metadata, diff stat, policy block, pre-staged context pack, merge-base diff), followed only at the tail by stage-specific additions (`explorer_dossier`, `specialist_reports` sorted canonically rather than `FIRST_COMPLETED` thread order, canonical `sort_keys=True` schema JSON, and a concise role directive):
 
 ```text
 [Shared Prefix — identical across Stage 2 & Stage 3 -> maximizes prompt/KV cache]
@@ -147,11 +162,28 @@ class StageTelemetry:
 - **Design:**
   1. **Asymmetric Stage Routing:** Add first-class comparison matrix recipes pairing a fast/medium-effort model on Stage 2 specialists (higher parallelism, fast TTFT) with a frontier model on Stage 3 `verifier_judge`, verified head-to-head against the Opus 5.5 baseline receipt.
   2. **Local Serving Concurrency Presets:** Add a CLI preset/warning when targeting local inference endpoints with `max_workers > 2` (defaulting serialized execution `max_workers = 1` cleanly when requested or detected in matrix profiles) so 3 parallel specialists cannot thrash single-GPU KV caches into `600s` timeouts.
-  3. **Shared Per-Round Read-Only OpenShell Sandbox:** Refactor `OpenShellExecutor` in [`sandbox.py`](../src/anvil_review/sandbox.py) and `_maybe_stage_executor` in [`pipeline.py`](../src/anvil_review/pipeline.py#L580-L605) so one round creates and uploads the `.git`-stripped `git archive <head_sha>` snapshot **once** (reused read-only across Stage 2 and Stage 3 `sandbox exec` calls via thread-safe `exec`), then performs one `stop` + `delete` + `get -o json` `custody_verified` teardown at round end (or immediate teardown on `cancel_event`).
+  3. **Shared Per-Round Read-Only OpenShell Sandbox & Reusable Stage-Group Barrier:** Refactor `OpenShellExecutor` in [`sandbox.py`](../src/anvil_review/sandbox.py) and `_maybe_stage_executor` in [`pipeline.py`](../src/anvil_review/pipeline.py#L580-L605) so one round creates and uploads the `.git`-stripped `git archive <head_sha>` snapshot **once** (reused read-only across Stage 2 and Stage 3 `sandbox exec` calls via thread-safe `exec`), then performs one `stop` + `delete` + `get -o json` `custody_verified` teardown at round end (or immediate teardown on `cancel_event`). Introduce a clean stage-group checkpoint/cache helper in `pipeline.py` so both host-delegated pauses and multi-stage v2 extensions reuse one orchestration path.
 
 ---
 
-## 4. Phase 2 (`v2.1`) — Repo-Native Contract Awareness & Early-Stop Charter Gate
+## 5. Phase 1B (`v2.1`) — In-Session Host-Delegated Reviews (`M5b`)
+
+Tracked in [GitHub Issue #5 (Part 2)](https://github.com/fakoli/anvil-review/issues/5). Allows an active interactive coding session (Claude Code first; Codex and Gemini CLI as follow-ups) to execute model stages through its native fresh, read-only subagents while Anvil retains every deterministic contract.
+
+### M5b — Work-Order Protocol (`--harness host`), Host Attestation & Skill Layer
+
+- **Files:** new `src/anvil_review/host_harness.py`, `src/anvil_review/pipeline.py`, `src/anvil_review/prompts.py`, `src/anvil_review/models.py`, `src/anvil_review/validate.py`, `src/anvil_review/render.py`, `src/anvil_review/cli.py`, new `.agents/skills/anvil-review/SKILL.md`, new `.claude/agents/anvil-reviewer.md`, plus [cli.md](cli.md), [contracts.md](contracts.md), [configuration.md](configuration.md), [architecture.md](architecture.md), and [api-reference.md](api-reference.md).
+- **Design:**
+  - **Pause/resume work-order protocol & exit `3`:** `run --harness host` (or `--stage-harness STAGE=host`) manages `<host-dir>` (default `<out>/.host/`). Both `--host-dir` inside `--repo` **and** `--out` inside `--repo` are rejected (exit `2`), and `--harness host` cannot be combined with `--sandbox-backend openshell` (exit `2`). Missing host answers record pending stage work orders and exit `3` (`status = "awaiting_host"` JSON with absolute prompt/answer paths) **before** persisting `round.json` / `case.json` or running `--public-base-url` rendering.
+  - **`Read`-truncation-safe tasks & canonical hashing:** Put role instructions and canonical `JUDGE_VERDICT_SCHEMA` JSON **before** the diff block (`prompt_lines`, `prompt_bytes` in `tasks/<stage>.json`), paired cleanly with `M2`'s shared context-pack structure and deterministic `specialist_reports` ordering in `prompts.py`.
+  - **Session cache, mixed-mode receipts & strict protocol errors:** `HostSession` caches both CLI and host outputs plus CLI `sandbox_receipt` dicts by `(stage, harness, model, effort, prompt_sha256)`, restoring cached CLI receipts into `stage_receipts` on replay. `HostProtocolError` (not a `ValueError` subclass, mapped to exit `2`) wraps `json.JSONDecodeError`, `OSError`, model mismatches, empty answers, and binding mismatches so `_run_stage` never swallows malformed host answers. `<host-dir>` is deleted on both final completion and terminal failure.
+  - **Content-verified working-tree guard (`--head WORKTREE` safe):** `tree_snapshot()` hashes `HEAD`, `git status --porcelain=v1 -z --untracked-files=all`, `git ls-files -s`, `git diff --binary --no-ext-diff`, and untracked file bytes so mid-review content edits (even in already-dirty tracked files) fail closed (`working tree changed during host-delegated review`).
+  - **Honest attestation & validation gates:** Record `RoundRecord.execution_mode` (`"cli" | "host" | "mixed"`), `StageArtifact.prompt_sha256`, and `StageArtifact.resolved_model = "host-attested:<model>"`. On all-host rounds, set `sandbox_receipt["custody_verified"] = False`, `teardown_status = "host_attested"`, and `host_attested_stages = [...]` without falsely triggering `degraded` status; `validate --case-dir` rejects host/mixed rounds unless `--allow-host-delegated` is passed. Document in [contracts.md](contracts.md) that host runtimes may load working-tree agent config from `HEAD` rather than `base_sha`.
+  - **Instruction layer:** Ship `.agents/skills/anvil-review/SKILL.md` and `.claude/agents/anvil-reviewer.md` (`Read, Grep, Glob` only, no forked/reused subagents, verbatim final outputs, paginated reads to EOF).
+
+---
+
+## 6. Phase 2 (`v2.2`) — Repo-Native Contract Awareness & Early-Stop Charter Gate (`M6–M8`)
 
 Why reviewers feel like senior maintainers when they catch subtle boundary violations: **they read the repository's own normative architecture specs and enforce them directly at review time**, instead of guessing conventions from the diff alone.
 
@@ -198,7 +230,7 @@ doc = "docs/contracts.md"
 
 ---
 
-## 5. Phase 3 (`v2.2`) — Stdlib Repo Memory & Isolated Provenance Lane
+## 7. Phase 3 (`v2.3`) — Stdlib Repo Memory & Isolated Provenance Lane (`M9–M10`)
 
 ### M9 — Lightweight SQLite + FTS5 Repo Activity Index (`queue_store.py` / `repo_index.py`)
 
@@ -259,7 +291,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING fts5(
 
 ---
 
-## 6. Phase 4 (`v2.3`–`v2.4`) — Interactive Refinement, Risk Escalation & Verification Plans
+## 8. Phase 4 (`v2.3`–`v2.4`) — Interactive Refinement, Risk Escalation & Verification Plans (`M11–M12`)
 
 ### M11 — Evidence-Gated Review-Comment Thread Replies
 
@@ -276,18 +308,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING fts5(
 
 ---
 
-## 7. Implementation Sequencing & Promotion Gates
+## 9. Implementation Sequencing, Release PRDs & Promotion Gates
 
-| Order | Milestone | Primary Files | Latency / Value Target | Promotion Gate |
-| --- | --- | --- | --- | --- |
-| **1** | **M1** Stage telemetry & `profile` CLI | `models.py`, `harnesses.py`, `profile.py`, `cli.py` | Full per-turn/token/cache visibility | Offline unit tests + `--no-project` CI green |
-| **2** | **M2** Stage 0 context pack & prefix alignment | `context_pack.py`, `git_context.py`, `prompts.py` | Cut `standard` `p50` `130s -> <= 95s` | `compare --baseline-receipt benchmarks/v1-ablation-receipt.json` (`F1 >= 74%`, `P >= 90%`) |
-| **3** | **M3** Stage 2.5 pre-filter & clean fast-path | `verify.py`, `prompts.py`, `pipeline.py` | Halve judge drops (`161 -> <= 70`); clean `p50 <= 45s` | Clean-control FPR stays `<= 0–5%`; `R >= 61%` |
-| **4** | **M4** Round 2+ delta-first & convergence | `pipeline.py`, `prompts.py` | Cut Round 2+ wall `>= 50%` (`<= 60s`) | Zero dropped valid regressions on multi-round tests |
-| **5** | **M5** Asymmetric profiles & shared OpenShell | `compare.py`, `sandbox.py`, `pipeline.py` | `standard` `p50 <= 75s`; zero local GPU `124` timeouts | OpenShell single-archive `custody_verified` tests pass |
-| **6** | **M6–M8** Path-scoped contracts, `contract_ref`, charter pre-gate | `policy.py`, `verify.py`, `pipeline.py`, `configuration.md` | Catch contract drift automatically; fast out-of-scope exits | Expand `benchmarks/corpus.json` with contract-drift cases |
-| **7** | **M9–M10** SQLite FTS5 repo index & isolated provenance lane | `queue_store.py`, `repo_index.py`, `prompts.py` | Surface sibling-PR & stale-evidence issues | Blind code-review isolation invariant tests (`pr_body` absent) |
-| **8** | **M11–M12** Thread replies, risk escalation, verification plans | `github_app.py`, `coordinator.py`, `github_publisher.py` | Interactive refinement + actionable post-merge plans | Offline webhook/thread simulation tests + anti-sycophancy checks |
+| Order | Milestone | Release PRD | Primary Files | Latency / Value Target | Promotion Gate |
+| :---: | --- | --- | --- | --- | --- |
+| **0** | **M0** App hardening, crash recovery & interrupt safety | `v0.2-hardening` | `coordinator.py`, `queue_store.py`, `github_client.py`, `github_publisher.py`, `cli.py`, `compare.py` | OpenShell on all PRs; zero stuck jobs/Check Runs; safe Ctrl-C teardown | Offline coordinator/recovery/host-refusal suite green |
+| **1** | **M1** Stage telemetry & `profile` CLI | `v2.0-latency` | `models.py`, `harnesses.py`, `profile.py`, `cli.py` | Full per-turn/token/cache visibility | Offline unit tests + `--no-project` CI green |
+| **2** | **M2** Stage 0 context pack & prefix alignment | `v2.0-latency` | `context_pack.py`, `git_context.py`, `prompts.py` | Cut `standard` `p50` `130s -> <= 95s`; canonical judge ordering | `compare --baseline-receipt benchmarks/v1-ablation-receipt.json` (`F1 >= 74%`, `P >= 90%`) |
+| **3** | **M3** Stage 2.5 pre-filter & clean fast-path | `v2.0-latency` | `verify.py`, `prompts.py`, `pipeline.py` | Halve judge drops (`161 -> <= 70`); clean `p50 <= 45s` | Clean-control FPR stays `<= 0–5%`; `R >= 61%` |
+| **4** | **M4** Round 2+ delta-first & convergence | `v2.0-latency` | `pipeline.py`, `prompts.py` | Cut Round 2+ wall `>= 50%` (`<= 60s`) | Zero dropped valid regressions on multi-round tests |
+| **5** | **M5** Asymmetric profiles & shared OpenShell | `v2.0-latency` | `compare.py`, `sandbox.py`, `pipeline.py` | `standard` `p50 <= 75s`; zero local GPU `124` timeouts; stage-group barrier | OpenShell single-archive `custody_verified` tests pass |
+| **6** | **M5b** In-session host-delegated mode (`--harness host`) | `v2.1-host-mode` | `host_harness.py`, `pipeline.py`, `prompts.py`, `validate.py`, `render.py`, `.agents/`, `.claude/` | No-CLI cloud-session support after `M0`/`M2`/`M5` shared barrier *(or standalone after `M0`)* | Fake-host loop tests (`light`/`standard`/`deep`/mixed) + live session smoke |
+| **7** | **M6–M8** Path-scoped contracts, `contract_ref`, charter pre-gate | `v2.2-contracts` | `policy.py`, `verify.py`, `pipeline.py`, `configuration.md` | Catch contract drift automatically; fast out-of-scope exits | Expand `benchmarks/corpus.json` with contract-drift cases |
+| **8** | **M9–M10** SQLite FTS5 repo index & isolated provenance lane | `v2.3-memory-refinement` | `queue_store.py`, `repo_index.py`, `prompts.py` | Surface sibling-PR & stale-evidence issues | Blind code-review isolation invariant tests (`pr_body` absent) |
+| **9** | **M11–M12** Thread replies, risk escalation, verification plans | `v2.3-memory-refinement` | `github_app.py`, `coordinator.py`, `github_publisher.py` | Interactive refinement + actionable post-merge plans | Offline webhook/thread simulation tests + anti-sycophancy checks |
 
 ### Standard Verification Checklist for Every Future PR
 
