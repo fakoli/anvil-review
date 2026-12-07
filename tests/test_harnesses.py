@@ -929,6 +929,30 @@ def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> Non
     assert x_unhashable.telemetry.input_tokens == 10
     assert x_unhashable.telemetry.tool_call_count == 0
 
+    # Codex JSONL events without an agent_message fail closed (stdout == "") while preserving telemetry
+    x_no_agent_msg = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "t-no-msg"}),
+                    json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "git status"}}),
+                    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 25, "output_tokens": 0}}),
+                ]
+            ),
+            "",
+        ),
+    )
+    assert x_no_agent_msg.exit_code == 0
+    assert x_no_agent_msg.stdout == ""
+    assert x_no_agent_msg.telemetry is not None
+    assert x_no_agent_msg.telemetry.input_tokens == 25
+    assert x_no_agent_msg.telemetry.tool_call_count == 1
+    assert x_no_agent_msg.telemetry.turn_count == 1
+
     # Unhashable non-string JSON fields (list/dict) in Agy events must not raise TypeError
     # across either _extract_resolved_model or _extract_telemetry, and _uses_json_output gates stream-json.
     agy = AgyHarness()

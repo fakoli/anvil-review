@@ -266,7 +266,7 @@ Zero-LLM deterministic validation. Pass one or more targets; exits `0` only when
 
 ### `anvil-review profile`
 
-Zero-LLM profiling of critical-path latency, Stage 2 straggler skew, token/cache counts, sandbox setup/teardown overhead, and judge drop ratio from rendered Case Files or evaluation receipts.
+Zero-LLM profiling of critical-path latency, Stage 2 straggler skew, token/cache counts, sandbox setup/teardown overhead, and judge drop ratio from rendered Case Files or evaluation receipts. For Case Files, `stage_2_max_s`, `critical_path_s`, and `stage_2_failed` account for all persisted Stage 2 specialists (including failed/timed-out runs), while `stage_2_min_s`, `stage_2_straggler`, and `stage_2_barrier_skew_s` measure completed (`exit_code == 0`) specialists only; pre-M1 artifacts without structured `telemetry` fall back to Stage artifact character lengths for `prompt_chars`/`output_chars` when present.
 
 | Flag | Default | Description |
 | --- | --- | --- |

@@ -539,6 +539,91 @@ def test_profile_case_dir_lock_free_readonly_and_sandbox_timings(
     assert vj_receipt["sandbox_setup_s"] == 0.4
     assert vj_receipt["sandbox_teardown_s"] == 0.2
 
+    # Codex JSONL exit-0 without an agent_message fails closed -> degraded round in run_review_pipeline
+    class _CodexNoAgentMessageExecutor(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="local")
+
+        def execute(
+            self,
+            cmd: list[str],
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_s: int = 300,
+            head_sha: str = "HEAD",
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            del cwd, stdin_text, env, timeout_s, head_sha, cancel_token
+            if "--json" in cmd:
+                out = "\n".join(
+                    [
+                        json.dumps({"type": "thread.started", "thread_id": "t-degraded"}),
+                        json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "git status"}}),
+                        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 30, "output_tokens": 0}}),
+                    ]
+                )
+            else:
+                out = json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "recommendation": "Approve",
+                        "summary_markdown": "Clean.",
+                        "findings": [],
+                        "dropped_findings": [],
+                    }
+                )
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name="sb-codex",
+                exit_code=0,
+                stdout=out,
+                stderr="",
+                duration_s=0.3,
+                custody_verified=True,
+                teardown_status="deleted",
+            )
+
+        def cancel(self) -> None:
+            return None
+
+    from anvil_review.harnesses import CodexHarness
+
+    class _StubCodexHarness(CodexHarness):
+        def build_command(self, **kwargs: Any) -> list[str]:
+            del kwargs
+            return ["codex", "exec", "--json", "-"]
+
+    codex_degraded_out = tmp_path / "case-codex-degraded"
+    degraded_res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=codex_degraded_out,
+        harness_name="mock",
+        model="mock-v1",
+        stage_harnesses={"correctness_invariants": "codex"},
+        harness_models={"codex": "gpt-5.4"},
+        tier="light",
+        executor=_CodexNoAgentMessageExecutor(),
+        harness_instances={
+            "codex": _StubCodexHarness(),
+            "mock": _SimpleHarness(),
+        },
+        max_workers=1,
+    )
+    assert degraded_res["status"] == "degraded"
+    assert "correctness_invariants" in str(degraded_res["status_reason"])
+    prof_degraded = profile_case_dir(codex_degraded_out)
+    ci_row = next(
+        row for row in prof_degraded["stages"] if row["stage"] == "correctness_invariants"
+    )
+    degraded_tel = ci_row["telemetry"]
+    assert degraded_tel["input_tokens"] == 30
+    assert degraded_tel["tool_call_count"] == 1
+    assert degraded_tel["output_chars"] == 0
+
 
 def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
     tmp_path: Path,

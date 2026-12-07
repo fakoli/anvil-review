@@ -265,7 +265,6 @@ _CODEX_EVENT_TYPES: frozenset[str] = frozenset(
         "item.started",
         "item.updated",
         "item.completed",
-        "result",
         "error",
     }
 )
@@ -1039,8 +1038,12 @@ class CodexHarness(ReviewHarness):
 
     def _extract_stdout(self, stdout: str) -> str:
         last_agent_message: str | None = None
+        saw_codex_event = False
         for obj in _iter_json_objects(stdout):
-            if obj.get("type") == "item.completed":
+            ev_type = obj.get("type")
+            if isinstance(ev_type, str) and ev_type in _CODEX_EVENT_TYPES:
+                saw_codex_event = True
+            if ev_type == "item.completed":
                 item = obj.get("item")
                 if isinstance(item, Mapping) and item.get("type") == "agent_message":
                     text = item.get("text")
@@ -1048,6 +1051,8 @@ class CodexHarness(ReviewHarness):
                         last_agent_message = text.strip()
         if last_agent_message is not None:
             return last_agent_message
+        if saw_codex_event:
+            return ""
         return stdout.strip()
 
     def _extract_telemetry(
@@ -1105,19 +1110,6 @@ class CodexHarness(ReviewHarness):
                     "tool_call",
                 }:
                     tool_calls += 1
-            elif ev_type == "result":
-                usage = obj.get("usage")
-                if isinstance(usage, Mapping):
-                    ui, uc, uo = _extract_usage_tokens(usage)
-                    if ui is not None:
-                        total_in += ui
-                        saw_in = True
-                    if uc is not None:
-                        total_cached += uc
-                        saw_cached = True
-                    if uo is not None:
-                        total_out += uo
-                        saw_out = True
 
         if not saw_events:
             return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
