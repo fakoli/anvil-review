@@ -27,7 +27,7 @@ Use this workflow to compare candidate models/harnesses against an established b
 ## 3. Configure Candidates Safely
 
 - **Cloud baselines / challengers:** Parallel Stage 2 execution (`max_workers=4`, `timeout=600`) keeps `standard` runs under target latency.
-- **Local inference endpoints (for example `pi` / `anvil/llm.primary`):** Serialize Stage 2 workers (`max_workers=1`, `timeout=900`) and test moderate/high thinking before `max` so 3 parallel streams do not exhaust GPU KV cache and time out at `exit_code=124`.
+- **Local inference endpoints (for example `pi` / `anvil/llm.primary`):** Confirm the target model's intended reasoning effort (for example `effort=max` when evaluating maximum reasoning quality on local `deepseek-4.1` routes) and **always serialize Stage 2 workers (`max_workers=1`, `timeout=900`–`1200`)** so 3 parallel streams do not exhaust local GPU KV cache and trigger `exit_code=124` timeouts (`degraded` rounds).
 - **Cross-family adjudication:** When passing `--adjudicate`, `--judge-harness` and `--judge-model` must come from a different provider family than **every** evaluated candidate (`codex` cannot adjudicate a matrix that also evaluates a `codex` candidate unless overridden per run).
 
 ## 4. Execute the Comparison
@@ -50,6 +50,18 @@ Frozen Opus 5.5 baseline matrix example (avoids re-running Claude Opus 5.5):
 PYTHONPATH=src python3 -m anvil_review compare \
   --manifest benchmarks/corpus.json \
   --matrix benchmarks/opus-baseline-matrix.example.toml \
+  --out-dir ./compare-vs-opus \
+  --strict \
+  --json
+```
+
+Direct CLI single-challenger vs frozen Opus 5.5 receipt:
+```bash
+PYTHONPATH=src python3 -m anvil_review compare \
+  --manifest benchmarks/corpus.json \
+  --baseline-receipt benchmarks/v1-ablation-receipt.json \
+  --baseline claude-opus-5-5-medium \
+  --candidate name=pi-local,harness=pi,model=anvil/llm.primary,effort=max,max_workers=1,timeout=1200 \
   --out-dir ./compare-vs-opus \
   --strict \
   --json
