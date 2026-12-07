@@ -34,3 +34,5 @@ jobs:
         run: pytest -q
       - name: CLI smoke test
         run: anvil-review --help
+      - name: Validate committed benchmark receipt
+        run: anvil-review validate --manifest benchmarks/corpus.json --eval-receipt benchmarks/v1-ablation-receipt.json
