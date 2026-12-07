@@ -38,8 +38,18 @@ from .harnesses import (
     validate_model_name,
     validate_stage_value_map,
 )
+from .host_harness import (
+    HostHarness,
+    HostPendingTask,
+    HostProtocolError,
+    HostSession,
+    HostSessionBinding,
+    compute_stage_prompt_sha256,
+    resolve_host_dir,
+)
 from .models import (
     CaseRecord,
+    HarnessResult,
     REVIEW_TIERS,
     ReviewSummary,
     RoundRecord,
@@ -719,6 +729,8 @@ def _should_pass_sandbox_executor(
     explicit_executor_given: bool,
     sandbox_backend: str,
 ) -> bool:
+    if isinstance(harness, HostHarness) or getattr(harness, "name", None) == "host":
+        return False
     if not isinstance(harness, MockHarness):
         return True
     return (
@@ -827,6 +839,11 @@ def _run_stage(
     sandbox_workspace_dir: str = "/sandbox/workspace",
 ) -> tuple[str, StageArtifact, str, str, str | None]:
     stage_prompt_chars = len(user_prompt) + len(sys_prompt)
+    prompt_sha256 = compute_stage_prompt_sha256(
+        system_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        json_schema=json_schema,
+    )
     if _is_cancelled(cancel_event):
         err_text = f"Stage {stage} cancelled before start."
         artifact = StageArtifact(
@@ -840,6 +857,7 @@ def _run_stage(
             resolved_model=model,
             effort=effort,
             telemetry=StageTelemetry(prompt_chars=stage_prompt_chars, output_chars=0),
+            prompt_sha256=prompt_sha256,
         )
         return stage, artifact, "", f"> Stage cancelled before start.\n", err_text
 
@@ -848,6 +866,8 @@ def _run_stage(
         if sandbox_backend == "openshell" and isinstance(harness, CodexHarness):
             run_kwargs["container_cwd"] = sandbox_workspace_dir
             run_kwargs["skip_git_repo_check"] = True
+        if isinstance(harness, HostHarness):
+            run_kwargs["stage"] = stage
         res = harness.run(
             prompt=user_prompt,
             system_prompt=sys_prompt,
@@ -859,7 +879,7 @@ def _run_stage(
             executor=cmd_executor,
             **run_kwargs,
         )
-    except SandboxError:
+    except (SandboxError, HostProtocolError):
         raise
     except (HarnessError, OSError, RuntimeError, ValueError) as exc:
         err_text = str(exc) or type(exc).__name__
@@ -875,6 +895,7 @@ def _run_stage(
             resolved_model=model,
             effort=effort,
             telemetry=StageTelemetry(prompt_chars=stage_prompt_chars, output_chars=0),
+            prompt_sha256=prompt_sha256,
         )
         return stage, artifact, "", body, err_text
 
@@ -914,6 +935,7 @@ def _run_stage(
         resolved_model=res.resolved_model,
         effort=effort,
         telemetry=telemetry,
+        prompt_sha256=prompt_sha256,
     )
     return stage, artifact, raw_stdout, body, error_msg
 
@@ -1249,7 +1271,9 @@ def _build_sandbox_receipt_summary(
     error: str | None = None,
     cleanup_failed: bool = False,
     session_receipt: SandboxReceipt | None = None,
-) -> dict[str, Any]:
+    execution_mode: str = "cli",
+    host_attested_stages: Sequence[str] = (),
+) -> tuple[dict[str, Any], bool]:
     ordered_stages = {k: stage_receipts[k] for k in sorted(stage_receipts)}
     receipt_list = list(ordered_stages.values())
     all_custody = (
@@ -1263,17 +1287,33 @@ def _build_sandbox_receipt_summary(
         all_custody = all_custody and bool(session_receipt.custody_verified)
     if cleanup_failed:
         all_custody = False
-    teardown_status = _aggregate_teardown_status(
-        receipt_list, error=error, cleanup_failed=cleanup_failed
-    )
-    if (
-        not receipt_list
-        and session_receipt is not None
-        and not error
-        and not cleanup_failed
-        and session_receipt.teardown_status
-    ):
-        teardown_status = session_receipt.teardown_status
+    cli_custody_ok = all_custody and error is None
+
+    host_stages_sorted = sorted(host_attested_stages)
+    if execution_mode == "host":
+        teardown_status = "failed" if (error or cleanup_failed) else "host_attested"
+        custody_verified = False
+    elif execution_mode == "mixed":
+        if receipt_list:
+            teardown_status = _aggregate_teardown_status(
+                receipt_list, error=error, cleanup_failed=cleanup_failed
+            )
+        else:
+            teardown_status = "failed" if (error or cleanup_failed) else "host_attested"
+        custody_verified = False
+    else:
+        teardown_status = _aggregate_teardown_status(
+            receipt_list, error=error, cleanup_failed=cleanup_failed
+        )
+        if (
+            not receipt_list
+            and session_receipt is not None
+            and not error
+            and not cleanup_failed
+            and session_receipt.teardown_status
+        ):
+            teardown_status = session_receipt.teardown_status
+        custody_verified = cli_custody_ok
 
     sandboxes = list(
         dict.fromkeys(r["sandbox_name"] for r in receipt_list if r.get("sandbox_name"))
@@ -1284,11 +1324,13 @@ def _build_sandbox_receipt_summary(
 
     summary: dict[str, Any] = {
         "backend": backend,
-        "custody_verified": all_custody and error is None,
+        "custody_verified": custody_verified,
         "teardown_status": teardown_status,
         "sandboxes": sandboxes,
         "stages": ordered_stages,
     }
+    if host_stages_sorted:
+        summary["host_attested_stages"] = host_stages_sorted
     if session_receipt is not None and session_receipt.sandbox_name is not None:
         summary["shared_sandbox"] = True
         summary["sandbox_setup_s"] = session_receipt.sandbox_setup_s
@@ -1297,7 +1339,175 @@ def _build_sandbox_receipt_summary(
             summary["staged_archive_sha256"] = session_receipt.staged_archive_sha256
     if error:
         summary["error"] = error
-    return summary
+    return summary, cli_custody_ok
+
+
+def _artifact_from_harness_result(
+    stage: str,
+    res: HarnessResult,
+    *,
+    effort: str | None,
+    prompt_chars: int,
+    prompt_sha256: str,
+) -> StageArtifact:
+    telemetry = res.telemetry
+    if telemetry is None:
+        telemetry = StageTelemetry(
+            prompt_chars=prompt_chars,
+            output_chars=len((res.stdout or "").strip()),
+        )
+    elif not (res.stdout or "").strip():
+        telemetry = replace(telemetry, output_chars=0)
+    return StageArtifact(
+        stage=stage,
+        harness=res.harness,
+        model=res.model,
+        exit_code=res.exit_code,
+        duration_s=res.duration_s,
+        report_relpath="",
+        stderr=res.stderr,
+        resolved_model=res.resolved_model,
+        effort=effort,
+        telemetry=telemetry,
+        prompt_sha256=prompt_sha256,
+    )
+
+
+def _execute_stage_group_with_host(
+    stages: Sequence[StageSpec],
+    *,
+    host_session: HostSession | None,
+    receipts_out: dict[str, dict[str, Any]],
+    receipts_lock: threading.Lock,
+    repo_path: Path,
+    case_path: Path,
+    round_number: int,
+    timeout_s: int,
+    max_workers: int,
+    cancel_event: Any,
+    on_cancel: Callable[[], None] | None,
+    sandbox_backend: str,
+    sandbox_workspace_dir: str,
+    stage_artifacts: dict[str, StageArtifact],
+    notes: list[str],
+    save_outputs: bool,
+    stage_label_prefix: str,
+) -> tuple[StageGroupResult, list[HostPendingTask], list[str], bool]:
+    """Execute a stage group, checking host cache/answers and pausing if host tasks are pending."""
+    if host_session is None:
+        group = run_stage_group(
+            stages,
+            repo_path=repo_path,
+            case_path=case_path,
+            round_number=round_number,
+            timeout_s=timeout_s,
+            max_workers=max_workers,
+            cancel_event=cancel_event,
+            on_cancel=on_cancel,
+            sandbox_backend=sandbox_backend,
+            sandbox_workspace_dir=sandbox_workspace_dir,
+            stage_artifacts=stage_artifacts,
+            notes=notes,
+            save_outputs=save_outputs,
+            stage_label_prefix=stage_label_prefix,
+        )
+        return group, [], [], False
+
+    tree_ok, _, _ = host_session.check_tree_unchanged()
+    if not tree_ok:
+        return StageGroupResult(), [], [], True
+
+    combined = StageGroupResult()
+    pending_tasks: list[HostPendingTask] = []
+    stale_stages: list[str] = []
+    uncached_cli: list[tuple[StageSpec, Any]] = []
+
+    for spec in stages:
+        resolution = host_session.resolve_stage(
+            stage=spec.stage,
+            harness_name=spec.harness.name,
+            model=spec.model,
+            effort=spec.effort,
+            system_prompt=spec.system_prompt,
+            user_prompt=spec.user_prompt,
+            json_schema=spec.json_schema,
+        )
+        if resolution.status in {"cached", "ready"} and resolution.result is not None:
+            if resolution.sandbox_receipt is not None:
+                with receipts_lock:
+                    receipts_out[spec.stage] = dict(resolution.sandbox_receipt)
+            art = _artifact_from_harness_result(
+                spec.stage,
+                resolution.result,
+                effort=spec.effort,
+                prompt_chars=len(spec.user_prompt) + len(spec.system_prompt),
+                prompt_sha256=resolution.key.prompt_sha256,
+            )
+            body = resolution.result.stdout
+            combined.artifacts[spec.stage] = art
+            combined.raw_outputs[spec.stage] = body
+            combined.bodies[spec.stage] = body
+            combined.outputs[spec.stage] = body
+        elif spec.harness.name == "host" and resolution.pending_task is not None:
+            pending_tasks.append(resolution.pending_task)
+            if resolution.status == "stale":
+                stale_stages.append(spec.stage)
+        else:
+            uncached_cli.append((spec, resolution.key))
+
+    if uncached_cli:
+        cli_group = run_stage_group(
+            [spec for spec, _ in uncached_cli],
+            repo_path=repo_path,
+            case_path=case_path,
+            round_number=round_number,
+            timeout_s=timeout_s,
+            max_workers=max_workers,
+            cancel_event=cancel_event,
+            on_cancel=on_cancel,
+            sandbox_backend=sandbox_backend,
+            sandbox_workspace_dir=sandbox_workspace_dir,
+            stage_artifacts=stage_artifacts,
+            notes=notes,
+            save_outputs=False,
+            stage_label_prefix=stage_label_prefix,
+        )
+        combined.cancelled = cli_group.cancelled
+        combined.artifacts.update(cli_group.artifacts)
+        combined.raw_outputs.update(cli_group.raw_outputs)
+        combined.bodies.update(cli_group.bodies)
+        combined.outputs.update(cli_group.outputs)
+        combined.errors.update(cli_group.errors)
+        combined.failed_stages.extend(cli_group.failed_stages)
+
+        for spec, key in uncached_cli:
+            art = cli_group.artifacts.get(spec.stage)
+            raw = cli_group.raw_outputs.get(spec.stage, "")
+            err = cli_group.errors.get(spec.stage)
+            if art is not None and err is None and art.exit_code == 0 and raw.strip():
+                with receipts_lock:
+                    stage_rec = (
+                        dict(receipts_out[spec.stage])
+                        if spec.stage in receipts_out
+                        else None
+                    )
+                host_session.save_cached_result(
+                    key,
+                    HarnessResult(
+                        harness=art.harness,
+                        model=art.model,
+                        command=[art.harness],
+                        exit_code=art.exit_code,
+                        stdout=raw,
+                        stderr=art.stderr,
+                        duration_s=art.duration_s,
+                        resolved_model=art.resolved_model,
+                        telemetry=art.telemetry,
+                    ),
+                    sandbox_receipt=stage_rec,
+                )
+
+    return combined, pending_tasks, stale_stages, False
 
 
 def run_review_pipeline(
@@ -1334,6 +1544,8 @@ def run_review_pipeline(
     include_language_hints: bool = True,
     pr_body: str | None = None,
     strict_specialists: bool = False,
+    host_dir: str | Path | None = None,
+    trust: str = "trusted",
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
     normalized_tier = tier.strip().lower()
@@ -1341,9 +1553,20 @@ def run_review_pipeline(
         valid = ", ".join(REVIEW_TIERS)
         raise ValueError(f"Unsupported review tier {tier!r}; expected one of: {valid}")
 
+    normalized_trust = trust.strip().lower()
+    if normalized_trust not in {"trusted", "untrusted"}:
+        raise ValueError(
+            f"Unsupported trust level {trust!r}; expected 'trusted' or 'untrusted'"
+        )
+
     repo_path = Path(repo).resolve()
     case_path = Path(out_dir).resolve()
-    overrides = dict(stage_harnesses or {})
+    raw_harness = harness_name.strip()
+    norm_harness = "host" if raw_harness.lower() == "host" else raw_harness
+    overrides = {
+        k: ("host" if v.strip().lower() == "host" else v)
+        for k, v in (stage_harnesses or {}).items()
+    }
     instances = dict(harness_instances or {})
     validated_model = validate_model_name(model)
     validated_effort = validate_effort_name(effort)
@@ -1368,6 +1591,26 @@ def run_review_pipeline(
         effective_sandbox_backend = cfg.backend
         active_executor = create_executor(cfg)
 
+    has_host_harness = (norm_harness == "host") or any(
+        v == "host" for v in overrides.values()
+    )
+    validated_host_dir: Path | None = None
+    if has_host_harness:
+        if normalized_trust != "trusted":
+            raise ValueError(
+                "Host-delegated reviews require trusted inputs and cannot run with --trust untrusted"
+            )
+        if effective_sandbox_backend == "openshell":
+            raise ValueError(
+                "Host-delegated reviews cannot be combined with --sandbox-backend openshell"
+            )
+        validated_host_dir = resolve_host_dir(
+            repo=repo_path,
+            out_dir=case_path,
+            host_dir=host_dir,
+        )
+
+    case_exists_on_disk = (case_path / "case.json").is_file()
     case: CaseRecord = load_or_create_case(
         case_path, repo=str(repo_path), base_ref=base_ref, title=title
     )
@@ -1459,13 +1702,18 @@ def run_review_pipeline(
     status_reason = ""
     sandbox_error: str | None = None
     cleanup_failed = False
+    execution_mode = "cli"
+    host_session: HostSession | None = None
+    deferred_stage_bodies: dict[str, str] = {}
 
     if resolved_tier == "skip":
         status = "skipped"
         status_reason = skip_reason
         summary = ReviewSummary(recommendation="Comment")
-        sandbox_receipt_summary = _build_sandbox_receipt_summary(
-            effective_sandbox_backend, stage_receipts
+        sandbox_receipt_summary, _ = _build_sandbox_receipt_summary(
+            effective_sandbox_backend,
+            stage_receipts,
+            execution_mode="cli",
         )
     else:
         effective_run_explorer = (
@@ -1481,9 +1729,14 @@ def run_review_pipeline(
             + list(active_specialists)
             + ["verifier_judge"]
         )
+        planned_stage_harnesses = {
+            st: overrides.get(st, norm_harness) for st in planned_stages
+        }
+        round_uses_host = any(h == "host" for h in planned_stage_harnesses.values())
+
         validate_explicit_stage_models(
             planned_stages,
-            default_harness=harness_name,
+            default_harness=norm_harness,
             stage_harnesses=overrides,
             model=validated_model,
             harness_models=clean_harness_models,
@@ -1495,7 +1748,7 @@ def run_review_pipeline(
             max_workers=max_workers,
             concurrency_preset=resolved_preset,
             stages=active_specialists,
-            default_harness=harness_name,
+            default_harness=norm_harness,
             stage_harnesses=overrides,
             model=validated_model,
             harness_models=clean_harness_models,
@@ -1504,6 +1757,57 @@ def run_review_pipeline(
         )
         if concurrency_warning and len(active_specialists) > 2:
             notes.append(concurrency_warning)
+
+        if round_uses_host:
+            assert validated_host_dir is not None
+            planned_stage_models = {
+                st: resolve_stage_model(
+                    st,
+                    planned_stage_harnesses[st],
+                    default_harness=norm_harness,
+                    model=validated_model,
+                    harness_models=clean_harness_models,
+                    stage_models=clean_stage_models,
+                )
+                for st in planned_stages
+            }
+            planned_stage_efforts = {
+                st: resolve_stage_effort(
+                    st,
+                    effort=validated_effort,
+                    stage_efforts=clean_stage_efforts,
+                )
+                for st in planned_stages
+            }
+            host_binding = HostSessionBinding(
+                repo=str(repo_path),
+                out_dir=str(case_path),
+                base_ref=base_ref,
+                head_ref=head_ref,
+                base_sha=diff_ctx.base_sha,
+                head_sha=diff_ctx.head_sha,
+                round_number=round_number,
+                tier=resolved_tier,
+                planned_stages=tuple(planned_stages),
+                stage_harnesses=planned_stage_harnesses,
+                stage_models=planned_stage_models,
+                stage_efforts=planned_stage_efforts,
+                merge_base_sha=diff_ctx.merge_base_sha,
+                prior_head_sha=effective_prior_head,
+                case_id=case.case_id if case_exists_on_disk else None,
+            )
+            host_session = HostSession(
+                host_dir=validated_host_dir,
+                repo=repo_path,
+                out_dir=case_path,
+                binding=host_binding,
+            )
+            host_session.initialize()
+            existing_host = instances.get("host")
+            if existing_host is None:
+                instances["host"] = HostHarness(session=host_session)
+            elif isinstance(existing_host, HostHarness) and existing_host.session is None:
+                existing_host.session = host_session
 
         explicit_exec = executor is not None
         sandbox_workspace_dir = (
@@ -1516,6 +1820,45 @@ def run_review_pipeline(
         cancel_forwarded = False
         cancel_lock = threading.Lock()
         session_cleanup_receipt: SandboxReceipt | None = None
+
+        def _record_or_defer_stage(stage: str, art: StageArtifact, body: str) -> None:
+            if host_session is None:
+                _save_stage(case_path, round_number, stage, art, body, stage_artifacts)
+            else:
+                stage_artifacts[stage] = art
+                deferred_stage_bodies[stage] = body
+
+        def _make_awaiting_host_payload(
+            *,
+            stage_group: str,
+            pending_tasks: Sequence[HostPendingTask],
+            stale_stages: Sequence[str],
+            completed_stages: Sequence[str],
+        ) -> dict[str, object]:
+            assert host_session is not None
+            return {
+                "ok": False,
+                "status": "awaiting_host",
+                "round_status": "awaiting_host",
+                "exit_code": 3,
+                "case_id": case.case_id,
+                "round_number": round_number,
+                "repo": str(repo_path),
+                "out_dir": str(case_path),
+                "host_dir": str(host_session.host_dir),
+                "head_sha": diff_ctx.head_sha,
+                "base_sha": diff_ctx.base_sha,
+                "merge_base_sha": diff_ctx.merge_base_sha,
+                "tier": resolved_tier,
+                "resolved_tier": resolved_tier,
+                "review_tier": normalized_tier,
+                "stage_group": stage_group,
+                "pending_stages": [t.stage for t in pending_tasks],
+                "stale_stages": list(stale_stages),
+                "pending_tasks": [t.to_dict() for t in pending_tasks],
+                "completed_stages": sorted(completed_stages),
+                "tree_snapshot": host_session.expected_tree_snapshot,
+            }
 
         def _trigger_executor_cancel(*, mark_cleanup_failed: bool = True) -> None:
             nonlocal cancel_forwarded, cleanup_failed
@@ -1540,7 +1883,7 @@ def run_review_pipeline(
             prefilter_summary: PreFilterResult | str | None = None,
             clean_pr_fast_path: bool = False,
         ) -> StageSpec:
-            h = _resolve_stage_harness(stage, harness_name, overrides, instances)
+            h = _resolve_stage_harness(stage, norm_harness, overrides, instances)
             used_harnesses[stage] = h.name
             sys_prompt, user_prompt = build_stage_prompt(
                 stage,
@@ -1588,7 +1931,7 @@ def run_review_pipeline(
             st_model = resolve_stage_model(
                 stage,
                 h.name,
-                default_harness=harness_name,
+                default_harness=norm_harness,
                 model=validated_model,
                 harness_models=clean_harness_models,
                 stage_models=clean_stage_models,
@@ -1622,7 +1965,7 @@ def run_review_pipeline(
                 if isinstance(active_executor, OpenShellExecutor):
                     uses_active_executor = any(
                         _should_pass_sandbox_executor(
-                            _resolve_stage_harness(st, harness_name, overrides, instances),
+                            _resolve_stage_harness(st, norm_harness, overrides, instances),
                             explicit_executor_given=explicit_exec,
                             sandbox_backend=effective_sandbox_backend,
                         )
@@ -1665,32 +2008,40 @@ def run_review_pipeline(
                     "explorer",
                     prior_explorer_text=prior_explorer,
                 )
-                exp_group = run_stage_group(
-                    [exp_spec],
-                    repo_path=repo_path,
-                    case_path=case_path,
-                    round_number=round_number,
-                    timeout_s=timeout_s,
-                    max_workers=1,
-                    cancel_event=cancel_event,
-                    on_cancel=_trigger_executor_cancel,
-                    sandbox_backend=effective_sandbox_backend,
-                    sandbox_workspace_dir=sandbox_workspace_dir,
-                    stage_artifacts=stage_artifacts,
-                    notes=notes,
-                    save_outputs=False,
-                    stage_label_prefix="Stage 1",
+                exp_group, exp_pending, exp_stale, exp_tree_changed = (
+                    _execute_stage_group_with_host(
+                        [exp_spec],
+                        host_session=host_session,
+                        receipts_out=stage_receipts,
+                        receipts_lock=receipts_lock,
+                        repo_path=repo_path,
+                        case_path=case_path,
+                        round_number=round_number,
+                        timeout_s=timeout_s,
+                        max_workers=1,
+                        cancel_event=cancel_event,
+                        on_cancel=_trigger_executor_cancel,
+                        sandbox_backend=effective_sandbox_backend,
+                        sandbox_workspace_dir=sandbox_workspace_dir,
+                        stage_artifacts=stage_artifacts,
+                        notes=notes,
+                        save_outputs=False,
+                        stage_label_prefix="Stage 1",
+                    )
                 )
-                if exp_group.cancelled:
+                if exp_tree_changed:
+                    status = "failed"
+                    status_reason = "working tree changed during host-delegated review"
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+                elif exp_group.cancelled:
                     exp_art = exp_group.artifacts.get("explorer")
                     if exp_art is not None:
-                        _save_stage(
-                            case_path,
-                            round_number,
+                        _record_or_defer_stage(
                             "explorer",
                             exp_art,
                             "> Stage 1 explorer cancelled.\n",
-                            stage_artifacts,
                         )
                     status = "failed"
                     status_reason = (
@@ -1705,29 +2056,22 @@ def run_review_pipeline(
                     exp_art = exp_group.artifacts["explorer"]
                     status = "failed"
                     status_reason = exp_group.errors["explorer"]
-                    _save_stage(
-                        case_path,
-                        round_number,
-                        "explorer",
-                        exp_art,
-                        f"> {status_reason}\n",
-                        stage_artifacts,
-                    )
+                    _record_or_defer_stage("explorer", exp_art, f"> {status_reason}\n")
                     notes.append(status_reason)
                     summary = ReviewSummary(recommendation="Error")
                     exp_text = None
                     aborted = True
+                elif exp_pending:
+                    return _make_awaiting_host_payload(
+                        stage_group="stage_1_explorer",
+                        pending_tasks=exp_pending,
+                        stale_stages=exp_stale,
+                        completed_stages=list(stage_artifacts.keys()),
+                    )
                 else:
                     exp_art = exp_group.artifacts["explorer"]
                     exp_body = exp_group.bodies["explorer"]
-                    _save_stage(
-                        case_path,
-                        round_number,
-                        "explorer",
-                        exp_art,
-                        exp_body,
-                        stage_artifacts,
-                    )
+                    _record_or_defer_stage("explorer", exp_art, exp_body)
                     exp_text = exp_body
 
             # Stage 2: Parallel Blind Specialists
@@ -1745,32 +2089,55 @@ def run_review_pipeline(
                         _build_stage_spec(spec, explorer_dossier_text=exp_text)
                         for spec in active_specialists
                     ]
-                    spec_group = run_stage_group(
-                        spec_specs,
-                        repo_path=repo_path,
-                        case_path=case_path,
-                        round_number=round_number,
-                        timeout_s=timeout_s,
-                        max_workers=effective_max_workers,
-                        cancel_event=cancel_event,
-                        on_cancel=_trigger_executor_cancel,
-                        sandbox_backend=effective_sandbox_backend,
-                        sandbox_workspace_dir=sandbox_workspace_dir,
-                        stage_artifacts=stage_artifacts,
-                        notes=notes,
-                        save_outputs=True,
-                        stage_label_prefix="Stage 2 specialist",
+                    spec_group, spec_pending, spec_stale, spec_tree_changed = (
+                        _execute_stage_group_with_host(
+                            spec_specs,
+                            host_session=host_session,
+                            receipts_out=stage_receipts,
+                            receipts_lock=receipts_lock,
+                            repo_path=repo_path,
+                            case_path=case_path,
+                            round_number=round_number,
+                            timeout_s=timeout_s,
+                            max_workers=effective_max_workers,
+                            cancel_event=cancel_event,
+                            on_cancel=_trigger_executor_cancel,
+                            sandbox_backend=effective_sandbox_backend,
+                            sandbox_workspace_dir=sandbox_workspace_dir,
+                            stage_artifacts=stage_artifacts,
+                            notes=notes,
+                            save_outputs=(host_session is None),
+                            stage_label_prefix="Stage 2 specialist",
+                        )
                     )
                     failed_specialists = list(spec_group.failed_stages)
                     spec_outputs = dict(spec_group.outputs)
-                    if spec_group.cancelled or _is_cancelled(cancel_event):
+                    if spec_tree_changed:
+                        status = "failed"
+                        status_reason = "working tree changed during host-delegated review"
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+                    elif spec_group.cancelled or _is_cancelled(cancel_event):
                         _trigger_executor_cancel()
+                        if host_session is not None:
+                            for st_name, st_art in spec_group.artifacts.items():
+                                _record_or_defer_stage(
+                                    st_name, st_art, spec_group.bodies.get(st_name, "")
+                                )
                         status = "failed"
                         status_reason = "Review run cancelled during Stage 2 specialists."
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                         aborted = True
                     elif len(failed_specialists) == len(active_specialists):
+                        if host_session is not None:
+                            for st_name, st_art in spec_group.artifacts.items():
+                                _record_or_defer_stage(
+                                    st_name, st_art, spec_group.bodies.get(st_name, "")
+                                )
+                            for st_err in spec_group.errors.values():
+                                notes.append(st_err)
                         status = "failed"
                         status_reason = (
                             f"All Stage 2 specialists failed: {', '.join(failed_specialists)}"
@@ -1779,6 +2146,13 @@ def run_review_pipeline(
                         summary = ReviewSummary(recommendation="Error")
                         aborted = True
                     elif failed_specialists and strict_specialists:
+                        if host_session is not None:
+                            for st_name, st_art in spec_group.artifacts.items():
+                                _record_or_defer_stage(
+                                    st_name, st_art, spec_group.bodies.get(st_name, "")
+                                )
+                            for st_err in spec_group.errors.values():
+                                notes.append(st_err)
                         status = "failed"
                         status_reason = (
                             "Stage 2 specialist failure in strict mode: "
@@ -1787,6 +2161,23 @@ def run_review_pipeline(
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                         aborted = True
+                    elif spec_pending:
+                        completed_in_round = sorted(
+                            set(stage_artifacts.keys()) | set(spec_outputs.keys())
+                        )
+                        return _make_awaiting_host_payload(
+                            stage_group="stage_2_specialists",
+                            pending_tasks=spec_pending,
+                            stale_stages=spec_stale,
+                            completed_stages=completed_in_round,
+                        )
+                    elif host_session is not None:
+                        for st_name, st_art in spec_group.artifacts.items():
+                            _record_or_defer_stage(
+                                st_name, st_art, spec_group.bodies.get(st_name, "")
+                            )
+                        for st_err in spec_group.errors.values():
+                            notes.append(st_err)
 
             # Stage 3: Skeptical Verification Judge + Stage 4 Deterministic Verification
             if not aborted:
@@ -1839,33 +2230,40 @@ def run_review_pipeline(
                         prefilter_summary=stage3_prefilter_summary,
                         clean_pr_fast_path=clean_pr_fast_path,
                     )
-                    judge_group = run_stage_group(
-                        [judge_spec],
-                        repo_path=repo_path,
-                        case_path=case_path,
-                        round_number=round_number,
-                        timeout_s=timeout_s,
-                        max_workers=1,
-                        cancel_event=cancel_event,
-                        on_cancel=_trigger_executor_cancel,
-                        sandbox_backend=effective_sandbox_backend,
-                        sandbox_workspace_dir=sandbox_workspace_dir,
-                        stage_artifacts=stage_artifacts,
-                        notes=notes,
-                        save_outputs=False,
-                        stage_label_prefix="Stage 3",
+                    judge_group, judge_pending, judge_stale, judge_tree_changed = (
+                        _execute_stage_group_with_host(
+                            [judge_spec],
+                            host_session=host_session,
+                            receipts_out=stage_receipts,
+                            receipts_lock=receipts_lock,
+                            repo_path=repo_path,
+                            case_path=case_path,
+                            round_number=round_number,
+                            timeout_s=timeout_s,
+                            max_workers=1,
+                            cancel_event=cancel_event,
+                            on_cancel=_trigger_executor_cancel,
+                            sandbox_backend=effective_sandbox_backend,
+                            sandbox_workspace_dir=sandbox_workspace_dir,
+                            stage_artifacts=stage_artifacts,
+                            notes=notes,
+                            save_outputs=False,
+                            stage_label_prefix="Stage 3",
+                        )
                     )
-                    if judge_group.cancelled or _is_cancelled(cancel_event):
+                    if judge_tree_changed:
+                        status = "failed"
+                        status_reason = "working tree changed during host-delegated review"
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                    elif judge_group.cancelled or _is_cancelled(cancel_event):
                         _trigger_executor_cancel()
                         j_art = judge_group.artifacts.get("verifier_judge")
                         if j_art is not None:
-                            _save_stage(
-                                case_path,
-                                round_number,
+                            _record_or_defer_stage(
                                 "verifier_judge",
                                 j_art,
                                 "> Stage 3 verifier_judge cancelled.\n",
-                                stage_artifacts,
                             )
                         status = "failed"
                         status_reason = (
@@ -1878,83 +2276,79 @@ def run_review_pipeline(
                     elif "verifier_judge" in judge_group.errors:
                         j_art = judge_group.artifacts["verifier_judge"]
                         j_body = judge_group.bodies["verifier_judge"]
-                        _save_stage(
-                            case_path,
-                            round_number,
-                            "verifier_judge",
-                            j_art,
-                            j_body,
-                            stage_artifacts,
-                        )
+                        _record_or_defer_stage("verifier_judge", j_art, j_body)
                         status = "failed"
                         status_reason = judge_group.errors["verifier_judge"]
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
+                    elif judge_pending:
+                        return _make_awaiting_host_payload(
+                            stage_group="stage_3_verifier_judge",
+                            pending_tasks=judge_pending,
+                            stale_stages=judge_stale,
+                            completed_stages=list(stage_artifacts.keys()),
+                        )
                     else:
                         j_art = judge_group.artifacts["verifier_judge"]
                         j_raw = judge_group.raw_outputs["verifier_judge"]
-                        t_verify = time.monotonic()
-                        try:
-                            judge_verdict = parse_judge_verdict(j_raw)
-                            verification_report = verify_judge_verdict(
-                                judge_verdict,
-                                repo=repo_path,
-                                diff_ctx=diff_ctx,
-                                repo_policy=repo_policy,
-                                prior_findings=effective_prior_findings,
-                                prior_dropped_findings=prior_round_ctx.prior_dropped,
-                            )
-                        except JudgeParseError as exc:
-                            verify_s = round(time.monotonic() - t_verify, 3)
-                            fail_body = (
-                                f"> Stage 3 verifier_judge output failed JSON schema parsing: {exc}\n\n"
-                                f"```\n{j_raw}\n```\n"
-                            )
-                            _save_stage(
-                                case_path,
-                                round_number,
-                                "verifier_judge",
-                                j_art,
-                                fail_body,
-                                stage_artifacts,
-                            )
+                        post_tree_ok = True
+                        if host_session is not None:
+                            post_tree_ok, _, _ = host_session.check_tree_unchanged()
+                        if not post_tree_ok:
+                            _record_or_defer_stage("verifier_judge", j_art, j_raw)
                             status = "failed"
-                            status_reason = (
-                                f"Stage 3 verifier_judge output failed JSON parsing: {exc}"
-                            )
+                            status_reason = "working tree changed during host-delegated review"
                             notes.append(status_reason)
                             summary = ReviewSummary(recommendation="Error")
                         else:
-                            verify_s = round(time.monotonic() - t_verify, 3)
-                            if failed_specialists:
-                                status = "degraded"
-                                status_reason = (
-                                    f"Completed with partial Stage 2 specialist failure(s): "
-                                    f"{', '.join(failed_specialists)}"
+                            t_verify = time.monotonic()
+                            try:
+                                judge_verdict = parse_judge_verdict(j_raw)
+                                verification_report = verify_judge_verdict(
+                                    judge_verdict,
+                                    repo=repo_path,
+                                    diff_ctx=diff_ctx,
+                                    repo_policy=repo_policy,
+                                    prior_findings=effective_prior_findings,
+                                    prior_dropped_findings=prior_round_ctx.prior_dropped,
                                 )
-                                if verification_report.recommendation == "Approve":
-                                    downgrade_note = (
-                                        "Recommendation downgraded from 'Approve' to 'Comment' "
-                                        "because the review round completed in degraded state."
-                                    )
-                                    verification_report.recommendation = "Comment"
-                                    verification_report.notes.append(downgrade_note)
+                            except JudgeParseError as exc:
+                                verify_s = round(time.monotonic() - t_verify, 3)
+                                fail_body = (
+                                    f"> Stage 3 verifier_judge output failed JSON schema parsing: {exc}\n\n"
+                                    f"```\n{j_raw}\n```\n"
+                                )
+                                _record_or_defer_stage("verifier_judge", j_art, fail_body)
+                                status = "failed"
+                                status_reason = (
+                                    f"Stage 3 verifier_judge output failed JSON parsing: {exc}"
+                                )
+                                notes.append(status_reason)
+                                summary = ReviewSummary(recommendation="Error")
                             else:
-                                status = "completed"
-                                status_reason = ""
+                                verify_s = round(time.monotonic() - t_verify, 3)
+                                if failed_specialists:
+                                    status = "degraded"
+                                    status_reason = (
+                                        f"Completed with partial Stage 2 specialist failure(s): "
+                                        f"{', '.join(failed_specialists)}"
+                                    )
+                                    if verification_report.recommendation == "Approve":
+                                        downgrade_note = (
+                                            "Recommendation downgraded from 'Approve' to 'Comment' "
+                                            "because the review round completed in degraded state."
+                                        )
+                                        verification_report.recommendation = "Comment"
+                                        verification_report.notes.append(downgrade_note)
+                                else:
+                                    status = "completed"
+                                    status_reason = ""
 
-                            formatted_md = _format_verification_markdown(verification_report)
-                            _save_stage(
-                                case_path,
-                                round_number,
-                                "verifier_judge",
-                                j_art,
-                                formatted_md,
-                                stage_artifacts,
-                            )
-                            verification_report_dict = verification_report.to_dict()
-                            summary = _summary_from_verification_report(verification_report)
-                            notes.extend(verification_report.notes)
+                                formatted_md = _format_verification_markdown(verification_report)
+                                _record_or_defer_stage("verifier_judge", j_art, formatted_md)
+                                verification_report_dict = verification_report.to_dict()
+                                summary = _summary_from_verification_report(verification_report)
+                                notes.extend(verification_report.notes)
         except SandboxError as exc:
             _trigger_executor_cancel()
             sandbox_error = str(exc) or "Sandbox execution failed."
@@ -1993,14 +2387,36 @@ def run_review_pipeline(
             if status == "failed" and not (_is_cancelled(cancel_event) or unexpected_exc):
                 _trigger_executor_cancel(mark_cleanup_failed=cleanup_failed)
 
-        sandbox_receipt_summary = _build_sandbox_receipt_summary(
+        host_attested_list = sorted(
+            st for st, art in stage_artifacts.items() if art.harness == "host"
+        )
+        cli_stage_list = [
+            st for st, art in stage_artifacts.items() if art.harness != "host"
+        ]
+        if host_attested_list and cli_stage_list:
+            execution_mode = "mixed"
+        elif host_attested_list:
+            execution_mode = "host"
+        elif round_uses_host and status == "failed":
+            planned_host_count = sum(
+                1 for h in planned_stage_harnesses.values() if h == "host"
+            )
+            execution_mode = (
+                "host" if planned_host_count == len(planned_stages) else "mixed"
+            )
+        else:
+            execution_mode = "cli"
+
+        sandbox_receipt_summary, cli_custody_ok = _build_sandbox_receipt_summary(
             effective_sandbox_backend,
             stage_receipts,
             error=sandbox_error,
             cleanup_failed=cleanup_failed,
             session_receipt=session_cleanup_receipt,
+            execution_mode=execution_mode,
+            host_attested_stages=host_attested_list,
         )
-        if not sandbox_receipt_summary["custody_verified"]:
+        if not cli_custody_ok:
             notes.append("Sandbox custody verification failed or incomplete.")
             if status == "completed":
                 status = "degraded"
@@ -2017,16 +2433,26 @@ def run_review_pipeline(
                         verification_report.notes.append(downgrade_note)
                         verification_report_dict = verification_report.to_dict()
                         if "verifier_judge" in stage_artifacts:
-                            _save_stage(
-                                case_path,
-                                round_number,
+                            _record_or_defer_stage(
                                 "verifier_judge",
                                 stage_artifacts["verifier_judge"],
                                 _format_verification_markdown(verification_report),
-                                stage_artifacts,
                             )
                     elif verification_report_dict is not None:
                         verification_report_dict["recommendation"] = "Comment"
+
+        if host_session is not None:
+            for st_name in list(stage_artifacts):
+                art = stage_artifacts[st_name]
+                if not art.report_relpath and st_name in deferred_stage_bodies:
+                    _save_stage(
+                        case_path,
+                        round_number,
+                        st_name,
+                        art,
+                        deferred_stage_bodies[st_name],
+                        stage_artifacts,
+                    )
 
     used_models: dict[str, str] = {}
     used_efforts: dict[str, str] = {}
@@ -2052,7 +2478,7 @@ def run_review_pipeline(
         base_sha=diff_ctx.base_sha,
         head_sha=diff_ctx.head_sha,
         prior_head_sha=effective_prior_head,
-        harness=harness_name,
+        harness=norm_harness,
         stage_harnesses=used_harnesses,
         stage_models=used_models,
         stage_efforts=used_efforts,
@@ -2077,15 +2503,35 @@ def run_review_pipeline(
         context_pack_s=context_pack_s,
         verify_s=verify_s,
         render_s=None,
+        execution_mode=execution_mode,
     )
     case.rounds.append(round_record)
-    save_round_record(case_path, round_record)
-    save_case(case_path, case)
-    t_render = time.monotonic()
-    rendered = render_case_bundle(case_path, case)
-    round_record.render_s = round(time.monotonic() - t_render, 3)
-    save_round_record(case_path, round_record)
-    save_case(case_path, case)
+    if host_session is None:
+        save_round_record(case_path, round_record)
+        save_case(case_path, case)
+        t_render = time.monotonic()
+        rendered = render_case_bundle(case_path, case)
+        round_record.render_s = round(time.monotonic() - t_render, 3)
+        save_round_record(case_path, round_record)
+        save_case(case_path, case)
+    else:
+        t_render = time.monotonic()
+        rendered = render_case_bundle(case_path, case)
+        round_record.render_s = round(time.monotonic() - t_render, 3)
+        save_round_record(case_path, round_record)
+        save_case(case_path, case)
+        try:
+            host_session.cleanup()
+        except (HostProtocolError, OSError) as host_clean_exc:
+            notes.append(
+                f"Host session cleanup failed (delete {host_session.host_dir} manually if retrying): "
+                f"{host_clean_exc}"
+            )
+            t_rerender = time.monotonic()
+            rendered = render_case_bundle(case_path, case)
+            round_record.render_s = round(round_record.render_s + (time.monotonic() - t_rerender), 3)
+            save_round_record(case_path, round_record)
+            save_case(case_path, case)
     round_dict = round_record.to_dict()
 
     return {
@@ -2099,6 +2545,7 @@ def run_review_pipeline(
         "status": status,
         "round_status": status,
         "status_reason": status_reason,
+        "execution_mode": execution_mode,
         "tier": resolved_tier,
         "resolved_tier": resolved_tier,
         "review_tier": normalized_tier,

@@ -167,3 +167,147 @@ def test_validate_case_dir_checks_custody_and_redaction(tmp_path: Path) -> None:
     combined = combine_validation_reports([rep_ok, rep_leak])
     assert combined["ok"] is False
     assert combined["target_count"] == 2
+
+
+def test_validate_case_dir_gates_host_delegated_and_mixed_rounds(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case-host"
+    (case_dir / "assets").mkdir(parents=True)
+    (case_dir / "rounds" / "round-01").mkdir(parents=True)
+    (case_dir / "case.md").write_text("# Host Case\n", encoding="utf-8")
+    (case_dir / "pr-comment.md").write_text("Host comment\n", encoding="utf-8")
+    (case_dir / "case.html").write_text("<html>Host</html>\n", encoding="utf-8")
+    (case_dir / "assets" / "style.css").write_text("body{}\n", encoding="utf-8")
+
+    host_round = {
+        "round_number": 1,
+        "status": "completed",
+        "execution_mode": "host",
+        "harness": "host",
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": False,
+            "teardown_status": "host_attested",
+            "host_attested_stages": ["verifier_judge"],
+            "stages": {},
+        },
+    }
+    (case_dir / "case.json").write_text(json.dumps({"rounds": [host_round]}), encoding="utf-8")
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(host_round), encoding="utf-8"
+    )
+
+    rep_denied = validate_case_dir(case_dir)
+    assert rep_denied["ok"] is False
+    denied_ids = {c["id"]: c["passed"] for c in rep_denied["checks"]}
+    assert denied_ids["host_delegated"] is False
+    assert denied_ids["round_custody"] is False
+
+    rep_allowed = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_allowed["ok"] is True
+    assert rep_allowed["metadata"]["execution_mode"] == "host"
+
+    # Forged custody_verified=True on a host-delegated round fails honest attestation check.
+    forged_round = dict(host_round)
+    forged_round["sandbox_receipt"] = {
+        "backend": "local",
+        "custody_verified": True,
+        "teardown_status": "host_attested",
+        "host_attested_stages": ["verifier_judge"],
+    }
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(forged_round), encoding="utf-8"
+    )
+    rep_forged = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_forged["ok"] is False
+
+    # Mixed round with verified CLI stage receipt passes only with allow_host_delegated=True.
+    mixed_round = {
+        "round_number": 1,
+        "status": "completed",
+        "execution_mode": "mixed",
+        "harness": "host",
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": False,
+            "teardown_status": "completed",
+            "host_attested_stages": ["verifier_judge"],
+            "stages": {"contracts_hygiene": {"custody_verified": True}},
+        },
+    }
+    (case_dir / "case.json").write_text(json.dumps({"rounds": [mixed_round]}), encoding="utf-8")
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(mixed_round), encoding="utf-8"
+    )
+    assert validate_case_dir(case_dir)["ok"] is False
+    assert validate_case_dir(case_dir, allow_host_delegated=True)["ok"] is True
+
+    # Multi-round Case File: Round 1 host, Round 2 (latest) CLI with custody_verified=True.
+    cli_round_2 = {
+        "round_number": 2,
+        "status": "completed",
+        "execution_mode": "cli",
+        "harness": "claude",
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": True,
+            "teardown_status": "completed",
+            "stages": {"verifier_judge": {"custody_verified": True}},
+        },
+    }
+    (case_dir / "rounds" / "round-02").mkdir(parents=True)
+    (case_dir / "case.json").write_text(
+        json.dumps({"rounds": [host_round, cli_round_2]}), encoding="utf-8"
+    )
+    (case_dir / "rounds" / "round-02" / "round.json").write_text(
+        json.dumps(cli_round_2), encoding="utf-8"
+    )
+    rep_multi_denied = validate_case_dir(case_dir)
+    assert rep_multi_denied["ok"] is False
+    multi_denied_checks = {c["id"]: c["passed"] for c in rep_multi_denied["checks"]}
+    assert multi_denied_checks["host_delegated"] is False
+    assert multi_denied_checks["round_custody"] is True
+
+    rep_multi_allowed = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_multi_allowed["ok"] is True
+    assert rep_multi_allowed["metadata"]["execution_mode"] == "cli"
+
+    # Skip-tier round invoked with --harness host has execution_mode="cli" and zero host stages:
+    # must validate as a normal CLI/skipped round without requiring --allow-host-delegated.
+    skip_case = tmp_path / "skip-host-case"
+    (skip_case / "assets").mkdir(parents=True)
+    (skip_case / "rounds" / "round-01").mkdir(parents=True)
+    for fname in ("case.html", "case.md", "pr-comment.md"):
+        (skip_case / fname).write_text("clean\n", encoding="utf-8")
+    (skip_case / "assets" / "style.css").write_text("body{}\n", encoding="utf-8")
+    skip_round = {
+        "round_number": 1,
+        "status": "skipped",
+        "execution_mode": "cli",
+        "harness": "host",
+        "stage_harnesses": {},
+        "stages": {},
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": True,
+            "teardown_status": "completed",
+            "stages": {},
+        },
+    }
+    (skip_case / "case.json").write_text(json.dumps({"rounds": [skip_round]}), encoding="utf-8")
+    (skip_case / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(skip_round), encoding="utf-8"
+    )
+    rep_skip = validate_case_dir(skip_case, require_completed=False)
+    assert rep_skip["ok"] is True
+
+    # Tampered round claiming execution_mode="cli" alongside host markers must fail custody check.
+    inconsistent_round = dict(mixed_round)
+    inconsistent_round["execution_mode"] = "cli"
+    (case_dir / "case.json").write_text(
+        json.dumps({"rounds": [inconsistent_round]}), encoding="utf-8"
+    )
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(inconsistent_round), encoding="utf-8"
+    )
+    rep_inconsistent = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_inconsistent["ok"] is False

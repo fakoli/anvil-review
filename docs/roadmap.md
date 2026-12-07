@@ -180,6 +180,8 @@ Tracked in [GitHub Issue #5 (Part 2)](https://github.com/fakoli/anvil-review/iss
   - **Honest attestation & validation gates:** Record `RoundRecord.execution_mode` (`"cli" | "host" | "mixed"`), `StageArtifact.prompt_sha256`, and `StageArtifact.resolved_model = "host-attested:<model>"`. On all-host rounds, set `sandbox_receipt["custody_verified"] = False`, `teardown_status = "host_attested"`, and `host_attested_stages = [...]` without falsely triggering `degraded` status; `validate --case-dir` rejects host/mixed rounds unless `--allow-host-delegated` is passed. Document in [contracts.md](contracts.md) that host runtimes may load working-tree agent config from `HEAD` rather than `base_sha`.
   - **Instruction layer:** Ship `.agents/skills/anvil-review/SKILL.md` and `.claude/agents/anvil-reviewer.md` (`Read, Grep, Glob` only, no forked/reused subagents, verbatim final outputs, paginated reads to EOF).
 
+> **v2.1.0 Implementation Status:** Milestone **M5b** (host-delegated work-order protocol, pause/resume checkpoints, honest attestation & `validate --allow-host-delegated`, skill/agent layer) is implemented and verified across the offline core and `[github]` unit suites, deterministic `validate`, and incremental `anvil-review` dogfood reviews (with the skill frontmatter validated offline during release gating).
+
 ---
 
 ## 6. Phase 2 (`v2.2`) — Repo-Native Contract Awareness & Early-Stop Charter Gate (`M6–M8`)

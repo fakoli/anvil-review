@@ -462,11 +462,33 @@ def validate_comparison_receipt(
     )
 
 
+def _is_host_round_dict(round_obj: Mapping[str, Any] | None) -> bool:
+    if not isinstance(round_obj, Mapping):
+        return False
+    exec_mode = str(round_obj.get("execution_mode") or "cli")
+    if exec_mode in {"host", "mixed"}:
+        return True
+    stages = round_obj.get("stages")
+    if isinstance(stages, Mapping) and any(
+        isinstance(v, Mapping) and str(v.get("harness") or "") == "host"
+        for v in stages.values()
+    ):
+        return True
+    receipt = round_obj.get("sandbox_receipt")
+    if isinstance(receipt, Mapping):
+        if receipt.get("teardown_status") == "host_attested":
+            return True
+        if receipt.get("host_attested_stages"):
+            return True
+    return False
+
+
 def validate_case_dir(
     case_dir: str | Path,
     *,
     require_completed: bool = True,
     check_redaction: bool = True,
+    allow_host_delegated: bool = False,
 ) -> dict[str, Any]:
     """Validate rendered Case File bundle, round custody receipt, and secret redaction."""
     root = Path(case_dir).resolve()
@@ -499,16 +521,69 @@ def validate_case_dir(
     round_path = root / "rounds" / f"round-{latest_round_num:02d}" / "round.json" if latest_round_num > 0 else root / "rounds" / "round-01" / "round.json"
     _, round_obj, round_err = _load_json_object(round_path, label="round.json")
     round_status = str((round_obj or {}).get("status") or "")
-    custody_ok = bool(
-        isinstance((round_obj or {}).get("sandbox_receipt"), Mapping)
-        and (round_obj or {})["sandbox_receipt"].get("custody_verified") is True
+    exec_mode = str((round_obj or {}).get("execution_mode") or "cli")
+    case_rounds = (case_obj or {}).get("rounds") if isinstance(case_obj, Mapping) else None
+    latest_is_host = _is_host_round_dict(round_obj)
+    any_host_round = latest_is_host or (
+        isinstance(case_rounds, list) and any(_is_host_round_dict(r) for r in case_rounds)
     )
+    receipt = (round_obj or {}).get("sandbox_receipt")
+
+    if any_host_round:
+        _add_check(
+            checks,
+            check_id="host_delegated",
+            name="Host-delegated round explicitly allowed via --allow-host-delegated",
+            passed=bool(allow_host_delegated),
+            detail=(
+                f"Allowed (execution_mode={exec_mode!r})"
+                if allow_host_delegated
+                else f"Host-delegated round (execution_mode={exec_mode!r}) requires --allow-host-delegated"
+            ),
+        )
+
+    if latest_is_host and allow_host_delegated:
+        if exec_mode == "host":
+            custody_ok = (
+                isinstance(receipt, Mapping)
+                and receipt.get("custody_verified") is False
+                and receipt.get("teardown_status") == "host_attested"
+            )
+            custody_name = "Latest round.json records honest host attestation"
+        elif exec_mode == "mixed":
+            stage_recs = (
+                [v for v in (receipt.get("stages") or {}).values() if isinstance(v, Mapping)]
+                if isinstance(receipt, Mapping) and isinstance(receipt.get("stages"), Mapping)
+                else []
+            )
+            custody_ok = (
+                isinstance(receipt, Mapping)
+                and receipt.get("custody_verified") is False
+                and receipt.get("teardown_status")
+                not in {"failed", "teardown_failed", "timed_out", "cancelled"}
+                and (
+                    all(v.get("custody_verified") is True for v in stage_recs)
+                    if stage_recs
+                    else True
+                )
+            )
+            custody_name = "Latest mixed round.json records honest host attestation and CLI custody"
+        else:
+            custody_ok = False
+            custody_name = "Latest round.json has valid host execution_mode"
+    else:
+        custody_ok = bool(
+            isinstance(receipt, Mapping)
+            and receipt.get("custody_verified") is True
+        )
+        custody_name = "Latest round.json has custody_verified=True"
+
     _add_check(
         checks,
         check_id="round_custody",
-        name="Latest round.json has custody_verified=True",
+        name=custody_name,
         passed=round_err is None and custody_ok,
-        detail=round_err or f"round={latest_round_num} custody_verified={custody_ok}",
+        detail=round_err or f"round={latest_round_num} execution_mode={exec_mode!r} custody_verified={(receipt or {}).get('custody_verified') if isinstance(receipt, Mapping) else None}",
     )
     _add_check(
         checks,
@@ -538,7 +613,11 @@ def validate_case_dir(
         target_kind="case_dir",
         target_path=root.name,
         checks=checks,
-        metadata={"round_number": latest_round_num, "round_status": round_status},
+        metadata={
+            "round_number": latest_round_num,
+            "round_status": round_status,
+            "execution_mode": exec_mode,
+        },
     )
 
 

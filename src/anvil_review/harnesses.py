@@ -123,8 +123,8 @@ def validate_stage_value_map(
 
 
 HOST_HARNESS_RUN_ONLY_ERROR = (
-    "host harness is reserved for 'anvil-review run' "
-    "and is not available in this release"
+    "host harness is supported only by 'anvil-review run' "
+    "and is rejected for this command"
 )
 
 

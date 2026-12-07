@@ -13,6 +13,7 @@ SCHEMA_VERSION = "1.0"
 REVIEW_TIERS: tuple[str, ...] = ("auto", "skip", "light", "standard", "deep")
 RESOLVED_TIERS: tuple[str, ...] = ("skip", "light", "standard", "deep")
 ROUND_STATUSES: tuple[str, ...] = ("completed", "skipped", "degraded", "failed")
+EXECUTION_MODES: tuple[str, ...] = ("cli", "host", "mixed")
 
 STAGE_ORDER: tuple[str, ...] = (
     "explorer",
@@ -158,6 +159,7 @@ class StageArtifact:
     resolved_model: str | None = None
     effort: str | None = None
     telemetry: StageTelemetry | None = None
+    prompt_sha256: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StageArtifact:
@@ -187,6 +189,11 @@ class StageArtifact:
             ),
             effort=str(data["effort"]) if data.get("effort") is not None else None,
             telemetry=StageTelemetry.from_dict(data.get("telemetry")),
+            prompt_sha256=(
+                str(data["prompt_sha256"])
+                if data.get("prompt_sha256") is not None
+                else None
+            ),
         )
 
 
@@ -265,6 +272,7 @@ class RoundRecord:
     context_pack_s: float | None = None
     verify_s: float | None = None
     render_s: float | None = None
+    execution_mode: str = "cli"
 
     @property
     def round_status(self) -> str:
@@ -354,6 +362,11 @@ class RoundRecord:
             context_pack_s=_nonneg_float_or_none(data.get("context_pack_s")),
             verify_s=_nonneg_float_or_none(data.get("verify_s")),
             render_s=_nonneg_float_or_none(data.get("render_s")),
+            execution_mode=(
+                str(data["execution_mode"])
+                if data.get("execution_mode")
+                else "cli"
+            ),
         )
 
 
