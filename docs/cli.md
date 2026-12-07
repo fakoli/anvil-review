@@ -14,6 +14,7 @@ Entrypoint: `anvil-review` (installed console script) or `PYTHONPATH=src python3
 | [`eval`](#anvil-review-eval) | Score review quality against a frozen PR corpus, or run a stage-count ablation. |
 | [`compare`](#anvil-review-compare) | Run a head-to-head bakeoff between pinned model/harness candidates on one diff or a corpus. |
 | [`validate`](#anvil-review-validate) | Run zero-LLM deterministic checks on corpora, receipts, comparisons, and Case Files. |
+| [`profile`](#anvil-review-profile) | Summarize execution waterfall, token/cache stats, and judge drop ratio from Case Files or eval receipts offline. |
 
 ## Exit Codes
 
@@ -263,6 +264,20 @@ Zero-LLM deterministic validation. Pass one or more targets; exits `0` only when
 | `--out OUT` | `None` | Optional output validation report JSON path. |
 | `--json` | `False` | Emit JSON output. |
 
+### `anvil-review profile`
+
+Zero-LLM profiling of critical-path latency, Stage 2 straggler skew, token/cache counts, sandbox setup/teardown overhead, and judge drop ratio from rendered Case Files or evaluation receipts.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--case-dir CASE_DIR` | `None` | Rendered Case File directory to profile. |
+| `--round N` | `None` | Specific round number inside `--case-dir` (defaults to latest round). |
+| `--eval-receipt PATH` | `None` | Evaluation or ablation receipt JSON to profile. |
+| `--profile PROFILE` | `None` | Specific ablation profile name inside `--eval-receipt`. |
+| `--top N` | `5` | Number of slowest cases to include per evaluation profile. |
+| `--out OUT` | `None` | Optional output profile report JSON path. |
+| `--json` | `False` | Emit JSON output. |
+
 ---
 
 ## Examples
@@ -292,4 +307,10 @@ anvil-review run \
 anvil-review validate \
   --manifest benchmarks/corpus.json \
   --eval-receipt benchmarks/v1-ablation-receipt.json
+
+# Profile latency, stage calls, and judge drops on an existing Case File or receipt
+anvil-review profile \
+  --eval-receipt benchmarks/v1-ablation-receipt.json \
+  --profile no_explorer_ablation \
+  --json
 ```

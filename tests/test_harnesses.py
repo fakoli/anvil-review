@@ -738,3 +738,134 @@ def test_model_and_effort_token_validation_and_resolved_model_extraction(
         executor=lambda *_: (0, ndjson, ""),
     )
     assert res_agy.resolved_model == "agy-final-model"
+
+
+def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> None:
+    # 1. Claude JSON envelope sums uncached + cache_creation + cache_read input tokens
+    claude = ClaudeHarness()
+    claude_payload = json.dumps(
+        {
+            "type": "result",
+            "result": "Looks clean.",
+            "ttft_ms": 1450,
+            "num_turns": 4,
+            "usage": {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 400,
+                "cache_read_input_tokens": 1500,
+                "output_tokens": 250,
+                "server_tool_use": {"web_search_requests": 2, "web_fetch_requests": 1},
+            },
+        }
+    )
+    c_res = claude.run(
+        prompt="diff payload",
+        system_prompt="role",
+        cwd=tmp_path,
+        executor=lambda *_: (0, claude_payload, ""),
+    )
+    assert c_res.telemetry is not None
+    assert c_res.telemetry.prompt_chars == len(claude._stdin_payload("diff payload", "role") or "")
+    assert c_res.telemetry.output_chars == len("Looks clean.")
+    assert c_res.telemetry.ttft_s == 1.45
+    assert c_res.telemetry.turn_count == 4
+    assert c_res.telemetry.tool_call_count == 3
+    assert c_res.telemetry.input_tokens == 2000
+    assert c_res.telemetry.cached_input_tokens == 1500
+    assert c_res.telemetry.output_tokens == 250
+
+    # Plain-text non-JSON stdout falls back cleanly with prompt/output chars only
+    c_plain = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, "plain text output", ""),
+    )
+    assert c_plain.telemetry is not None
+    assert c_plain.telemetry.output_chars == len("plain text output")
+    assert c_plain.telemetry.input_tokens is None
+
+    # 2. Codex JSONL events sum turn.completed usage and count tool items
+    codex = CodexHarness()
+    codex_jsonl = "\n".join(
+        [
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call"}}),
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 800, "cached_input_tokens": 500, "output_tokens": 120},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 400, "cached_input_tokens": 300, "output_tokens": 80},
+                }
+            ),
+        ]
+    )
+    x_res = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, codex_jsonl, ""),
+    )
+    assert x_res.telemetry is not None
+    assert x_res.telemetry.turn_count == 2
+    assert x_res.telemetry.tool_call_count == 2
+    assert x_res.telemetry.input_tokens == 1200
+    assert x_res.telemetry.cached_input_tokens == 800
+    assert x_res.telemetry.output_tokens == 200
+
+    # 3. Agy stream-json extracts step tool counts, ttft_ms, and camelCase modelUsage
+    agy = AgyHarness()
+    agy_stream = "\n".join(
+        [
+            json.dumps({"event": "init"}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "read_file"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "grep"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thinking"}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "response": "Done",
+                        "ttft_ms": 920,
+                        "num_turns": 3,
+                        "modelUsage": {
+                            "gemini-3": {
+                                "inputTokens": 900,
+                                "cachedInputTokens": 450,
+                                "outputTokens": 110,
+                            }
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    a_res = agy.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, agy_stream, ""),
+    )
+    assert a_res.telemetry is not None
+    assert a_res.telemetry.ttft_s == 0.92
+    assert a_res.telemetry.turn_count == 3
+    assert a_res.telemetry.tool_call_count == 2
+    assert a_res.telemetry.input_tokens == 900
+    assert a_res.telemetry.cached_input_tokens == 450
+    assert a_res.telemetry.output_tokens == 110
+
+    # 4. PiHarness populates prompt_chars / output_chars cleanly
+    pi_res = PiHarness().run(
+        prompt="pi diff",
+        system_prompt="pi role",
+        cwd=tmp_path,
+        executor=lambda *_: (0, "pi response", ""),
+    )
+    assert pi_res.telemetry is not None
+    assert pi_res.telemetry.output_chars == len("pi response")
+    assert pi_res.telemetry.prompt_chars > 0

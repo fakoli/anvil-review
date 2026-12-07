@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any
 
-from .models import HarnessResult
+from .models import HarnessResult, StageTelemetry
 
 
 _SAFE_ENV_KEYS: frozenset[str] = frozenset(
@@ -233,6 +233,147 @@ def _append_schema_instructions(prompt: str, schema_str: str | None) -> str:
     )
 
 
+def _nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value >= 0 and value.is_integer():
+        return int(value)
+    return None
+
+
+def _nonneg_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return val if val >= 0.0 and val != float("inf") else None
+    return None
+
+
+def _extract_ttft_seconds(container: Mapping[str, Any]) -> float | None:
+    for key in ("ttft_s",):
+        sec = _nonneg_float(container.get(key))
+        if sec is not None:
+            return round(sec, 3)
+    for key in ("ttft_ms", "ttft_stream_ms"):
+        ms = _nonneg_float(container.get(key))
+        if ms is not None:
+            return round(ms / 1000.0, 3)
+    return None
+
+
+def _extract_usage_tokens(usage: Mapping[str, Any]) -> tuple[int | None, int | None, int | None]:
+    """Extract normalized (input_tokens, cached_input_tokens, output_tokens) from usage dicts."""
+    if (
+        "cache_creation_input_tokens" in usage
+        or "cache_read_input_tokens" in usage
+        or "cacheCreationInputTokens" in usage
+        or "cacheReadInputTokens" in usage
+    ):
+        uncached = _nonneg_int(usage.get("input_tokens"))
+        if uncached is None:
+            uncached = _nonneg_int(usage.get("inputTokens"))
+        created = _nonneg_int(usage.get("cache_creation_input_tokens"))
+        if created is None:
+            created = _nonneg_int(usage.get("cacheCreationInputTokens"))
+        read_cached = _nonneg_int(usage.get("cache_read_input_tokens"))
+        if read_cached is None:
+            read_cached = _nonneg_int(usage.get("cacheReadInputTokens"))
+        out = _nonneg_int(usage.get("output_tokens"))
+        if out is None:
+            out = _nonneg_int(usage.get("outputTokens"))
+        total_in = (
+            (uncached or 0) + (created or 0) + (read_cached or 0)
+            if any(x is not None for x in (uncached, created, read_cached))
+            else None
+        )
+        return total_in, read_cached, out
+
+    inp = _nonneg_int(usage.get("input_tokens"))
+    if inp is None:
+        inp = _nonneg_int(usage.get("inputTokens"))
+    if inp is None:
+        inp = _nonneg_int(usage.get("prompt_tokens"))
+    cached = _nonneg_int(usage.get("cached_input_tokens"))
+    if cached is None:
+        cached = _nonneg_int(usage.get("cachedInputTokens"))
+    if cached is None:
+        details = usage.get("input_tokens_details")
+        if isinstance(details, Mapping):
+            cached = _nonneg_int(details.get("cached_tokens"))
+    out = _nonneg_int(usage.get("output_tokens"))
+    if out is None:
+        out = _nonneg_int(usage.get("outputTokens"))
+    if out is None:
+        out = _nonneg_int(usage.get("completion_tokens"))
+    if inp is not None and cached is not None and inp < cached:
+        inp = cached
+    return inp, cached, out
+
+
+def _sum_model_usage_tokens(model_usage: Mapping[str, Any]) -> tuple[int | None, int | None, int | None]:
+    total_in = 0
+    total_cached = 0
+    total_out = 0
+    saw_in = False
+    saw_cached = False
+    saw_out = False
+    for entry in model_usage.values():
+        if not isinstance(entry, Mapping):
+            continue
+        ei, ec, eo = _extract_usage_tokens(entry)
+        if ei is not None:
+            total_in += ei
+            saw_in = True
+        if ec is not None:
+            total_cached += ec
+            saw_cached = True
+        if eo is not None:
+            total_out += eo
+            saw_out = True
+    return (
+        total_in if saw_in else None,
+        total_cached if saw_cached else None,
+        total_out if saw_out else None,
+    )
+
+
+def _iter_json_objects(raw_stdout: str) -> list[dict[str, Any]]:
+    text = raw_stdout.strip()
+    if not text:
+        return []
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return [parsed]
+        except json.JSONDecodeError:
+            pass
+    objs: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            objs.append(parsed)
+    return objs
+
+
+def _attach_direct_telemetry(result: HarnessResult, *, prompt_chars: int) -> HarnessResult:
+    if result.telemetry is None:
+        result.telemetry = StageTelemetry(
+            prompt_chars=prompt_chars,
+            output_chars=len(result.stdout or ""),
+        )
+    return result
+
+
 class ReviewHarness(ABC):
     """Abstract base adapter for local non-interactive coding-agent CLIs."""
 
@@ -276,6 +417,17 @@ class ReviewHarness(ABC):
     def _extract_resolved_model(self, stdout: str, stderr: str = "") -> str | None:
         del stdout, stderr
         return None
+
+    def _extract_telemetry(
+        self,
+        raw_stdout: str,
+        stderr: str = "",
+        *,
+        prompt_chars: int = 0,
+        output_chars: int = 0,
+    ) -> StageTelemetry:
+        del raw_stdout, stderr
+        return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
 
     def _run_timeout(
         self,
@@ -409,22 +561,31 @@ class ReviewHarness(ABC):
         stdin_text = self._stdin_payload(
             prompt, system_prompt, json_schema=json_schema
         )
+        prompt_chars = len(stdin_text or "")
         env = build_sanitized_env()
         code, stdout, stderr, direct_result = self._execute_command(
             cmd, stdin_text, cwd_path, timeout_s, env, executor
         )
         if direct_result is not None:
-            return direct_result
+            return _attach_direct_telemetry(direct_result, prompt_chars=prompt_chars)
+        extracted_stdout = self._extract_stdout(stdout)
         resolved_model = self._extract_resolved_model(stdout, stderr) or validated_model
+        telemetry = self._extract_telemetry(
+            stdout,
+            stderr,
+            prompt_chars=prompt_chars,
+            output_chars=len(extracted_stdout),
+        )
         return HarnessResult(
             harness=self.name,
             model=validated_model,
             command=cmd,
             exit_code=code,
-            stdout=self._extract_stdout(stdout),
+            stdout=extracted_stdout,
             stderr=stderr.strip(),
             duration_s=round(time.monotonic() - started, 3),
             resolved_model=resolved_model,
+            telemetry=telemetry,
         )
 
 
@@ -580,6 +741,80 @@ class ClaudeHarness(ReviewHarness):
             return raw_model.strip()
         return None
 
+    def _extract_telemetry(
+        self,
+        raw_stdout: str,
+        stderr: str = "",
+        *,
+        prompt_chars: int = 0,
+        output_chars: int = 0,
+    ) -> StageTelemetry:
+        del stderr
+        objs = _iter_json_objects(raw_stdout)
+        envelope: dict[str, Any] | None = None
+        stream_tool_calls = 0
+        for obj in objs:
+            if obj.get("type") == "assistant":
+                msg = obj.get("message")
+                if isinstance(msg, Mapping):
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                                stream_tool_calls += 1
+            if (
+                obj.get("type") == "result"
+                or "structured_output" in obj
+                or "usage" in obj
+                or "modelUsage" in obj
+            ):
+                envelope = obj
+        if envelope is None:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+
+        ttft_s = _extract_ttft_seconds(envelope)
+        turn_count = _nonneg_int(envelope.get("num_turns"))
+        inp: int | None = None
+        cached: int | None = None
+        out: int | None = None
+        tool_calls: int | None = stream_tool_calls if stream_tool_calls > 0 else None
+
+        usage = envelope.get("usage")
+        if isinstance(usage, Mapping):
+            inp, cached, out = _extract_usage_tokens(usage)
+            server_tool_use = usage.get("server_tool_use")
+            if tool_calls is None and isinstance(server_tool_use, Mapping):
+                vals = [
+                    v
+                    for v in (_nonneg_int(val) for val in server_tool_use.values())
+                    if v is not None
+                ]
+                if vals:
+                    tool_calls = sum(vals)
+
+        model_usage = envelope.get("modelUsage")
+        if isinstance(model_usage, Mapping) and (
+            inp is None or cached is None or out is None
+        ):
+            mi, mc, mo = _sum_model_usage_tokens(model_usage)
+            if inp is None:
+                inp = mi
+            if cached is None:
+                cached = mc
+            if out is None:
+                out = mo
+
+        return StageTelemetry(
+            prompt_chars=prompt_chars,
+            output_chars=output_chars,
+            ttft_s=ttft_s,
+            turn_count=turn_count,
+            tool_call_count=tool_calls,
+            input_tokens=inp,
+            cached_input_tokens=cached,
+            output_tokens=out,
+        )
+
 
 class CodexHarness(ReviewHarness):
     """Direct Codex CLI adapter confined with ``--sandbox read-only``."""
@@ -711,12 +946,13 @@ class CodexHarness(ReviewHarness):
             stdin_text = self._stdin_payload(
                 prompt, system_prompt, json_schema=json_schema
             )
+            prompt_chars = len(stdin_text or "")
             env = build_sanitized_env()
             code, stdout, stderr, direct_result = self._execute_command(
                 cmd, stdin_text, cwd_path, timeout_s, env, active_executor
             )
             if direct_result is not None:
-                return direct_result
+                return _attach_direct_telemetry(direct_result, prompt_chars=prompt_chars)
             message = (
                 out_path.read_text(encoding="utf-8", errors="replace").strip()
                 if out_path is not None and out_path.exists()
@@ -727,6 +963,12 @@ class CodexHarness(ReviewHarness):
             resolved_model = (
                 self._extract_resolved_model(stdout, stderr) or validated_model
             )
+            telemetry = self._extract_telemetry(
+                stdout,
+                stderr,
+                prompt_chars=prompt_chars,
+                output_chars=len(message),
+            )
             return HarnessResult(
                 harness=self.name,
                 model=validated_model,
@@ -736,6 +978,7 @@ class CodexHarness(ReviewHarness):
                 stderr=stderr.strip(),
                 duration_s=round(time.monotonic() - started, 3),
                 resolved_model=resolved_model,
+                telemetry=telemetry,
             )
         finally:
             if out_path is not None:
@@ -752,6 +995,85 @@ class CodexHarness(ReviewHarness):
                 if match:
                     return match.group(1)
         return None
+
+    def _extract_telemetry(
+        self,
+        raw_stdout: str,
+        stderr: str = "",
+        *,
+        prompt_chars: int = 0,
+        output_chars: int = 0,
+    ) -> StageTelemetry:
+        del stderr
+        objs = _iter_json_objects(raw_stdout)
+        turn_count = 0
+        tool_calls = 0
+        saw_events = False
+        total_in = 0
+        total_cached = 0
+        total_out = 0
+        saw_in = False
+        saw_cached = False
+        saw_out = False
+        ttft_s: float | None = None
+
+        for obj in objs:
+            ev_type = obj.get("type")
+            if isinstance(ev_type, str):
+                saw_events = True
+            if ttft_s is None:
+                ttft_s = _extract_ttft_seconds(obj)
+            if ev_type == "turn.completed":
+                turn_count += 1
+                usage = obj.get("usage")
+                if isinstance(usage, Mapping):
+                    ui, uc, uo = _extract_usage_tokens(usage)
+                    if ui is not None:
+                        total_in += ui
+                        saw_in = True
+                    if uc is not None:
+                        total_cached += uc
+                        saw_cached = True
+                    if uo is not None:
+                        total_out += uo
+                        saw_out = True
+            elif ev_type == "item.completed":
+                item = obj.get("item")
+                if isinstance(item, Mapping) and item.get("type") in {
+                    "command_execution",
+                    "mcp_tool_call",
+                    "file_change",
+                    "web_search",
+                    "tool_call",
+                }:
+                    tool_calls += 1
+            elif ev_type == "result" or ("usage" in obj and ev_type is None):
+                usage = obj.get("usage")
+                if isinstance(usage, Mapping):
+                    saw_events = True
+                    ui, uc, uo = _extract_usage_tokens(usage)
+                    if ui is not None:
+                        total_in += ui
+                        saw_in = True
+                    if uc is not None:
+                        total_cached += uc
+                        saw_cached = True
+                    if uo is not None:
+                        total_out += uo
+                        saw_out = True
+
+        if not saw_events:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+        return StageTelemetry(
+            prompt_chars=prompt_chars,
+            output_chars=output_chars,
+            ttft_s=ttft_s,
+            turn_count=turn_count if turn_count > 0 else None,
+            tool_call_count=tool_calls,
+            input_tokens=total_in if saw_in else None,
+            cached_input_tokens=total_cached if saw_cached else None,
+            output_tokens=total_out if saw_out else None,
+        )
 
 
 class AgyHarness(ReviewHarness):
@@ -883,6 +1205,95 @@ class AgyHarness(ReviewHarness):
                             break
         return resolved
 
+    def _extract_telemetry(
+        self,
+        raw_stdout: str,
+        stderr: str = "",
+        *,
+        prompt_chars: int = 0,
+        output_chars: int = 0,
+    ) -> StageTelemetry:
+        del stderr
+        objs = _iter_json_objects(raw_stdout)
+        if not objs:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+
+        tool_calls = 0
+        saw_stream = False
+        last_result: dict[str, Any] | None = None
+        for obj in objs:
+            ev = obj.get("event") or obj.get("type")
+            if isinstance(ev, str):
+                saw_stream = True
+            if ev in {"tool_use", "tool_call"}:
+                tool_calls += 1
+            elif obj.get("event") == "step_update":
+                step = obj.get("step_update")
+                if isinstance(step, Mapping) and step.get("step_type") in {
+                    "tool_call",
+                    "tool_use",
+                    "command",
+                    "read_file",
+                    "grep",
+                    "search",
+                    "find",
+                }:
+                    tool_calls += 1
+            if obj.get("event") == "result":
+                nested = obj.get("result")
+                last_result = dict(nested) if isinstance(nested, Mapping) else obj
+            elif obj.get("type") == "result":
+                last_result = obj
+
+        ttft_s: float | None = None
+        turn_count: int | None = None
+        inp: int | None = None
+        cached: int | None = None
+        out: int | None = None
+        if last_result is not None:
+            candidates: list[Mapping[str, Any]] = [last_result]
+            stats = last_result.get("stats")
+            if isinstance(stats, Mapping):
+                candidates.append(stats)
+            for item in candidates:
+                if ttft_s is None:
+                    ttft_s = _extract_ttft_seconds(item)
+                if turn_count is None:
+                    turn_count = _nonneg_int(item.get("num_turns"))
+                    if turn_count is None:
+                        turn_count = _nonneg_int(item.get("turns"))
+                usage = item.get("usage")
+                if isinstance(usage, Mapping):
+                    ui, uc, uo = _extract_usage_tokens(usage)
+                    if inp is None:
+                        inp = ui
+                    if cached is None:
+                        cached = uc
+                    if out is None:
+                        out = uo
+                model_usage = item.get("modelUsage")
+                if isinstance(model_usage, Mapping) and (
+                    inp is None or cached is None or out is None
+                ):
+                    mi, mc, mo = _sum_model_usage_tokens(model_usage)
+                    if inp is None:
+                        inp = mi
+                    if cached is None:
+                        cached = mc
+                    if out is None:
+                        out = mo
+
+        return StageTelemetry(
+            prompt_chars=prompt_chars,
+            output_chars=output_chars,
+            ttft_s=ttft_s,
+            turn_count=turn_count,
+            tool_call_count=tool_calls if saw_stream else None,
+            input_tokens=inp,
+            cached_input_tokens=cached,
+            output_tokens=out,
+        )
+
 
 class PiHarness(ReviewHarness):
     """Direct Pi CLI adapter restricted to read-only built-in tools with untrusted repo isolation."""
@@ -1003,6 +1414,7 @@ class MockHarness(ReviewHarness):
         effective_prompt = self._stdin_payload(
             prompt, system_prompt, json_schema=json_schema
         )
+        prompt_chars = len(effective_prompt or "")
         active_executor = executor if executor is not None else self._executor
         if active_executor is not None:
             env = build_sanitized_env()
@@ -1010,17 +1422,22 @@ class MockHarness(ReviewHarness):
                 cmd, effective_prompt, cwd_path, timeout_s, env, active_executor
             )
             if direct_result is not None:
-                return direct_result
+                return _attach_direct_telemetry(direct_result, prompt_chars=prompt_chars)
             resolved_model = validated_model or "mock-v1"
+            out_text = stdout.strip()
             return HarnessResult(
                 harness=self.name,
                 model=resolved_model,
                 command=cmd,
                 exit_code=code,
-                stdout=stdout.strip(),
+                stdout=out_text,
                 stderr=stderr.strip(),
                 duration_s=round(time.monotonic() - started, 3),
                 resolved_model=resolved_model,
+                telemetry=StageTelemetry(
+                    prompt_chars=prompt_chars,
+                    output_chars=len(out_text),
+                ),
             )
         if self._responder is not None:
             text = self._responder(system_prompt, effective_prompt)
@@ -1036,6 +1453,10 @@ class MockHarness(ReviewHarness):
             stderr="",
             duration_s=round(time.monotonic() - started, 3),
             resolved_model=resolved_model,
+            telemetry=StageTelemetry(
+                prompt_chars=prompt_chars,
+                output_chars=len(text),
+            ),
         )
 
     @staticmethod

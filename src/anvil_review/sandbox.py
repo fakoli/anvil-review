@@ -212,6 +212,8 @@ class SandboxReceipt:
     custody_verified: bool = False
     teardown_status: str = "not_applicable"
     staged_archive_sha256: str | None = None
+    sandbox_setup_s: float | None = None
+    sandbox_teardown_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the receipt to a JSON-friendly dictionary."""
@@ -1056,6 +1058,9 @@ class OpenShellExecutor(SandboxExecutor):
         exec_outcome: _ProcessOutcome | None = None
         custody_verified = False
         teardown_status = "not_applicable"
+        sandbox_setup_s: float | None = None
+        sandbox_teardown_s: float | None = None
+        setup_started = time.monotonic()
 
         try:
             with tempfile.TemporaryDirectory(prefix="anvil-review-stage-") as stage_root:
@@ -1063,6 +1068,7 @@ class OpenShellExecutor(SandboxExecutor):
                     cwd_path, head_sha, Path(stage_root)
                 )
                 if run_cancel_event.is_set() or _is_cancelled(cancel_token):
+                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
                     return SandboxReceipt(
                         backend="openshell",
                         sandbox_name=None,
@@ -1074,6 +1080,7 @@ class OpenShellExecutor(SandboxExecutor):
                         custody_verified=True,
                         teardown_status="cancelled_before_create",
                         staged_archive_sha256=archive_sha256,
+                        sandbox_setup_s=sandbox_setup_s,
                     )
 
                 should_teardown = True
@@ -1086,8 +1093,10 @@ class OpenShellExecutor(SandboxExecutor):
                     cancel_event=run_cancel_event,
                 )
                 if create_res.cancelled or create_res.timed_out:
+                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
                     exec_outcome = create_res
                 elif create_res.exit_code != 0:
+                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
                     detail = _format_failure_detail(
                         create_res.exit_code, create_res.stdout, create_res.stderr
                     )
@@ -1103,6 +1112,7 @@ class OpenShellExecutor(SandboxExecutor):
                         cancel_token=cancel_token,
                         cancel_event=run_cancel_event,
                     )
+                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
                     if upload_res.cancelled or upload_res.timed_out:
                         exec_outcome = upload_res
                     elif upload_res.exit_code != 0:
@@ -1129,12 +1139,16 @@ class OpenShellExecutor(SandboxExecutor):
                             cancel_event=run_cancel_event,
                         )
         finally:
+            if sandbox_setup_s is None:
+                sandbox_setup_s = round(time.monotonic() - setup_started, 3)
             with self._lock:
                 self._active_cancel_events.discard(run_cancel_event)
             if should_teardown:
+                teardown_started = time.monotonic()
                 custody_verified, teardown_status = self._teardown_and_verify_custody(
                     sandbox_name
                 )
+                sandbox_teardown_s = round(time.monotonic() - teardown_started, 3)
 
         assert exec_outcome is not None
         return SandboxReceipt(
@@ -1148,6 +1162,8 @@ class OpenShellExecutor(SandboxExecutor):
             custody_verified=custody_verified,
             teardown_status=teardown_status,
             staged_archive_sha256=archive_sha256,
+            sandbox_setup_s=sandbox_setup_s,
+            sandbox_teardown_s=sandbox_teardown_s,
         )
 
     def cancel(self) -> None:

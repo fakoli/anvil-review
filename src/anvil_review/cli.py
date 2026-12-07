@@ -64,10 +64,11 @@ from .harnesses import (
     validate_model_name,
     validate_stage_value_map,
 )
-from .models import REVIEW_TIERS
+from .models import REVIEW_TIERS, SCHEMA_VERSION
 from .pipeline import run_review_pipeline
+from .profile import format_profile_text, profile_case_dir, profile_eval_receipt
 from .queue_store import QueueStore
-from .redact import redact_text
+from .redact import redact_data, redact_text
 from .render import render_case_bundle
 from .sandbox import SandboxConfig, SandboxError
 from .validate import (
@@ -620,6 +621,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--skip-redaction-check", action="store_true", help="Skip secret-redaction scan on Case Files")
     p_val.add_argument("--out", default=None, help="Optional output validation JSON report path")
     p_val.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_prof = sub.add_parser(
+        "profile",
+        help="Summarize zero-LLM execution waterfall, token/cache stats, and judge drop ratio from Case Files or eval receipts",
+    )
+    p_prof.add_argument("--case-dir", default=None, help="Rendered Case File directory to profile")
+    p_prof.add_argument("--round", type=int, default=None, help="Specific round number in --case-dir (default: latest)")
+    p_prof.add_argument("--eval-receipt", default=None, help="Evaluation/ablation receipt JSON to profile")
+    p_prof.add_argument("--profile", default=None, help="Specific ablation profile name inside --eval-receipt")
+    p_prof.add_argument("--top", type=int, default=5, help="Number of slowest cases to list per eval profile")
+    p_prof.add_argument("--out", default=None, help="Optional output profile JSON report path")
+    p_prof.add_argument("--json", action="store_true", help="Emit JSON output")
 
     return parser
 
@@ -1432,6 +1445,48 @@ def _handle_validate(args: argparse.Namespace) -> int:
     return 0 if bundle["ok"] else 1
 
 
+def _handle_profile(args: argparse.Namespace) -> int:
+    if not args.case_dir and not args.eval_receipt:
+        raise ValueError("profile requires at least one of --case-dir or --eval-receipt")
+    if args.top < 1:
+        raise ValueError(f"--top must be >= 1, got {args.top}")
+    if args.round is not None and args.round < 1:
+        raise ValueError(f"--round must be >= 1, got {args.round}")
+
+    reports: list[dict[str, Any]] = []
+    if args.case_dir:
+        reports.append(profile_case_dir(args.case_dir, round_number=args.round))
+    if args.eval_receipt:
+        reports.append(
+            profile_eval_receipt(
+                args.eval_receipt,
+                profile_name=args.profile,
+                top_n=args.top,
+            )
+        )
+
+    bundle: dict[str, Any] = (
+        reports[0]
+        if len(reports) == 1
+        else {
+            "schema_version": SCHEMA_VERSION,
+            "ok": True,
+            "reports": reports,
+        }
+    )
+    redacted_bundle = redact_data(bundle)
+    if args.out:
+        target = Path(args.out).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(redacted_bundle, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(redacted_bundle, indent=2))
+    else:
+        print(format_profile_text(redacted_bundle))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
@@ -1446,6 +1501,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "eval": _handle_eval,
         "compare": _handle_compare,
         "validate": _handle_validate,
+        "profile": _handle_profile,
     }
     handler = handlers.get(args.command)
     if handler is None:

@@ -720,6 +720,8 @@ sys.exit(1)
     assert rec_exec.cancelled is True
     assert rec_exec.custody_verified is True
     assert rec_exec.teardown_status == "deleted"
+    assert rec_exec.sandbox_setup_s is not None and rec_exec.sandbox_setup_s >= 0.0
+    assert rec_exec.sandbox_teardown_s is not None and rec_exec.sandbox_teardown_s >= 0.0
     logged_exec = log_file.read_text(encoding="utf-8").splitlines()
     assert any("sandbox stop" in line for line in logged_exec)
     assert any("sandbox delete" in line for line in logged_exec)

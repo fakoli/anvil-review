@@ -10,6 +10,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import threading
+import time
 from typing import Any
 
 from .case_store import (
@@ -44,6 +45,7 @@ from .models import (
     RoundRecord,
     SCHEMA_VERSION,
     StageArtifact,
+    StageTelemetry,
 )
 from .policy import RepoPolicy, load_repo_policy
 from .prompts import (
@@ -676,6 +678,7 @@ def _run_stage(
     sandbox_backend: str = "local",
     sandbox_workspace_dir: str = "/sandbox/workspace",
 ) -> tuple[str, StageArtifact, str, str, str | None]:
+    stage_prompt_chars = len(user_prompt) + len(sys_prompt)
     if _is_cancelled(cancel_event):
         err_text = f"Stage {stage} cancelled before start."
         artifact = StageArtifact(
@@ -688,6 +691,7 @@ def _run_stage(
             stderr=err_text,
             resolved_model=model,
             effort=effort,
+            telemetry=StageTelemetry(prompt_chars=stage_prompt_chars, output_chars=0),
         )
         return stage, artifact, "", f"> Stage cancelled before start.\n", err_text
 
@@ -722,6 +726,7 @@ def _run_stage(
             stderr=err_text,
             resolved_model=model,
             effort=effort,
+            telemetry=StageTelemetry(prompt_chars=stage_prompt_chars, output_chars=0),
         )
         return stage, artifact, "", body, err_text
 
@@ -742,6 +747,12 @@ def _run_stage(
     else:
         body = raw_stdout
 
+    telemetry = res.telemetry
+    if telemetry is None:
+        telemetry = StageTelemetry(
+            prompt_chars=stage_prompt_chars,
+            output_chars=len(raw_stdout),
+        )
     artifact = StageArtifact(
         stage=stage,
         harness=res.harness,
@@ -752,6 +763,7 @@ def _run_stage(
         stderr=res.stderr,
         resolved_model=res.resolved_model,
         effort=effort,
+        telemetry=telemetry,
     )
     return stage, artifact, raw_stdout, body, error_msg
 
@@ -977,6 +989,7 @@ def run_review_pipeline(
     )
 
     # Stage 0: Git merge-base diff context, trusted-base policy, and tier routing.
+    t_diff = time.monotonic()
     if diff_ctx is None:
         diff_ctx = collect_diff_context(
             repo_path, base_ref, head_ref, prev_head=effective_prior_head
@@ -995,9 +1008,16 @@ def run_review_pipeline(
             diff_ctx.delta_stat = delta_stat
             diff_ctx.delta_diff = delta_diff
             diff_ctx.delta_mode = delta_mode
+    diff_collect_s = round(time.monotonic() - t_diff, 3)
 
     if repo_policy is None:
+        t_policy = time.monotonic()
         repo_policy = load_repo_policy(repo_path, diff_ctx.base_sha)
+        policy_load_s = round(time.monotonic() - t_policy, 3)
+    else:
+        policy_load_s = 0.0
+    context_pack_s: float | None = None
+    verify_s: float | None = None
     policy_warnings = list(repo_policy.warnings)
 
     resolved_tier, skip_reason, diff_summary, active_files = _resolve_tier_and_diff_summary(
@@ -1451,6 +1471,7 @@ def run_review_pipeline(
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                     else:
+                        t_verify = time.monotonic()
                         try:
                             judge_verdict = parse_judge_verdict(j_raw)
                             verification_report = verify_judge_verdict(
@@ -1461,6 +1482,7 @@ def run_review_pipeline(
                                 prior_findings=effective_prior_findings,
                             )
                         except JudgeParseError as exc:
+                            verify_s = round(time.monotonic() - t_verify, 3)
                             fail_body = (
                                 f"> Stage 3 verifier_judge output failed JSON schema parsing: {exc}\n\n"
                                 f"```\n{j_raw}\n```\n"
@@ -1480,6 +1502,7 @@ def run_review_pipeline(
                             notes.append(status_reason)
                             summary = ReviewSummary(recommendation="Error")
                         else:
+                            verify_s = round(time.monotonic() - t_verify, 3)
                             if failed_specialists:
                                 status = "degraded"
                                 status_reason = (
@@ -1580,6 +1603,19 @@ def run_review_pipeline(
             used_models[st_name] = eff_model
         if art.effort:
             used_efforts[st_name] = art.effort
+        stage_rec = stage_receipts.get(st_name)
+        if isinstance(stage_rec, Mapping):
+            s_setup = stage_rec.get("sandbox_setup_s")
+            s_teardown = stage_rec.get("sandbox_teardown_s")
+            if s_setup is not None or s_teardown is not None:
+                tel = art.telemetry
+                if tel is None:
+                    tel = StageTelemetry()
+                    art.telemetry = tel
+                if s_setup is not None:
+                    tel.sandbox_setup_s = float(s_setup)
+                if s_teardown is not None:
+                    tel.sandbox_teardown_s = float(s_teardown)
 
     round_record = RoundRecord(
         round_number=round_number,
@@ -1607,11 +1643,20 @@ def run_review_pipeline(
         merge_base_sha=diff_ctx.merge_base_sha,
         language_hints=language_hints,
         notes=notes,
+        diff_collect_s=diff_collect_s,
+        policy_load_s=policy_load_s,
+        context_pack_s=context_pack_s,
+        verify_s=verify_s,
+        render_s=None,
     )
     case.rounds.append(round_record)
     save_round_record(case_path, round_record)
     save_case(case_path, case)
+    t_render = time.monotonic()
     rendered = render_case_bundle(case_path, case)
+    round_record.render_s = round(time.monotonic() - t_render, 3)
+    save_round_record(case_path, round_record)
+    save_case(case_path, case)
     round_dict = round_record.to_dict()
 
     return {
@@ -1633,6 +1678,13 @@ def run_review_pipeline(
         "policy_warnings": policy_warnings,
         "language_hints": language_hints,
         "diff_summary": diff_summary,
+        "timings": {
+            "diff_collect_s": round_record.diff_collect_s,
+            "policy_load_s": round_record.policy_load_s,
+            "context_pack_s": round_record.context_pack_s,
+            "verify_s": round_record.verify_s,
+            "render_s": round_record.render_s,
+        },
         "notes": notes,
         "stage_harnesses": used_harnesses,
         "stage_models": used_models,

@@ -23,8 +23,8 @@
 | Module | Responsibility |
 | --- | --- |
 | `__init__.py`, `__main__.py` | Package exports and `python3 -m anvil_review` entrypoint. |
-| `cli.py` | Thin `argparse` dispatcher (`harnesses`, `run`, `render`, `webhook-check`, `serve`, `eval`, `compare`, `validate`) and JSON/summary output formatting. |
-| `models.py` | Versioned dataclasses (`SCHEMA_VERSION = "1.0"`): `ReviewTarget`, `HarnessResult`, `StageArtifact`, `ReviewSummary`, `RoundRecord`, `CaseRecord`, `WebhookAction`. |
+| `cli.py` | Thin `argparse` dispatcher (`harnesses`, `run`, `render`, `webhook-check`, `serve`, `eval`, `compare`, `validate`, `profile`) and JSON/summary output formatting. |
+| `models.py` | Versioned dataclasses (`SCHEMA_VERSION = "1.0"`): `ReviewTarget`, `StageTelemetry`, `HarnessResult`, `StageArtifact`, `ReviewSummary`, `RoundRecord`, `CaseRecord`, `WebhookAction`. |
 | `git_context.py` | Read-only merge-base diff collection, unified diff hunk parsing (`FileDiff`, `Hunk`), diff character budgeting (`MAX_DIFF_CHARS = 120_000`), and Round 2+ delta / `range-diff` fallback. |
 | `policy.py` | Trusted-base `base_sha` reader for `.anvil-review.toml` (`ignore_paths`, `max_inline_comments`, `tier_thresholds`, `suppressions`), `.github/workflows/`, and bounded untrusted prose excerpts. |
 | `harnesses.py` | Read-only CLI adapters (`ClaudeHarness`, `CodexHarness`, `AgyHarness`, `PiHarness`, `MockHarness`), capability probing, and allowlisted `build_sanitized_env`. |
@@ -43,3 +43,4 @@
 | `eval_harness.py` | Empirical corpus evaluation and multi-profile stage-count ablation engine (`EVAL_PROFILES`, precision/recall/clean-PR FPR/latency metrics, independent-judge enforcement). |
 | `compare.py` | Repeatable multi-model/harness bakeoffs on a single diff (`run_diff_comparison`) or frozen corpus (`run_corpus_comparison`), declarative `.toml`/`.json` matrix loader, overlap clustering, and HTML/Markdown bundle writer. |
 | `validate.py` | Zero-LLM deterministic validation suite (`validate_corpus_manifest`, `validate_eval_receipt`, `validate_comparison_receipt`, `validate_case_dir`). |
+| `profile.py` | Zero-LLM latency, token-cache, straggler, sandbox-overhead, and judge-efficiency profiler (`profile_case_dir`, `profile_eval_receipt`, `format_profile_text`). |

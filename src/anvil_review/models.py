@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any
 
 
@@ -46,6 +47,74 @@ class ReviewTarget:
     title: str = ""
 
 
+def _opt_int_or_none(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            return int(stripped)
+        except ValueError:
+            return None
+    return None
+
+
+def _opt_float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+@dataclass(slots=True)
+class StageTelemetry:
+    """Normalized execution and token-cache breakdown for one CLI stage."""
+
+    prompt_chars: int = 0
+    output_chars: int = 0
+    ttft_s: float | None = None
+    turn_count: int | None = None
+    tool_call_count: int | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    sandbox_setup_s: float | None = None
+    sandbox_teardown_s: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize stage telemetry to a JSON-friendly dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> StageTelemetry | None:
+        """Reconstruct a StageTelemetry object from serialized JSON data."""
+        if not isinstance(data, Mapping):
+            return None
+        prompt_chars = _opt_int_or_none(data.get("prompt_chars"))
+        output_chars = _opt_int_or_none(data.get("output_chars"))
+        return cls(
+            prompt_chars=max(0, prompt_chars or 0),
+            output_chars=max(0, output_chars or 0),
+            ttft_s=_opt_float_or_none(data.get("ttft_s")),
+            turn_count=_opt_int_or_none(data.get("turn_count")),
+            tool_call_count=_opt_int_or_none(data.get("tool_call_count")),
+            input_tokens=_opt_int_or_none(data.get("input_tokens")),
+            cached_input_tokens=_opt_int_or_none(data.get("cached_input_tokens")),
+            output_tokens=_opt_int_or_none(data.get("output_tokens")),
+            sandbox_setup_s=_opt_float_or_none(data.get("sandbox_setup_s")),
+            sandbox_teardown_s=_opt_float_or_none(data.get("sandbox_teardown_s")),
+        )
+
+
 @dataclass(slots=True)
 class HarnessResult:
     """Captured output and execution metadata from one CLI harness call."""
@@ -58,6 +127,7 @@ class HarnessResult:
     stderr: str
     duration_s: float
     resolved_model: str | None = None
+    telemetry: StageTelemetry | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize harness execution metadata to a JSON-friendly dict."""
@@ -77,6 +147,7 @@ class StageArtifact:
     stderr: str = ""
     resolved_model: str | None = None
     effort: str | None = None
+    telemetry: StageTelemetry | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StageArtifact:
@@ -95,6 +166,7 @@ class StageArtifact:
                 else None
             ),
             effort=str(data["effort"]) if data.get("effort") is not None else None,
+            telemetry=StageTelemetry.from_dict(data.get("telemetry")),
         )
 
 
@@ -168,6 +240,11 @@ class RoundRecord:
     merge_base_sha: str = ""
     language_hints: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    diff_collect_s: float | None = None
+    policy_load_s: float | None = None
+    context_pack_s: float | None = None
+    verify_s: float | None = None
+    render_s: float | None = None
 
     @property
     def round_status(self) -> str:
@@ -252,6 +329,11 @@ class RoundRecord:
             merge_base_sha=str(data.get("merge_base_sha") or ""),
             language_hints=[str(h) for h in (data.get("language_hints") or [])],
             notes=[str(n) for n in (data.get("notes") or [])],
+            diff_collect_s=_opt_float_or_none(data.get("diff_collect_s")),
+            policy_load_s=_opt_float_or_none(data.get("policy_load_s")),
+            context_pack_s=_opt_float_or_none(data.get("context_pack_s")),
+            verify_s=_opt_float_or_none(data.get("verify_s")),
+            render_s=_opt_float_or_none(data.get("render_s")),
         )
 
 
