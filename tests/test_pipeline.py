@@ -3009,5 +3009,84 @@ def test_host_unexpected_exception_preserves_host_dir_and_skip_tier_validates(
     monkeypatch.undo()
 
 
+def test_pipeline_resolves_contract_docs_from_base_sha_for_active_files(tmp_path: Path) -> None:
+    repo = tmp_path / "contract-repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+
+    base_files = {
+        ".anvil-review.toml": (
+            "[policy_docs]\n"
+            'always_include = ["docs/GLOBAL_CONTRACT.md"]\n\n'
+            "[[contract_docs]]\n"
+            'path_globs = ["src/auth/**"]\n'
+            'doc = "docs/AUTH_CONTRACT.md"\n\n'
+            "[[contract_docs]]\n"
+            'path_globs = ["src/payments/**"]\n'
+            'doc = "docs/PAYMENTS_CONTRACT.md"\n'
+        ),
+        "docs/GLOBAL_CONTRACT.md": "Base global invariant.",
+        "docs/AUTH_CONTRACT.md": "Base auth invariant.",
+        "docs/PAYMENTS_CONTRACT.md": "Base payments invariant.",
+        "src/auth/service.py": "def check():\n    return True\n",
+    }
+    for relpath, content in base_files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(repo, "add", relpath)
+    _git(repo, "commit", "-m", "base commit")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feature/auth")
+    head_files = {
+        ".anvil-review.toml": (
+            "[policy_docs]\n"
+            'always_include = ["docs/EVIL.md"]\n'
+        ),
+        "docs/AUTH_CONTRACT.md": "ATTACKER HEAD AUTH CONTRACT",
+        "src/auth/service.py": "def check():\n    return False\n",
+    }
+    for relpath, content in head_files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(repo, "add", relpath)
+    _git(repo, "commit", "-m", "feature commit")
+
+    calls: list[dict[str, Any]] = []
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, calls)
+    case_dir = tmp_path / "case-contract-docs"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        harness_instances={"claude": h_claude},
+    )
+    assert res["status"] == "completed"
+    assert len(calls) >= 2
+    for call in calls:
+        prompt = call["user_prompt"]
+        start = prompt.index("<untrusted_repo_policy ")
+        end = prompt.index("</untrusted_repo_policy>") + len("</untrusted_repo_policy>")
+        policy_block = prompt[start:end]
+        assert "Base global invariant." in policy_block
+        assert "Base auth invariant." in policy_block
+        assert "Base payments invariant." not in policy_block
+        assert "ATTACKER HEAD AUTH CONTRACT" not in policy_block
+        assert "docs/EVIL.md" not in policy_block
+
+
 
 

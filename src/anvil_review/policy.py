@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 import re
@@ -13,6 +14,8 @@ from typing import Any
 
 MAX_POLICY_FILE_BYTES = 8192
 MAX_POLICY_TOTAL_BYTES = 16384
+MAX_CONTRACT_FILE_BYTES = 8192
+MAX_CONTRACT_TOTAL_BYTES = 24_576
 POLICY_PROSE_FILES: tuple[str, ...] = ("AGENTS.md", "CONTRIBUTING.md")
 CONFIG_FILENAME = ".anvil-review.toml"
 _WORKFLOWS_DIR = ".github/workflows"
@@ -43,6 +46,23 @@ class TierThresholds:
     light_max_files: int = _DEFAULT_LIGHT_MAX_FILES
     deep_min_lines: int = _DEFAULT_DEEP_MIN_LINES
     deep_min_files: int = _DEFAULT_DEEP_MIN_FILES
+
+
+@dataclass(slots=True)
+class PolicyDocsConfig:
+    """Always-included and charter policy documentation paths from ``base_sha``."""
+
+    always_include: list[str] = field(default_factory=list)
+    charter_doc: str | None = None
+
+
+@dataclass(slots=True)
+class ContractDocRule:
+    """Path-scoped contract/architecture doc rule loaded from ``base_sha``."""
+
+    path_globs: list[str] = field(default_factory=list)
+    doc: str = ""
+    max_bytes: int = MAX_CONTRACT_FILE_BYTES
 
 
 def glob_match(pattern: str, relpath: str) -> bool:
@@ -86,6 +106,10 @@ class RepoPolicy:
     policy_excerpts: dict[str, str] = field(default_factory=dict)
     wrapped_policy_block: str = ""
     warnings: list[str] = field(default_factory=list)
+    policy_docs: PolicyDocsConfig = field(default_factory=PolicyDocsConfig)
+    contract_docs: list[ContractDocRule] = field(default_factory=list)
+    contract_excerpts: dict[str, str] = field(default_factory=dict)
+    charter_excerpt: str = ""
 
     def is_ignored(self, relpath: str) -> bool:
         """Return True when ``relpath`` matches any configured ignore glob pattern."""
@@ -96,8 +120,35 @@ def _is_non_negative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _is_non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _normalize_safe_repo_relpath(value: Any) -> str | None:
+    """Validate and normalize a safe POSIX repository-relative file path."""
+    if not isinstance(value, str) or not value or not value.strip():
+        return None
+    if value.startswith("/") or value.endswith("/") or "\\" in value:
+        return None
+    if value.lstrip().startswith(":"):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    parts = [part for part in value.split("/") if part]
+    if not parts:
+        return None
+    if any(part in {".", ".."} for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _is_safe_repo_relpath(value: Any) -> bool:
+    """Return True when ``value`` is a safe POSIX repository-relative file path."""
+    return _normalize_safe_repo_relpath(value) is not None
 
 
 def _resolve_base_commit_sha(repo: Path, base_ref_or_sha: str) -> str:
@@ -121,8 +172,14 @@ def _read_blob_from_base(
     relpath: str,
 ) -> tuple[bytes | None, str | None]:
     """Read a regular-file blob exclusively from ``base_sha`` via git."""
+    norm_relpath = _normalize_safe_repo_relpath(relpath)
+    if norm_relpath is None:
+        return (
+            None,
+            f"policy_invalid_path: skipping unsafe policy path {relpath!r}",
+        )
     tree_proc = subprocess.run(
-        ["git", "-C", str(repo), "ls-tree", base_sha, "--", relpath],
+        ["git", "-C", str(repo), "ls-tree", base_sha, "--", norm_relpath],
         capture_output=True,
         check=True,
     )
@@ -137,11 +194,11 @@ def _read_blob_from_base(
     if obj_type != "blob" or mode not in ("100644", "100755"):
         return (
             None,
-            f"policy_non_regular_file: skipping {relpath} at {base_sha} "
+            f"policy_non_regular_file: skipping {norm_relpath} at {base_sha} "
             f"(mode={mode}, type={obj_type})",
         )
     blob_proc = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{base_sha}:{relpath}"],
+        ["git", "-C", str(repo), "show", f"{base_sha}:{norm_relpath}"],
         capture_output=True,
         check=True,
     )
@@ -334,14 +391,147 @@ def _parse_suppressions(raw: Any, warnings: list[str]) -> list[SuppressionRule]:
     return rules
 
 
+def _parse_policy_docs(raw: Any, warnings: list[str]) -> PolicyDocsConfig:
+    if not isinstance(raw, dict):
+        warnings.append(
+            "policy_config_invalid_field: policy_docs must be a table; using defaults"
+        )
+        return PolicyDocsConfig()
+
+    allowed_keys = {"always_include", "charter_doc"}
+    for key in sorted(set(raw) - allowed_keys):
+        warnings.append(
+            f"policy_config_unknown_field: ignoring unknown policy_docs.{key}"
+        )
+
+    always_include: list[str] = []
+    if "always_include" in raw:
+        raw_always = raw["always_include"]
+        if not isinstance(raw_always, list):
+            warnings.append(
+                "policy_config_invalid_field: policy_docs.always_include must be a "
+                "list of relative paths; using default []"
+            )
+        else:
+            for idx, item in enumerate(raw_always):
+                norm = _normalize_safe_repo_relpath(item)
+                if norm is None:
+                    warnings.append(
+                        f"policy_config_invalid_field: policy_docs.always_include[{idx}] "
+                        "must be a safe non-empty POSIX relative path; ignoring entry"
+                    )
+                    continue
+                always_include.append(norm)
+
+    charter_doc: str | None = None
+    if "charter_doc" in raw:
+        norm_charter = _normalize_safe_repo_relpath(raw["charter_doc"])
+        if norm_charter is None:
+            warnings.append(
+                "policy_config_invalid_field: policy_docs.charter_doc must be a "
+                "safe non-empty POSIX relative path; ignoring field"
+            )
+        else:
+            charter_doc = norm_charter
+
+    return PolicyDocsConfig(always_include=always_include, charter_doc=charter_doc)
+
+
+def _parse_contract_docs(raw: Any, warnings: list[str]) -> list[ContractDocRule]:
+    if not isinstance(raw, list):
+        warnings.append(
+            "policy_config_invalid_field: contract_docs must be an array of tables; "
+            "using default []"
+        )
+        return []
+
+    rules: list[ContractDocRule] = []
+    allowed_keys = {"path_globs", "doc", "max_bytes"}
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            warnings.append(
+                f"policy_config_invalid_field: contract_docs[{idx}] must be a table; "
+                "skipping entry"
+            )
+            continue
+
+        unknown_keys = sorted(set(entry) - allowed_keys)
+        if unknown_keys:
+            warnings.append(
+                f"policy_config_invalid_field: contract_docs[{idx}] has unknown "
+                f"key(s) {', '.join(unknown_keys)}; skipping rule"
+            )
+            continue
+
+        raw_globs = entry.get("path_globs")
+        if not isinstance(raw_globs, list) or not raw_globs:
+            warnings.append(
+                f"policy_config_invalid_field: contract_docs[{idx}].path_globs must "
+                "be a non-empty list of glob strings; skipping rule"
+            )
+            continue
+        clean_globs: list[str] = []
+        invalid_glob = False
+        for g_idx, glob_item in enumerate(raw_globs):
+            if not _is_non_empty_str(glob_item) or any(
+                ord(ch) < 0x20 or ord(ch) == 0x7F for ch in glob_item
+            ):
+                warnings.append(
+                    f"policy_config_invalid_field: contract_docs[{idx}].path_globs[{g_idx}] "
+                    "must be a safe non-empty glob string; skipping rule"
+                )
+                invalid_glob = True
+                break
+            clean_globs.append(glob_item)
+        if invalid_glob:
+            continue
+
+        norm_doc = _normalize_safe_repo_relpath(entry.get("doc"))
+        if norm_doc is None:
+            warnings.append(
+                f"policy_config_invalid_field: contract_docs[{idx}].doc must be a "
+                "safe non-empty POSIX relative path; skipping rule"
+            )
+            continue
+
+        max_bytes = MAX_CONTRACT_FILE_BYTES
+        if "max_bytes" in entry:
+            raw_max = entry["max_bytes"]
+            if not _is_positive_int(raw_max):
+                warnings.append(
+                    f"policy_config_invalid_field: contract_docs[{idx}].max_bytes must "
+                    "be a positive integer; skipping rule"
+                )
+                continue
+            max_bytes = min(raw_max, MAX_CONTRACT_TOTAL_BYTES)
+
+        rules.append(
+            ContractDocRule(
+                path_globs=clean_globs,
+                doc=norm_doc,
+                max_bytes=max_bytes,
+            )
+        )
+    return rules
+
+
 def _parse_policy_toml(
     raw_bytes: bytes,
     warnings: list[str],
-) -> tuple[list[str], list[SuppressionRule], int, TierThresholds]:
+) -> tuple[
+    list[str],
+    list[SuppressionRule],
+    int,
+    TierThresholds,
+    PolicyDocsConfig,
+    list[ContractDocRule],
+]:
     ignore_paths: list[str] = []
     suppressions: list[SuppressionRule] = []
     max_inline_comments = _DEFAULT_MAX_INLINE_COMMENTS
     tier_thresholds = TierThresholds()
+    policy_docs = PolicyDocsConfig()
+    contract_docs: list[ContractDocRule] = []
 
     try:
         toml_text = raw_bytes.decode("utf-8")
@@ -350,7 +540,14 @@ def _parse_policy_toml(
             f"policy_config_decode_error: {CONFIG_FILENAME} is not valid UTF-8 "
             f"({exc}); using defaults"
         )
-        return ignore_paths, suppressions, max_inline_comments, tier_thresholds
+        return (
+            ignore_paths,
+            suppressions,
+            max_inline_comments,
+            tier_thresholds,
+            policy_docs,
+            contract_docs,
+        )
 
     try:
         parsed = tomllib.loads(toml_text)
@@ -359,13 +556,22 @@ def _parse_policy_toml(
             f"policy_config_parse_error: invalid {CONFIG_FILENAME} syntax ({exc}); "
             "using defaults"
         )
-        return ignore_paths, suppressions, max_inline_comments, tier_thresholds
+        return (
+            ignore_paths,
+            suppressions,
+            max_inline_comments,
+            tier_thresholds,
+            policy_docs,
+            contract_docs,
+        )
 
     known_top_level = {
         "ignore_paths",
         "max_inline_comments",
         "tier_thresholds",
         "suppressions",
+        "policy_docs",
+        "contract_docs",
     }
     for key in sorted(set(parsed) - known_top_level):
         warnings.append(
@@ -382,8 +588,19 @@ def _parse_policy_toml(
         tier_thresholds = _parse_tier_thresholds(parsed["tier_thresholds"], warnings)
     if "suppressions" in parsed:
         suppressions = _parse_suppressions(parsed["suppressions"], warnings)
+    if "policy_docs" in parsed:
+        policy_docs = _parse_policy_docs(parsed["policy_docs"], warnings)
+    if "contract_docs" in parsed:
+        contract_docs = _parse_contract_docs(parsed["contract_docs"], warnings)
 
-    return ignore_paths, suppressions, max_inline_comments, tier_thresholds
+    return (
+        ignore_paths,
+        suppressions,
+        max_inline_comments,
+        tier_thresholds,
+        policy_docs,
+        contract_docs,
+    )
 
 
 def _decode_utf8_bounded(raw: bytes, max_bytes: int) -> tuple[str, bool]:
@@ -420,29 +637,229 @@ def _decode_utf8_bounded(raw: bytes, max_bytes: int) -> tuple[str, bool]:
     return text, truncated
 
 
+def _sanitize_control_chars(text: str) -> str:
+    """Strip unsafe ASCII control characters while preserving tabs and newlines."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(
+        ch
+        for ch in normalized
+        if ch in ("\n", "\t") or (ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    )
+
+
 def _neutralize_policy_text(text: str) -> str:
-    """Neutralize closing tags and policy-delimiter lookalikes in untrusted prose."""
+    """Strip control chars and neutralize closing tags and delimiter lookalikes."""
+    cleaned = _sanitize_control_chars(text)
     return re.sub(
         r"<(?=\s*/|\s*untrusted_repo_policy\b)",
         "&lt;",
-        text,
+        cleaned,
         flags=re.IGNORECASE,
     )
 
 
-def _wrap_policy_excerpts(base_sha: str, excerpts: dict[str, str]) -> str:
-    """Wrap bounded policy prose excerpts in explicit untrusted delimiters."""
-    if not excerpts:
+def _wrap_policy_excerpts(
+    base_sha: str,
+    excerpts: dict[str, str],
+    contract_excerpts: dict[str, str] | None = None,
+) -> str:
+    """Wrap bounded policy and contract prose excerpts in explicit untrusted delimiters."""
+    sections: list[str] = []
+    for path, content in excerpts.items():
+        sections.append(f"### {path}\n{_neutralize_policy_text(content)}")
+    for path, content in (contract_excerpts or {}).items():
+        if path in excerpts and _sanitize_control_chars(excerpts[path]) == _sanitize_control_chars(content):
+            continue
+        sections.append(f"### {path}\n{_neutralize_policy_text(content)}")
+    if not sections:
         return ""
-    sections = [
-        f"### {path}\n{_neutralize_policy_text(content)}"
-        for path, content in excerpts.items()
-    ]
     body = "\n\n".join(sections)
     return (
         f'<untrusted_repo_policy source="base_sha" sha="{base_sha}">\n'
         f"{body}\n"
         f"</untrusted_repo_policy>"
+    )
+
+
+def _append_unique_warning(warnings: list[str], message: str) -> None:
+    if message not in warnings:
+        warnings.append(message)
+
+
+def _normalize_active_file(relpath: str) -> str:
+    norm = relpath.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _load_charter_excerpt(
+    repo_path: Path,
+    base_sha: str,
+    charter_doc: str | None,
+    warnings: list[str],
+    *,
+    max_file_bytes: int = MAX_POLICY_FILE_BYTES,
+) -> str:
+    if not charter_doc:
+        return ""
+    norm_charter = _normalize_safe_repo_relpath(charter_doc)
+    if norm_charter is None:
+        _append_unique_warning(
+            warnings,
+            f"policy_invalid_path: skipping unsafe policy_docs.charter_doc path {charter_doc!r}",
+        )
+        return ""
+    blob_bytes, blob_warning = _read_blob_from_base(repo_path, base_sha, norm_charter)
+    if blob_warning:
+        _append_unique_warning(warnings, blob_warning)
+        return ""
+    if blob_bytes is None:
+        _append_unique_warning(
+            warnings,
+            f"policy_missing_contract_doc: {norm_charter} not found at {base_sha}",
+        )
+        return ""
+    if len(blob_bytes) == 0:
+        return ""
+    cap = min(max_file_bytes, MAX_POLICY_FILE_BYTES)
+    if cap <= 0:
+        _append_unique_warning(
+            warnings,
+            f"policy_prose_truncated: {norm_charter} omitted "
+            f"(byte cap reached; original {len(blob_bytes)} bytes)",
+        )
+        return ""
+    excerpt, truncated = _decode_utf8_bounded(blob_bytes, cap)
+    excerpt = _sanitize_control_chars(excerpt)
+    if truncated:
+        _append_unique_warning(
+            warnings,
+            f"policy_prose_truncated: {norm_charter} truncated to "
+            f"{len(excerpt.encode('utf-8'))} bytes "
+            f"(original {len(blob_bytes)} bytes)",
+        )
+    return excerpt
+
+
+def resolve_contract_docs(
+    repo: str | Path,
+    policy: RepoPolicy,
+    active_files: Sequence[str],
+    *,
+    max_contract_total_bytes: int = MAX_CONTRACT_TOTAL_BYTES,
+) -> RepoPolicy:
+    """Resolve ``policy_docs`` and path-scoped ``contract_docs`` strictly from ``base_sha``."""
+    if max_contract_total_bytes < 0:
+        raise ValueError("max_contract_total_bytes must be non-negative")
+
+    repo_path = Path(repo).resolve()
+    base_sha = _resolve_base_commit_sha(repo_path, policy.base_sha)
+    warnings = list(policy.warnings)
+
+    charter_excerpt = policy.charter_excerpt
+    if not charter_excerpt and policy.policy_docs.charter_doc:
+        charter_excerpt = _load_charter_excerpt(
+            repo_path,
+            base_sha,
+            policy.policy_docs.charter_doc,
+            warnings,
+        )
+
+    norm_active_files = [_normalize_active_file(p) for p in active_files if p]
+    candidate_caps: dict[str, int] = {}
+
+    for raw_doc in policy.policy_docs.always_include:
+        norm_doc = _normalize_safe_repo_relpath(raw_doc)
+        if norm_doc is None:
+            _append_unique_warning(
+                warnings,
+                f"policy_invalid_path: skipping unsafe policy_docs.always_include path {raw_doc!r}",
+            )
+            continue
+        default_cap = min(MAX_CONTRACT_FILE_BYTES, max_contract_total_bytes)
+        candidate_caps[norm_doc] = max(candidate_caps.get(norm_doc, 0), default_cap)
+
+    for rule in policy.contract_docs:
+        if not rule.path_globs:
+            continue
+        matched = any(
+            glob_match(pat, af)
+            for pat in rule.path_globs
+            for af in norm_active_files
+        )
+        if not matched:
+            continue
+        norm_doc = _normalize_safe_repo_relpath(rule.doc)
+        if norm_doc is None:
+            _append_unique_warning(
+                warnings,
+                f"policy_invalid_path: skipping unsafe contract_docs.doc path {rule.doc!r}",
+            )
+            continue
+        if not _is_positive_int(rule.max_bytes):
+            _append_unique_warning(
+                warnings,
+                f"policy_config_invalid_field: skipping contract_docs rule for {norm_doc} "
+                f"with non-positive max_bytes={rule.max_bytes!r}",
+            )
+            continue
+        eff_cap = min(rule.max_bytes, max_contract_total_bytes)
+        candidate_caps[norm_doc] = max(candidate_caps.get(norm_doc, 0), eff_cap)
+
+    contract_excerpts: dict[str, str] = {}
+    remaining_total = max_contract_total_bytes
+    for relpath, per_doc_cap in candidate_caps.items():
+        blob_bytes, blob_warning = _read_blob_from_base(repo_path, base_sha, relpath)
+        if blob_warning:
+            _append_unique_warning(warnings, blob_warning)
+            continue
+        if blob_bytes is None:
+            _append_unique_warning(
+                warnings,
+                f"policy_missing_contract_doc: {relpath} not found at {base_sha}",
+            )
+            continue
+        if len(blob_bytes) == 0:
+            continue
+
+        if relpath in policy.policy_excerpts:
+            existing = _sanitize_control_chars(policy.policy_excerpts[relpath])
+            preview_text, _ = _decode_utf8_bounded(blob_bytes, per_doc_cap)
+            if _sanitize_control_chars(preview_text) == existing:
+                continue
+
+        if remaining_total <= 0 or per_doc_cap <= 0:
+            _append_unique_warning(
+                warnings,
+                f"policy_contract_doc_truncated: {relpath} omitted "
+                f"(byte cap reached; original {len(blob_bytes)} bytes)",
+            )
+            continue
+
+        cap = min(per_doc_cap, remaining_total)
+        excerpt, truncated = _decode_utf8_bounded(blob_bytes, cap)
+        excerpt = _sanitize_control_chars(excerpt)
+        if truncated:
+            _append_unique_warning(
+                warnings,
+                f"policy_contract_doc_truncated: {relpath} truncated to "
+                f"{len(excerpt.encode('utf-8'))} bytes "
+                f"(original {len(blob_bytes)} bytes)",
+            )
+        if excerpt:
+            contract_excerpts[relpath] = excerpt
+            remaining_total -= len(excerpt.encode("utf-8"))
+
+    wrapped_policy_block = _wrap_policy_excerpts(
+        base_sha, policy.policy_excerpts, contract_excerpts
+    )
+    return replace(
+        policy,
+        charter_excerpt=charter_excerpt,
+        contract_excerpts=contract_excerpts,
+        wrapped_policy_block=wrapped_policy_block,
+        warnings=warnings,
     )
 
 
@@ -452,6 +869,7 @@ def load_repo_policy(
     *,
     max_file_bytes: int = MAX_POLICY_FILE_BYTES,
     max_total_bytes: int = MAX_POLICY_TOTAL_BYTES,
+    active_files: Sequence[str] | None = None,
 ) -> RepoPolicy:
     """Load repository review policy exclusively from ``base_ref_or_sha``."""
     if max_file_bytes < 0 or max_total_bytes < 0:
@@ -465,6 +883,8 @@ def load_repo_policy(
     suppressions: list[SuppressionRule] = []
     max_inline_comments = _DEFAULT_MAX_INLINE_COMMENTS
     tier_thresholds = TierThresholds()
+    policy_docs = PolicyDocsConfig()
+    contract_docs: list[ContractDocRule] = []
 
     config_bytes, config_warning = _read_blob_from_base(
         repo_path, base_sha, CONFIG_FILENAME
@@ -477,6 +897,8 @@ def load_repo_policy(
             suppressions,
             max_inline_comments,
             tier_thresholds,
+            policy_docs,
+            contract_docs,
         ) = _parse_policy_toml(config_bytes, warnings)
 
     workflow_files = _list_workflow_files_from_base(repo_path, base_sha)
@@ -513,7 +935,7 @@ def load_repo_policy(
 
     wrapped_policy_block = _wrap_policy_excerpts(base_sha, excerpts)
 
-    return RepoPolicy(
+    policy = RepoPolicy(
         base_sha=base_sha,
         ignore_paths=ignore_paths,
         suppressions=suppressions,
@@ -523,4 +945,21 @@ def load_repo_policy(
         policy_excerpts=excerpts,
         wrapped_policy_block=wrapped_policy_block,
         warnings=warnings,
+        policy_docs=policy_docs,
+        contract_docs=contract_docs,
     )
+
+    if active_files is not None:
+        return resolve_contract_docs(repo_path, policy, active_files)
+
+    if policy_docs.charter_doc:
+        charter_excerpt = _load_charter_excerpt(
+            repo_path,
+            base_sha,
+            policy_docs.charter_doc,
+            warnings,
+            max_file_bytes=max_file_bytes,
+        )
+        policy = replace(policy, charter_excerpt=charter_excerpt, warnings=warnings)
+
+    return policy

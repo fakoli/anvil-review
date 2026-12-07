@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import threading
 import time
 from typing import Any
@@ -58,7 +59,7 @@ from .models import (
     StageArtifact,
     StageTelemetry,
 )
-from .policy import RepoPolicy, load_repo_policy
+from .policy import RepoPolicy, load_repo_policy, resolve_contract_docs
 from .prompts import (
     JUDGE_VERDICT_SCHEMA,
     TIER_SPECIALISTS,
@@ -1660,6 +1661,28 @@ def run_review_pipeline(
     resolved_tier, skip_reason, diff_summary, active_files = _resolve_tier_and_diff_summary(
         normalized_tier, diff_ctx, repo_policy
     )
+    has_contract_config = bool(
+        repo_policy.policy_docs.always_include
+        or repo_policy.policy_docs.charter_doc
+        or repo_policy.contract_docs
+    )
+    if (
+        resolved_tier != "skip"
+        and not _is_cancelled(cancel_event)
+        and has_contract_config
+        and not repo_policy.contract_excerpts
+    ):
+        t_contract_docs = time.monotonic()
+        try:
+            repo_policy = resolve_contract_docs(repo_path, repo_policy, active_files)
+            policy_warnings = list(repo_policy.warnings)
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+            policy_warnings.append(
+                f"policy_contract_docs_failed: unable to resolve contract docs from "
+                f"base_sha ({type(exc).__name__})"
+            )
+        if policy_load_s is not None:
+            policy_load_s = round(policy_load_s + (time.monotonic() - t_contract_docs), 3)
     hint_paths = active_files if active_files else diff_ctx.changed_files
     language_hints = infer_language_hints(hint_paths) if include_language_hints else []
     prompt_diff_ctx = (

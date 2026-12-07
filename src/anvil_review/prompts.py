@@ -485,7 +485,11 @@ def _unwrap_policy_block(wrapped_block: str) -> str:
 def _format_repo_policy_section(repo_policy: RepoPolicy | None) -> str:
     if repo_policy is None:
         return ""
-    has_prose = bool(repo_policy.wrapped_policy_block or repo_policy.policy_excerpts)
+    has_prose = bool(
+        repo_policy.wrapped_policy_block
+        or repo_policy.policy_excerpts
+        or repo_policy.contract_excerpts
+    )
     if not has_prose and not repo_policy.workflow_files and not repo_policy.ignore_paths:
         return ""
 
@@ -506,12 +510,40 @@ def _format_repo_policy_section(repo_policy: RepoPolicy | None) -> str:
         )
         if prose_body:
             inner_sections.append(prose_body)
-    elif repo_policy.policy_excerpts:
-        excerpt_blocks = [
-            f"### {_sanitize_policy_inline(path)}\n{_neutralize_policy_prose(content)}"
-            for path, content in sorted(repo_policy.policy_excerpts.items())
-        ]
-        inner_sections.append("\n\n".join(excerpt_blocks))
+        if repo_policy.contract_excerpts:
+            existing_headings = set(prose_body.splitlines()) if prose_body else set()
+            extra_contract_blocks: list[str] = []
+            for path, content in repo_policy.contract_excerpts.items():
+                if (
+                    path in repo_policy.policy_excerpts
+                    and repo_policy.policy_excerpts[path] == content
+                ):
+                    continue
+                heading = f"### {_sanitize_policy_inline(path)}"
+                if heading in existing_headings:
+                    continue
+                extra_contract_blocks.append(
+                    f"{heading}\n{_neutralize_policy_prose(content)}"
+                )
+            if extra_contract_blocks:
+                inner_sections.append("\n\n".join(extra_contract_blocks))
+    else:
+        excerpt_blocks: list[str] = []
+        for path, content in sorted(repo_policy.policy_excerpts.items()):
+            excerpt_blocks.append(
+                f"### {_sanitize_policy_inline(path)}\n{_neutralize_policy_prose(content)}"
+            )
+        for path, content in repo_policy.contract_excerpts.items():
+            if (
+                path in repo_policy.policy_excerpts
+                and repo_policy.policy_excerpts[path] == content
+            ):
+                continue
+            excerpt_blocks.append(
+                f"### {_sanitize_policy_inline(path)}\n{_neutralize_policy_prose(content)}"
+            )
+        if excerpt_blocks:
+            inner_sections.append("\n\n".join(excerpt_blocks))
 
     wrapped = (
         f'<untrusted_repo_policy source="base_sha" sha="{safe_attr_sha}">\n'
