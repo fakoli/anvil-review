@@ -511,20 +511,14 @@ def _format_repo_policy_section(repo_policy: RepoPolicy | None) -> str:
         if prose_body:
             inner_sections.append(prose_body)
         if repo_policy.contract_excerpts:
-            existing_headings = set(prose_body.splitlines()) if prose_body else set()
             extra_contract_blocks: list[str] = []
             for path, content in repo_policy.contract_excerpts.items():
-                if (
-                    path in repo_policy.policy_excerpts
-                    and repo_policy.policy_excerpts[path] == content
-                ):
+                if path in repo_policy.policy_excerpts:
                     continue
-                heading = f"### {_sanitize_policy_inline(path)}"
-                if heading in existing_headings:
+                block = f"### {_sanitize_policy_inline(path)}\n{_neutralize_policy_prose(content)}"
+                if block in prose_body:
                     continue
-                extra_contract_blocks.append(
-                    f"{heading}\n{_neutralize_policy_prose(content)}"
-                )
+                extra_contract_blocks.append(block)
             if extra_contract_blocks:
                 inner_sections.append("\n\n".join(extra_contract_blocks))
     else:
@@ -534,10 +528,7 @@ def _format_repo_policy_section(repo_policy: RepoPolicy | None) -> str:
                 f"### {_sanitize_policy_inline(path)}\n{_neutralize_policy_prose(content)}"
             )
         for path, content in repo_policy.contract_excerpts.items():
-            if (
-                path in repo_policy.policy_excerpts
-                and repo_policy.policy_excerpts[path] == content
-            ):
+            if path in repo_policy.policy_excerpts:
                 continue
             excerpt_blocks.append(
                 f"### {_sanitize_policy_inline(path)}\n{_neutralize_policy_prose(content)}"

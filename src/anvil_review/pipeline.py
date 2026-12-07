@@ -59,7 +59,12 @@ from .models import (
     StageArtifact,
     StageTelemetry,
 )
-from .policy import RepoPolicy, load_repo_policy, resolve_contract_docs
+from .policy import (
+    RepoPolicy,
+    _normalize_relpath,
+    load_repo_policy,
+    resolve_contract_docs,
+)
 from .prompts import (
     JUDGE_VERDICT_SCHEMA,
     TIER_SPECIALISTS,
@@ -208,13 +213,6 @@ def _is_cancelled(cancel_event: Any) -> bool:
     if callable(cancel_event):
         return bool(cancel_event())
     return bool(getattr(cancel_event, "cancelled", False))
-
-
-def _normalize_relpath(relpath: str) -> str:
-    norm = relpath.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm.lstrip("/")
 
 
 def _is_non_executable_lockfile(relpath: str) -> bool:
@@ -1663,8 +1661,8 @@ def run_review_pipeline(
     )
     has_contract_config = bool(
         repo_policy.policy_docs.always_include
-        or repo_policy.policy_docs.charter_doc
         or repo_policy.contract_docs
+        or (repo_policy.policy_docs.charter_doc and not repo_policy.charter_excerpt)
     )
     if (
         resolved_tier != "skip"

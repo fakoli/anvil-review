@@ -773,3 +773,19 @@ def test_default_contract_total_bytes_cap_enforced(tmp_path: Path) -> None:
     total_bytes = sum(len(v.encode("utf-8")) for v in policy.contract_excerpts.values())
     assert total_bytes == MAX_CONTRACT_TOTAL_BYTES
     assert any("docs/D4.md omitted" in w for w in policy.warnings)
+
+
+def test_truncated_policy_excerpt_not_duplicated_by_always_include(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": '[policy_docs]\nalways_include = ["CONTRIBUTING.md"]\n',
+            "CONTRIBUTING.md": "C" * 50,
+        },
+        "truncated policy + always_include",
+    )
+    policy = load_repo_policy(repo, "HEAD", max_file_bytes=20, active_files=["src/app.py"])
+    assert policy.policy_excerpts["CONTRIBUTING.md"] == "C" * 20
+    assert "CONTRIBUTING.md" not in policy.contract_excerpts
+    assert policy.wrapped_policy_block.count("### CONTRIBUTING.md") == 1

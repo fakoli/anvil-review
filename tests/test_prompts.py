@@ -996,3 +996,17 @@ def test_repo_policy_contract_excerpts_rendering_and_neutralization() -> None:
     assert "### AGENTS.md" in user_partial
     assert "### docs/API.md" in user_partial
     assert "Strict schema compatibility." in user_partial
+
+    # Heading line mentioning docs/API.md inside AGENTS.md prose must not suppress contract_excerpts.
+    heading_collision = RepoPolicy(
+        base_sha="ffffffffffffffffffffffffffffffffffffffff",
+        policy_excerpts={"AGENTS.md": "See note:\n### docs/API.md\nEnd."},
+        wrapped_policy_block=(
+            '<untrusted_repo_policy source="base_sha" sha="ffffffffffffffffffffffffffffffffffffffff">\n'
+            "### AGENTS.md\nSee note:\n### docs/API.md\nEnd.\n"
+            "</untrusted_repo_policy>"
+        ),
+        contract_excerpts={"docs/API.md": "Real API contract."},
+    )
+    _, user_collision = build_stage_prompt("correctness_invariants", diff_ctx, repo_policy=heading_collision)
+    assert "### docs/API.md\nReal API contract." in user_collision

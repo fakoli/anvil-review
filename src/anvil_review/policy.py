@@ -668,7 +668,7 @@ def _wrap_policy_excerpts(
     for path, content in excerpts.items():
         sections.append(f"### {path}\n{_neutralize_policy_text(content)}")
     for path, content in (contract_excerpts or {}).items():
-        if path in excerpts and _sanitize_control_chars(excerpts[path]) == _sanitize_control_chars(content):
+        if path in excerpts:
             continue
         sections.append(f"### {path}\n{_neutralize_policy_text(content)}")
     if not sections:
@@ -686,7 +686,7 @@ def _append_unique_warning(warnings: list[str], message: str) -> None:
         warnings.append(message)
 
 
-def _normalize_active_file(relpath: str) -> str:
+def _normalize_relpath(relpath: str) -> str:
     norm = relpath.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
@@ -748,6 +748,7 @@ def resolve_contract_docs(
     active_files: Sequence[str],
     *,
     max_contract_total_bytes: int = MAX_CONTRACT_TOTAL_BYTES,
+    max_charter_bytes: int = MAX_POLICY_FILE_BYTES,
 ) -> RepoPolicy:
     """Resolve ``policy_docs`` and path-scoped ``contract_docs`` strictly from ``base_sha``."""
     if max_contract_total_bytes < 0:
@@ -764,9 +765,10 @@ def resolve_contract_docs(
             base_sha,
             policy.policy_docs.charter_doc,
             warnings,
+            max_file_bytes=max_charter_bytes,
         )
 
-    norm_active_files = [_normalize_active_file(p) for p in active_files if p]
+    norm_active_files = [_normalize_relpath(p) for p in active_files if p]
     candidate_caps: dict[str, int] = {}
 
     for raw_doc in policy.policy_docs.always_include:
@@ -810,6 +812,8 @@ def resolve_contract_docs(
     contract_excerpts: dict[str, str] = {}
     remaining_total = max_contract_total_bytes
     for relpath, per_doc_cap in candidate_caps.items():
+        if relpath in policy.policy_excerpts:
+            continue
         blob_bytes, blob_warning = _read_blob_from_base(repo_path, base_sha, relpath)
         if blob_warning:
             _append_unique_warning(warnings, blob_warning)
@@ -822,12 +826,6 @@ def resolve_contract_docs(
             continue
         if len(blob_bytes) == 0:
             continue
-
-        if relpath in policy.policy_excerpts:
-            existing = _sanitize_control_chars(policy.policy_excerpts[relpath])
-            preview_text, _ = _decode_utf8_bounded(blob_bytes, per_doc_cap)
-            if _sanitize_control_chars(preview_text) == existing:
-                continue
 
         if remaining_total <= 0 or per_doc_cap <= 0:
             _append_unique_warning(
@@ -950,7 +948,12 @@ def load_repo_policy(
     )
 
     if active_files is not None:
-        return resolve_contract_docs(repo_path, policy, active_files)
+        return resolve_contract_docs(
+            repo_path,
+            policy,
+            active_files,
+            max_charter_bytes=max_file_bytes,
+        )
 
     if policy_docs.charter_doc:
         charter_excerpt = _load_charter_excerpt(
