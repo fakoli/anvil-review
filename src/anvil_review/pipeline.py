@@ -2506,12 +2506,20 @@ def run_review_pipeline(
         execution_mode=execution_mode,
     )
     case.rounds.append(round_record)
-    t_render = time.monotonic()
-    rendered = render_case_bundle(case_path, case)
-    round_record.render_s = round(time.monotonic() - t_render, 3)
-    save_round_record(case_path, round_record)
-    save_case(case_path, case)
-    if host_session is not None:
+    if host_session is None:
+        save_round_record(case_path, round_record)
+        save_case(case_path, case)
+        t_render = time.monotonic()
+        rendered = render_case_bundle(case_path, case)
+        round_record.render_s = round(time.monotonic() - t_render, 3)
+        save_round_record(case_path, round_record)
+        save_case(case_path, case)
+    else:
+        t_render = time.monotonic()
+        rendered = render_case_bundle(case_path, case)
+        round_record.render_s = round(time.monotonic() - t_render, 3)
+        save_round_record(case_path, round_record)
+        save_case(case_path, case)
         try:
             host_session.cleanup()
         except (HostProtocolError, OSError) as host_clean_exc:
@@ -2519,9 +2527,11 @@ def run_review_pipeline(
                 f"Host session cleanup failed (delete {host_session.host_dir} manually if retrying): "
                 f"{host_clean_exc}"
             )
+            t_rerender = time.monotonic()
+            rendered = render_case_bundle(case_path, case)
+            round_record.render_s = round(round_record.render_s + (time.monotonic() - t_rerender), 3)
             save_round_record(case_path, round_record)
             save_case(case_path, case)
-            rendered = render_case_bundle(case_path, case)
     round_dict = round_record.to_dict()
 
     return {

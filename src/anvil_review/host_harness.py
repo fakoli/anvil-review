@@ -956,7 +956,7 @@ class HostSession:
             joined = "; ".join(mismatches)
             raise HostProtocolError(
                 f"Host session binding mismatch in session.json: {joined} "
-                "(remove --host-dir to start a fresh host session)"
+                f"(delete {self.host_dir} to start a fresh host session)"
             )
 
     def _ensure_initialized(self) -> None:
