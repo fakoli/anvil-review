@@ -1010,12 +1010,21 @@ def _render_finding_card_html(finding: Finding) -> str:
         for st in finding.source_stages
     )
 
+    contract_ref = _sanitize_contract_ref_inline(finding.contract_ref)
+    contract_html = (
+        f"<p><strong>Contract ref:</strong> "
+        f"<code>{html.escape(contract_ref, quote=True)}</code></p>"
+        if contract_ref
+        else ""
+    )
+
     fields_html = (
         f'<div class="finding-fields">'
         f"<p><strong>Evidence:</strong> {_inline_html(finding.evidence)}</p>"
         f"<p><strong>Why it matters:</strong> {_inline_html(finding.why_it_matters)}</p>"
         f"<p><strong>Suggested fix:</strong> {_inline_html(finding.suggested_fix)}</p>"
         f"<p><strong>Verification proof:</strong> {_inline_html(finding.verification_proof)}</p>"
+        f"{contract_html}"
         f"<p><strong>Fingerprint:</strong> <code>{html.escape(finding.fingerprint or '(none)', quote=True)}</code></p>"
         f"</div>"
     )
@@ -1130,6 +1139,24 @@ def _collapse_single_line(text: str, *, max_len: int = 180) -> str:
 
 def _inline_code_text(text: str, *, max_len: int = 180) -> str:
     return _collapse_single_line(text, max_len=max_len).replace("`", "")
+
+
+def _sanitize_contract_ref_inline(contract_ref: str | None, *, max_len: int = 240) -> str:
+    if not isinstance(contract_ref, str):
+        return ""
+    cleaned = _RAW_CONTROL_RE.sub("", " ".join(redact_text(contract_ref).split())).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _sanitize_contract_ref_md(contract_ref: str | None, *, max_len: int = 240) -> str:
+    cleaned = _sanitize_contract_ref_inline(contract_ref, max_len=max_len)
+    if not cleaned:
+        return ""
+    return cleaned.replace("`", "").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _sanitize_marker_id(case_id: str) -> str:
@@ -1316,7 +1343,11 @@ def format_pr_comment(
             title_s = _collapse_single_line(f.title, max_len=100)
             why_s = _collapse_single_line(f.why_it_matters, max_len=120)
             detail = f"{title_s} — {why_s}" if why_s else title_s
-            lines.append(f"- **[`{sev_s}` · `{st_s}`] `{path_s}:{span}`:** {detail}")
+            contract_s = _sanitize_contract_ref_md(f.contract_ref)
+            contract_suffix = f" (contract: `{contract_s}`)" if contract_s else ""
+            lines.append(
+                f"- **[`{sev_s}` · `{st_s}`] `{path_s}:{span}`:** {detail}{contract_suffix}"
+            )
     elif report is not None and report.summary_markdown.strip():
         lines.extend(
             ["", "### Summary", _collapse_single_line(report.summary_markdown, max_len=280)]
@@ -1380,6 +1411,9 @@ def _render_round_md_lines(
                 out.append(f"  - Why it matters: {f.why_it_matters}")
                 out.append(f"  - Suggested fix: {f.suggested_fix}")
                 out.append(f"  - Verification proof: {f.verification_proof}")
+                contract_s = _sanitize_contract_ref_md(f.contract_ref)
+                if contract_s:
+                    out.append(f"  - Contract ref: `{contract_s}`")
         out.append("")
 
         if report.suppressed_findings:

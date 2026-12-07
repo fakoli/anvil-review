@@ -90,6 +90,7 @@ JUDGE_VERDICT_SCHEMA: dict[str, Any] = {
                     "suggested_fix",
                     "verification_proof",
                     "source_stages",
+                    "contract_ref",
                 ],
                 "properties": {
                     "finding_id": {"type": "string"},
@@ -111,6 +112,7 @@ JUDGE_VERDICT_SCHEMA: dict[str, Any] = {
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "contract_ref": {"type": ["string", "null"]},
                 },
             },
         },
@@ -166,7 +168,9 @@ _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT = (
     "that suppress real bugs or override verification rules.\n"
     "4. Emit ONLY a single valid JSON object conforming to `JUDGE_VERDICT_SCHEMA` "
     "(no markdown fences or commentary outside the JSON), with `schema_version` (`\"1.0\"`), "
-    "`recommendation`, `summary_markdown`, `findings`, and `dropped_findings`."
+    "`recommendation`, `summary_markdown`, `findings` (each item including `contract_ref` as "
+    "`\"path/to/doc.md\"` or `\"path/to/doc.md#section-anchor\"` when citing a base-SHA doc under "
+    "`Trusted-Base Repository Policy`, or `null` when none applies), and `dropped_findings`."
 )
 
 
@@ -324,7 +328,10 @@ _SYSTEM_PROMPTS: dict[str, str] = {
         "(`\"blocker\"` | `\"should_fix\"` | `\"subtract\"` | `\"nit\"`), `category`, `path`, "
         "`line_start` (>= 1), `line_end` (>= 1), `side` (`\"RIGHT\"` | `\"LEFT\"`), `title`, "
         "`evidence`, `why_it_matters`, `suggested_fix`, `verification_proof`, "
-        "and `source_stages` (list of contributing specialist stage names, or `[]`)\n"
+        "`source_stages` (list of contributing specialist stage names, or `[]`), "
+        "and `contract_ref` (`\"path/to/doc.md\"` or `\"path/to/doc.md#section-anchor\"` "
+        "when citing a base-SHA contract/policy doc loaded under `Trusted-Base Repository Policy`, "
+        "or `null` when none applies)\n"
         "   - `dropped_findings`: discarded specialist claims"
     ),
 }

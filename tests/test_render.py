@@ -887,3 +887,105 @@ def test_render_host_delegated_banner_without_false_custody_failure(tmp_path: Pa
     assert "teardown: host_attested" in case_html
     assert "Host-delegated review (operator-attested)" in case_md
     assert "Host-delegated review (operator-attested)" in pr_comment
+
+
+def test_render_verified_contract_ref_and_injection_escaping(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case-contract-ref"
+    f_plain = Finding(
+        finding_id="F1",
+        severity="blocker",
+        category="contracts",
+        path="src/auth.py",
+        line_start=10,
+        line_end=12,
+        side="RIGHT",
+        title="Missing base-SHA check",
+        evidence="Loaded from head",
+        why_it_matters="Breaks blind policy boundary",
+        suggested_fix="Read from base_sha",
+        verification_proof="Inspected src/auth.py:10-12",
+        source_stages=["contracts_hygiene"],
+        fingerprint="fp-c1",
+        status="new",
+        inline_eligible=True,
+        inline_selected=True,
+        contract_ref="docs/contracts.md#3-blind-separation-of-duties",
+    )
+    f_injected = Finding(
+        finding_id="F2",
+        severity="should_fix",
+        category="contracts",
+        path="src/worker.py",
+        line_start=20,
+        line_end=20,
+        side="RIGHT",
+        title="Anchor injection check",
+        evidence="Test escaping",
+        why_it_matters="Avoid XSS/Markdown injection",
+        suggested_fix="Escape output",
+        verification_proof="Inspected src/worker.py:20",
+        source_stages=["contracts_hygiene"],
+        fingerprint="fp-c2",
+        status="new",
+        contract_ref="docs/contracts.md#<script>alert(1)</script>`\n## Injected",
+    )
+    f_empty = Finding(
+        finding_id="F3",
+        severity="nit",
+        category="style",
+        path="src/util.py",
+        line_start=1,
+        line_end=1,
+        side="RIGHT",
+        title="No contract ref",
+        evidence="Minor nit",
+        why_it_matters="Readability",
+        suggested_fix="Rename",
+        verification_proof="Inspected src/util.py:1",
+        source_stages=["subtraction"],
+        fingerprint="fp-c3",
+        status="new",
+        contract_ref="   ",
+    )
+
+    report = VerificationReport(
+        recommendation="Changes Requested",
+        summary_markdown="Summary",
+        verified_findings=[f_plain, f_injected, f_empty],
+        inline_findings=[f_plain],
+        counts={"blockers": 1, "should_fix": 1, "subtract": 0, "nits": 1, "verified": 3},
+    )
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-07T00:00:00+00:00",
+        base_sha="1111aaaa",
+        head_sha="2222bbbb",
+        prior_head_sha=None,
+        harness="claude",
+        summary=ReviewSummary(recommendation="Changes Requested", blockers=1, should_fix=1, nits=1, verified=3),
+        status="completed",
+        verification_report=report.to_dict(),
+    )
+    outs = render_case_bundle(
+        case_dir,
+        CaseRecord("c-ref", "Contract Ref", "org/repo", "main", "2026-12-07T00:00:00+00:00", [rnd]),
+    )
+    case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
+    case_md = Path(outs["case_md"]).read_text(encoding="utf-8")
+    pr_comment = Path(outs["pr_comment_md"]).read_text(encoding="utf-8")
+
+    _assert_strict_csp_html(case_html)
+    assert "<strong>Contract ref:</strong> <code>docs/contracts.md#3-blind-separation-of-duties</code>" in case_html
+    assert "<script>" not in case_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in case_html
+    assert case_html.count("<strong>Contract ref:</strong>") == 2
+
+    assert "  - Contract ref: `docs/contracts.md#3-blind-separation-of-duties`" in case_md
+    assert "<script>" not in case_md
+    assert "\n## Injected" not in case_md
+    assert case_md.count("Contract ref:") == 2
+
+    assert "(contract: `docs/contracts.md#3-blind-separation-of-duties`)" in pr_comment
+    assert "<script>" not in pr_comment
+    assert "\n## Injected" not in pr_comment
+    assert pr_comment.count("(contract:") == 2

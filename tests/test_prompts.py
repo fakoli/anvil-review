@@ -380,8 +380,10 @@ def test_judge_verdict_schema_and_judge_prompt() -> None:
         "suggested_fix",
         "verification_proof",
         "source_stages",
+        "contract_ref",
     }
     assert set(finding_schema["required"]) == expected_finding_required
+    assert finding_schema["properties"]["contract_ref"] == {"type": ["string", "null"]}
     assert finding_schema["properties"]["severity"] == {
         "type": "string",
         "enum": ["blocker", "should_fix", "subtract", "nit"],
@@ -413,6 +415,8 @@ def test_judge_verdict_schema_and_judge_prompt() -> None:
     assert "JUDGE_VERDICT_SCHEMA" in judge_sys
     assert "summary_markdown" in judge_sys
     assert "dropped_findings" in judge_sys
+    assert "contract_ref" in judge_sys
+    assert "Trusted-Base Repository Policy" in judge_sys
     assert "ANVIL_REVIEW_SUMMARY:" not in judge_sys
 
 
@@ -928,6 +932,7 @@ def test_stage2_candidate_claims_instruction_and_clean_pr_fast_path_prompts() ->
     assert "Verification Judge" in fast_sys
     assert "Clean-PR Confirmation" in fast_sys
     assert "JUDGE_VERDICT_SCHEMA" in fast_sys
+    assert "contract_ref" in fast_sys
     assert "ANVIL_REVIEW_SUMMARY:" not in fast_sys
     assert fast_user.startswith(shared)
     assert "## Stage 2.5 Deterministic Pre-Filter Summary" in fast_user

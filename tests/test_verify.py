@@ -1483,3 +1483,117 @@ def test_prefilter_candidate_claims_bounds_suppression_and_near_duplicates(tmp_p
     assert "Clean-PR fast path: `active`" in md
     assert "<system>" not in md
     assert "\n## System Role" not in md
+
+
+def test_finding_contract_ref_backward_compatibility_and_parsing() -> None:
+    # Existing v1.0 payloads without contract_ref load cleanly with contract_ref=None.
+    legacy = _raw_finding(finding_id="F1")
+    verdict = parse_judge_verdict(_verdict_json(findings=[legacy]))
+    assert len(verdict.findings) == 1
+    assert verdict.findings[0].contract_ref is None
+    assert Finding.from_dict(verdict.findings[0].to_dict()).contract_ref is None
+
+    # Missing, None, empty, whitespace-only, and non-string contract_ref normalize to None.
+    for raw_val in (None, "", "   ", 123, ["docs/contracts.md"]):
+        raw = {**_raw_finding(finding_id="F2"), "contract_ref": raw_val}
+        v = parse_judge_verdict(_verdict_json(findings=[raw]))
+        assert len(v.findings) == 1
+        assert v.findings[0].contract_ref is None
+        assert Finding.from_dict({**verdict.findings[0].to_dict(), "contract_ref": raw_val}).contract_ref is None
+
+    # Non-empty string preserves stripped outer whitespace.
+    raw_valid = {
+        **_raw_finding(finding_id="F3"),
+        "contract_ref": "  docs/contracts.md#section-1  ",
+    }
+    v_valid = parse_judge_verdict(_verdict_json(findings=[raw_valid]))
+    assert len(v_valid.findings) == 1
+    assert v_valid.findings[0].contract_ref == "docs/contracts.md#section-1"
+    assert Finding.from_dict(v_valid.findings[0].to_dict()).contract_ref == "docs/contracts.md#section-1"
+
+
+def test_verify_judge_verdict_contract_ref_base_sha_grounding(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    base_sha = _commit_files(
+        repo,
+        {
+            "app.py": "def run():\n    return 1\n",
+            "docs/contracts.md": "# Contracts\n\n## Blind Review\nMust stay blind.\n",
+            "docs/sub/policy.md": "# Sub Policy\n",
+        },
+        "base",
+    )
+    (repo / "docs/symlink.md").symlink_to("contracts.md")
+    _git(repo, "add", "docs/symlink.md")
+    _git(repo, "commit", "-m", "add symlink")
+    # Re-anchor base_sha to include symlink in base_sha too.
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    head_sha = _commit_files(
+        repo,
+        {
+            "app.py": "def run():\n    return bad()\n",
+            "docs/head_only.md": "# Added in PR head\n",
+        },
+        "head",
+    )
+    diff_ctx = collect_diff_context(repo, base_sha, head_sha)
+
+    # 1. Valid base_sha path and path#anchor are normalized, preserved, and keep fingerprint identical.
+    f_plain = {**_raw_finding(finding_id="F1", line_start=2, line_end=2), "contract_ref": "docs//contracts.md"}
+    f_anchor = {
+        **_raw_finding(
+            finding_id="F2",
+            category="contracts",
+            line_start=1,
+            line_end=1,
+            title="Second issue",
+            evidence="other",
+        ),
+        "contract_ref": "  docs//sub/policy.md#sub-policy  ",
+    }
+    no_ref_report = verify_judge_verdict(
+        _verdict_json(findings=[_raw_finding(finding_id="F1", line_start=2, line_end=2)]),
+        repo=repo,
+        diff_ctx=diff_ctx,
+    )
+    with_ref_report = verify_judge_verdict(
+        _verdict_json(findings=[f_plain, f_anchor]),
+        repo=repo,
+        diff_ctx=diff_ctx,
+    )
+    assert len(with_ref_report.verified_findings) == 2
+    assert with_ref_report.verified_findings[0].contract_ref == "docs/contracts.md"
+    assert with_ref_report.verified_findings[1].contract_ref == "docs/sub/policy.md#sub-policy"
+    assert (
+        with_ref_report.verified_findings[0].fingerprint
+        == no_ref_report.verified_findings[0].fingerprint
+    )
+    assert not any("stripped_invalid_contract_ref" in n for n in with_ref_report.notes)
+
+    # 2. Invalid / head-only / symlink / traversal / control-char refs are stripped without dropping findings.
+    bad_refs = [
+        ("F_HEAD", "docs/head_only.md#added", "missing_path_at_base"),
+        ("F_MISSING", "docs/nonexistent.md", "missing_path_at_base"),
+        ("F_SYMLINK", "docs/symlink.md", "non_regular_file"),
+        ("F_TREE", "docs", "non_regular_file"),
+        ("F_TRAV", "../secrets.md", "invalid_path"),
+        ("F_ABS", "/etc/passwd", "invalid_path"),
+        ("F_BACKSLASH", "docs\\contracts.md", "invalid_path"),
+        ("F_COLON", ":HEAD:docs/contracts.md", "invalid_path"),
+        ("F_CTRL_PATH", "docs/contracts.md\x00#x", "invalid_path"),
+        ("F_CTRL_ANCHOR", "docs/contracts.md#sec\n## Injected", "invalid_anchor"),
+        ("F_EMPTY_ANCHOR", "docs/contracts.md#", "invalid_anchor"),
+    ]
+    for fid, bad_ref, expected_reason in bad_refs:
+        payload = {
+            **_raw_finding(finding_id=fid, line_start=2, line_end=2),
+            "contract_ref": bad_ref,
+        }
+        rep = verify_judge_verdict(_verdict_json(findings=[payload]), repo=repo, diff_ctx=diff_ctx)
+        assert len(rep.verified_findings) == 1, f"{fid} should not be dropped"
+        assert rep.verified_findings[0].contract_ref is None
+        assert any(
+            "stripped_invalid_contract_ref:" in n and fid in n and expected_reason in n
+            for n in rep.notes
+        ), f"Expected stripped note ({expected_reason}) for {fid}, got {rep.notes}"

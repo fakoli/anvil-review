@@ -13,7 +13,12 @@ from typing import Any
 
 from .git_context import DiffContext, FileDiff
 from .models import ReviewSummary
-from .policy import RepoPolicy, SuppressionRule, glob_match
+from .policy import (
+    RepoPolicy,
+    SuppressionRule,
+    _normalize_safe_repo_relpath,
+    glob_match,
+)
 
 
 SCHEMA_VERSION = "1.0"
@@ -121,6 +126,7 @@ class Finding:
     inline_eligible: bool = False
     inline_selected: bool = False
     suppression_rule: str | None = None
+    contract_ref: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the Finding to a JSON-compatible dictionary."""
@@ -159,6 +165,7 @@ class Finding:
                 if data.get("suppression_rule") is not None
                 else None
             ),
+            contract_ref=_normalize_raw_contract_ref(data.get("contract_ref")),
         )
 
 
@@ -457,6 +464,14 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _normalize_raw_contract_ref(value: Any) -> str | None:
+    """Normalize an optional Finding.contract_ref string, returning None when absent/empty."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 def _copy_finding(finding: Finding) -> Finding:
     return Finding(
         finding_id=finding.finding_id,
@@ -478,6 +493,7 @@ def _copy_finding(finding: Finding) -> Finding:
         inline_eligible=finding.inline_eligible,
         inline_selected=finding.inline_selected,
         suppression_rule=finding.suppression_rule,
+        contract_ref=_normalize_raw_contract_ref(finding.contract_ref),
     )
 
 
@@ -743,6 +759,7 @@ def _validate_candidate_finding(raw: Any) -> tuple[Finding | None, DroppedFindin
         verification_proof=raw["verification_proof"],
         source_stages=list(source_stages),
         schema_version=SCHEMA_VERSION,
+        contract_ref=_normalize_raw_contract_ref(raw.get("contract_ref")),
     )
     return finding, None
 
@@ -869,6 +886,127 @@ def _normalize_finding_path(raw_path: str) -> str | None:
     if any(part in ("", ".", "..") or part.lower() == ".git" for part in parts):
         return None
     return "/".join(parts)
+
+
+def _normalize_contract_ref_path(raw_doc_path: str) -> str | None:
+    """Validate and normalize a contract_ref document path relative to base_sha."""
+    if not isinstance(raw_doc_path, str):
+        return None
+    stripped = raw_doc_path.strip()
+    if not stripped:
+        return None
+    if len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha():
+        return None
+    norm = _normalize_safe_repo_relpath(stripped)
+    if norm is None:
+        return None
+    if any(part.lower() == ".git" for part in norm.split("/")):
+        return None
+    return norm
+
+
+def _check_base_regular_blob(
+    repo_path: Path,
+    base_rev: str,
+    relpath: str,
+    *,
+    cache: dict[str, tuple[bool, str]],
+) -> tuple[bool, str]:
+    cached = cache.get(relpath)
+    if cached is not None:
+        return cached
+
+    tree_proc = _run_git_bytes(
+        repo_path, ["ls-tree", "-z", "--end-of-options", base_rev, "--", relpath]
+    )
+    if tree_proc.returncode != 0:
+        err = tree_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-tree failed for {base_rev!r}: {err}")
+
+    listing = tree_proc.stdout
+    if not listing:
+        res = (False, "missing_path_at_base")
+        cache[relpath] = res
+        return res
+
+    first_entry = listing.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    header, _, entry_path = first_entry.partition("\t")
+    parts = header.split()
+    if len(parts) < 3 or entry_path != relpath:
+        res = (False, "missing_path_at_base")
+        cache[relpath] = res
+        return res
+
+    mode, obj_type = parts[0], parts[1]
+    if obj_type != "blob" or mode not in ("100644", "100755"):
+        res = (False, "non_regular_file")
+        cache[relpath] = res
+        return res
+
+    res = (True, "")
+    cache[relpath] = res
+    return res
+
+
+def _verify_finding_contract_ref(
+    finding: Finding,
+    *,
+    repo_path: Path,
+    base_sha: str,
+    contract_cache: dict[str, tuple[bool, str]],
+    notes: list[str],
+) -> None:
+    """Verify finding.contract_ref strictly against base_sha; strip invalid refs with a note."""
+    raw_ref = _normalize_raw_contract_ref(finding.contract_ref)
+    if raw_ref is None:
+        finding.contract_ref = None
+        return
+
+    raw_doc_path, has_hash, raw_anchor = raw_ref.partition("#")
+    norm_doc_path = _normalize_contract_ref_path(raw_doc_path)
+    if norm_doc_path is None:
+        finding.contract_ref = None
+        notes.append(
+            f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> invalid_path"
+        )
+        return
+
+    anchor = ""
+    if has_hash:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_anchor):
+            finding.contract_ref = None
+            notes.append(
+                f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> invalid_anchor"
+            )
+            return
+        anchor = raw_anchor.strip()
+        if not anchor or "#" in anchor:
+            finding.contract_ref = None
+            notes.append(
+                f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> invalid_anchor"
+            )
+            return
+
+    try:
+        base_rev = _validate_git_ref(base_sha, allow_worktree=False)
+    except ValueError:
+        finding.contract_ref = None
+        notes.append(
+            f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> invalid_base_sha"
+        )
+        return
+
+    ok, reason = _check_base_regular_blob(
+        repo_path, base_rev, norm_doc_path, cache=contract_cache
+    )
+    if not ok:
+        finding.contract_ref = None
+        notes.append(
+            f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> {reason}"
+        )
+        return
+
+    finding.contract_ref = f"{norm_doc_path}#{anchor}" if has_hash else norm_doc_path
 
 
 def _validate_git_ref(ref: str, *, allow_worktree: bool = False) -> str:
@@ -1456,6 +1594,8 @@ def _deduplicate_findings(
                     )
                 )
                 matched_winner.source_stages = merged_stages
+                if not matched_winner.contract_ref and candidate.contract_ref:
+                    matched_winner.contract_ref = candidate.contract_ref
                 dropped.append(_make_dropped_from_finding(candidate, reason="duplicate"))
         kept.extend(bucket_kept)
 
@@ -1706,6 +1846,7 @@ def verify_judge_verdict(
 
     by_path, by_old_path = _build_file_diff_indexes(diff_ctx.file_diffs)
     blob_cache: dict[tuple[str, str], _BlobInfo] = {}
+    contract_cache: dict[str, tuple[bool, str]] = {}
 
     dropped_deterministic: list[DroppedFinding] = []
     for d in parsed_verdict.dropped_deterministic:
@@ -1739,6 +1880,13 @@ def verify_judge_verdict(
             )
             continue
 
+        _verify_finding_contract_ref(
+            finding,
+            repo_path=repo_path,
+            base_sha=diff_ctx.base_sha,
+            contract_cache=contract_cache,
+            notes=notes,
+        )
         finding.inline_eligible = inline_eligible
         finding.fingerprint = compute_finding_fingerprint(finding)
         valid_findings.append(finding)

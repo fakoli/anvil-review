@@ -15,7 +15,7 @@ from .github_client import GitHubAPIError, GitHubAppClient
 from .models import CaseRecord, ReviewSummary, RoundRecord
 from .queue_store import QueueStore, ReviewJob
 from .redact import redact_data, redact_text
-from .render import format_pr_comment
+from .render import _sanitize_contract_ref_md, format_pr_comment
 from .verify import (
     DEFAULT_MAX_INLINE_COMMENTS,
     Finding,
@@ -382,6 +382,7 @@ def format_inline_comment_body(
     title = redact_text(finding.title).strip()
     evidence = redact_text(finding.evidence).strip()
     suggested_fix = redact_text(finding.suggested_fix).strip()
+    contract_ref = _sanitize_contract_ref_md(finding.contract_ref)
 
     header = f"**[{sev}]** `{fid}`: {title}" if fid else f"**[{sev}]** {title}"
     parts = [header]
@@ -389,6 +390,8 @@ def format_inline_comment_body(
         parts.append(f"**Evidence:** {evidence}")
     if suggested_fix:
         parts.append(f"**Suggested fix:** {suggested_fix}")
+    if contract_ref:
+        parts.append(f"**Contract ref:** `{contract_ref}`")
     safe_url = _validate_http_url(details_url, for_markdown_link=True)
     if safe_url is not None:
         parts.append(f"[View Case File]({safe_url})")

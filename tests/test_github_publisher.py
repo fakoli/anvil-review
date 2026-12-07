@@ -1699,3 +1699,23 @@ def test_on_interrupted_edge_paths_cache_miss_404_fallback_non_numeric_app_and_p
     list_urls = [c[1] for c in state["calls"] if c[0] == "GET" and "/check-runs" in c[1]]
     assert list_urls and "app_id=" not in list_urls[-1]
     store.close()
+
+
+def test_format_inline_comment_body_includes_sanitized_contract_ref() -> None:
+    from anvil_review.github_publisher import format_inline_comment_body
+
+    f_with_ref = _make_finding("F1")
+    f_with_ref.contract_ref = "docs/contracts.md#3-blind-separation-of-duties"
+    body = format_inline_comment_body(f_with_ref)
+    assert "**Contract ref:** `docs/contracts.md#3-blind-separation-of-duties`" in body
+
+    f_injected = _make_finding("F2")
+    f_injected.contract_ref = "docs/contracts.md#<script>bad</script>`\n## Break"
+    body_inj = format_inline_comment_body(f_injected)
+    assert "<script>" not in body_inj
+    assert "\n## Break" not in body_inj
+    assert "**Contract ref:** `docs/contracts.md#&lt;script&gt;bad&lt;/script&gt; ## Break`" in body_inj
+
+    f_empty = _make_finding("F3")
+    f_empty.contract_ref = "   "
+    assert "**Contract ref:**" not in format_inline_comment_body(f_empty)
