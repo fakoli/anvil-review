@@ -834,3 +834,56 @@ def test_render_surfaces_stage_model_and_effort_with_html_escaping(tmp_path: Pat
     case_md = Path(outs["case_md"]).read_text(encoding="utf-8")
     assert "`gpt-<judge>`" in case_md
     assert "effort=`high`" in case_md
+
+
+def test_render_host_delegated_banner_without_false_custody_failure(tmp_path: Path) -> None:
+    from anvil_review.render import render_case_bundle
+
+    case_dir = tmp_path / "case-host-banner"
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-07T00:00:00+00:00",
+        base_sha="1111aaaa",
+        head_sha="2222bbbb",
+        prior_head_sha=None,
+        harness="host",
+        stage_harnesses={"verifier_judge": "host"},
+        stage_models={"verifier_judge": "host-attested:claude-opus-5-5"},
+        stages={
+            "verifier_judge": StageArtifact(
+                stage="verifier_judge",
+                harness="host",
+                model="claude-opus-5-5",
+                resolved_model="host-attested:claude-opus-5-5",
+                exit_code=0,
+                duration_s=0.4,
+                report_relpath="rounds/round-01/verifier_judge.md",
+                prompt_sha256="abc123",
+            ),
+        },
+        summary=ReviewSummary(recommendation="Approve"),
+        status="completed",
+        execution_mode="host",
+        sandbox_receipt={
+            "backend": "local",
+            "custody_verified": False,
+            "teardown_status": "host_attested",
+            "host_attested_stages": ["verifier_judge"],
+            "stages": {},
+        },
+    )
+    outs = render_case_bundle(
+        case_dir,
+        CaseRecord("c-host", "Host Review", "org/repo", "main", "2026-12-07T00:00:00+00:00", [rnd]),
+    )
+    case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
+    case_md = Path(outs["case_md"]).read_text(encoding="utf-8")
+    pr_comment = Path(outs["pr_comment_md"]).read_text(encoding="utf-8")
+
+    _assert_strict_csp_html(case_html)
+    assert "Host-delegated review (operator-attested)" in case_html
+    assert '<div class="banner bad">' not in case_html
+    assert "host-attested (unverified)" in case_html
+    assert "teardown: host_attested" in case_html
+    assert "Host-delegated review (operator-attested)" in case_md
+    assert "Host-delegated review (operator-attested)" in pr_comment

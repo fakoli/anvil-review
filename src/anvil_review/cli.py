@@ -64,6 +64,7 @@ from .harnesses import (
     validate_model_name,
     validate_stage_value_map,
 )
+from .host_harness import HostProtocolError
 from .models import REVIEW_TIERS, SCHEMA_VERSION
 from .pipeline import (
     CONCURRENCY_PRESETS,
@@ -369,6 +370,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail the review round if any Stage 2 specialist fails",
     )
+    p_run.add_argument(
+        "--host-dir",
+        default=None,
+        help="Work-order directory for host-delegated stages (default: <out>/.host)",
+    )
+    p_run.add_argument(
+        "--trust",
+        choices=("trusted", "untrusted"),
+        default="trusted",
+        help="Input trust classification (default: trusted; 'untrusted' rejects host harness)",
+    )
     p_run.add_argument("--json", action="store_true", help="Emit JSON summary")
 
     p_ren = sub.add_parser("render", help="Re-render static HTML/Markdown from an existing Case File")
@@ -661,6 +673,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--allow-simulated", action="store_true", help="Allow mock/simulated eval receipts")
     p_val.add_argument("--allow-non-independent", action="store_true", help="Allow non-independent judge flags")
     p_val.add_argument("--allow-degraded", action="store_true", help="Allow degraded rounds in Case Files/comparisons")
+    p_val.add_argument("--allow-host-delegated", action="store_true", help="Allow host-delegated or mixed rounds in Case Files")
     p_val.add_argument("--require-winner", action="store_true", help="Require a selected winner in corpus comparison")
     p_val.add_argument("--skip-redaction-check", action="store_true", help="Skip secret-redaction scan on Case Files")
     p_val.add_argument("--out", default=None, help="Optional output validation JSON report path")
@@ -1024,16 +1037,6 @@ def _handle_run(args: argparse.Namespace) -> int:
         specialists = parsed_stages
 
     overrides = _parse_stage_overrides(args.stage_harness)
-    cli_harness_models = _parse_kv_overrides(
-        getattr(args, "harness_model", ()),
-        flag_name="--harness-model",
-        spec_label="HARNESS=MODEL",
-    )
-    reject_host_harness(
-        args.harness,
-        stage_harnesses=overrides,
-        harness_models=cli_harness_models,
-    )
     (
         model,
         effort,
@@ -1133,6 +1136,8 @@ def _handle_run(args: argparse.Namespace) -> int:
             cancel_event=cancel_event,
             include_language_hints=not args.no_language_hints,
             strict_specialists=args.strict_specialists,
+            host_dir=args.host_dir,
+            trust=args.trust,
         )
     finally:
         try:
@@ -1147,6 +1152,20 @@ def _handle_run(args: argparse.Namespace) -> int:
                     signal.SIGTERM,
                     prev_sigterm if prev_sigterm is not None else signal.SIG_DFL,
                 )
+
+    if result.get("status") == "awaiting_host":
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            pending_list = [str(x) for x in (result.get("pending_stages") or [])]
+            stale_list = [str(x) for x in (result.get("stale_stages") or [])]
+            stale_note = f", stale={','.join(stale_list)}" if stale_list else ""
+            print(
+                f"Round {result['round_number']} awaiting_host "
+                f"(pending={','.join(pending_list) or 'none'}{stale_note}): "
+                f"host_dir={result.get('host_dir')}"
+            )
+        return 3
 
     if public_base_url is not None:
         out_path = Path(args.out).resolve()
@@ -1519,6 +1538,7 @@ def _handle_validate(args: argparse.Namespace) -> int:
                 args.case_dir,
                 require_completed=not args.allow_degraded,
                 check_redaction=not args.skip_redaction_check,
+                allow_host_delegated=args.allow_host_delegated,
             )
         )
     if not reports:
@@ -1613,7 +1633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return handler(args)
-    except (ValueError, CompareConfigError, json.JSONDecodeError) as exc:
+    except (ValueError, CompareConfigError, json.JSONDecodeError, HostProtocolError) as exc:
         print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
         return 2
     except (

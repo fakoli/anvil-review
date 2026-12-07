@@ -2802,11 +2802,11 @@ def test_run_host_harness_diagnostic_and_eval_judge_instance_check(
     out_dir = tmp_path / "case-host-run"
     manifest_path = _write_eval_manifest(tmp_path)
 
+    # Unpinned host runs still fail closed on missing explicit model (exit 2).
     for extra_args in (
         ["--harness", "host"],
         ["--harness", " HOST "],
-        ["--stage-harness", "security=Host"],
-        ["--harness-model", "host=m1"],
+        ["--stage-harness", "correctness_invariants=Host"],
     ):
         rc = main(
             [
@@ -2822,7 +2822,7 @@ def test_run_host_harness_diagnostic_and_eval_judge_instance_check(
         )
         assert rc == 2
         err_payload = json.loads(capsys.readouterr().err)
-        assert err_payload["error"] == HOST_HARNESS_RUN_ONLY_ERROR
+        assert "Explicit model selection is required" in err_payload["error"]
 
     class HostNamedHarness(MockHarness):
         name = "host"
@@ -3215,4 +3215,243 @@ def test_cli_concurrency_preset_and_local_endpoint_warnings(
     assert rc_eval == 0
     assert captured_eval["max_workers"] == 1
     assert capsys.readouterr().err == ""
+
+
+def test_cli_run_host_exit3_guards_validate_and_cleanup(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = tmp_path / "case-host-cli"
+
+    # 1. Safety guards all fail closed with exit code 2
+    for bad_args in (
+        ["--out", str(out_dir), "--trust", "untrusted"],
+        ["--out", str(out_dir), "--sandbox-backend", "openshell"],
+        ["--out", str(repo / "inside-out")],
+        ["--out", str(out_dir), "--host-dir", str(repo / "inside-host")],
+    ):
+        rc_bad = main(
+            [
+                "run",
+                "--repo",
+                str(repo),
+                "--base",
+                base_sha,
+                "--harness",
+                "host",
+                "--model",
+                "claude-opus-5-5",
+                *bad_args,
+            ]
+        )
+        assert rc_bad == 2
+        assert json.loads(capsys.readouterr().err)["ok"] is False
+
+    # 2. Awaiting-host exits 3 BEFORE --public-base-url rendering or case.json/round.json writes
+    rc1 = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(out_dir),
+            "--harness",
+            "host",
+            "--model",
+            "claude-opus-5-5",
+            "--tier",
+            "light",
+            "--public-base-url",
+            "https://reviews.example.test",
+            "--json",
+        ]
+    )
+    assert rc1 == 3
+    p1 = json.loads(capsys.readouterr().out)
+    assert p1["status"] == "awaiting_host"
+    assert not (out_dir / "case.json").exists()
+    assert not (out_dir / "case.html").exists()
+    assert not (out_dir / "rounds" / "round-01" / "round.json").exists()
+
+    # Corrupted answer JSON fails with exit 2 (HostProtocolError)
+    first_task = p1["pending_tasks"][0]
+    Path(first_task["answer_abs_path"]).write_text("ok", encoding="utf-8")
+    Path(first_task["answer_meta_abs_path"]).write_text("{corrupt", encoding="utf-8")
+    rc_corrupt = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(out_dir),
+            "--harness",
+            "host",
+            "--model",
+            "claude-opus-5-5",
+            "--tier",
+            "light",
+            "--json",
+        ]
+    )
+    assert rc_corrupt == 2
+    assert json.loads(capsys.readouterr().err)["ok"] is False
+
+    # Populate valid Stage 2 answers -> Stage 3 exits 3
+    for task in p1["pending_tasks"]:
+        Path(task["answer_abs_path"]).write_text(
+            "Clean.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n",
+            encoding="utf-8",
+        )
+        Path(task["answer_meta_abs_path"]).write_text(
+            json.dumps(
+                {
+                    "model": task["required_model"],
+                    "prompt_sha256": task["prompt_sha256"],
+                }
+            ),
+            encoding="utf-8",
+        )
+    rc2 = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(out_dir),
+            "--harness",
+            "host",
+            "--model",
+            "claude-opus-5-5",
+            "--tier",
+            "light",
+            "--public-base-url",
+            "https://reviews.example.test",
+            "--json",
+        ]
+    )
+    assert rc2 == 3
+    p2 = json.loads(capsys.readouterr().out)
+    assert p2["pending_stages"] == ["verifier_judge"]
+    assert not (out_dir / "case.json").exists()
+
+    # Populate Stage 3 answer -> completes with exit 0, renders public links, purges .host
+    j_task = p2["pending_tasks"][0]
+    Path(j_task["answer_abs_path"]).write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "recommendation": "Approve",
+                "summary_markdown": "Clean.",
+                "findings": [],
+                "dropped_findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    Path(j_task["answer_meta_abs_path"]).write_text(
+        json.dumps(
+            {
+                "model": j_task["required_model"],
+                "prompt_sha256": j_task["prompt_sha256"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc3 = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(out_dir),
+            "--harness",
+            "host",
+            "--model",
+            "claude-opus-5-5",
+            "--tier",
+            "light",
+            "--public-base-url",
+            "https://reviews.example.test",
+            "--json",
+        ]
+    )
+    assert rc3 == 0
+    p3 = json.loads(capsys.readouterr().out)
+    assert p3["status"] == "completed"
+    assert p3["execution_mode"] == "host"
+    assert not (out_dir / ".host").exists()
+    assert "https://reviews.example.test/cases/" in (out_dir / "pr-comment.md").read_text(
+        encoding="utf-8"
+    )
+
+    # validate --case-dir fails without --allow-host-delegated and passes with it
+    rc_val_fail = main(["validate", "--case-dir", str(out_dir), "--json"])
+    assert rc_val_fail == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    rc_val_ok = main(
+        ["validate", "--case-dir", str(out_dir), "--allow-host-delegated", "--json"]
+    )
+    assert rc_val_ok == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    # Working tree mutation under --head WORKTREE fails with exit 1 and purges .host
+    wt_out = tmp_path / "case-wt-cli"
+    (repo / "app.py").write_text("def hello():\n    return 'dirty'\n", encoding="utf-8")
+    rc_wt1 = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--head",
+            "WORKTREE",
+            "--out",
+            str(wt_out),
+            "--harness",
+            "host",
+            "--model",
+            "claude-opus-5-5",
+            "--tier",
+            "light",
+            "--json",
+        ]
+    )
+    assert rc_wt1 == 3
+    _ = capsys.readouterr()
+    (repo / "app.py").write_text("def hello():\n    return 'mutated'\n", encoding="utf-8")
+    rc_wt2 = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--head",
+            "WORKTREE",
+            "--out",
+            str(wt_out),
+            "--harness",
+            "host",
+            "--model",
+            "claude-opus-5-5",
+            "--tier",
+            "light",
+            "--json",
+        ]
+    )
+    assert rc_wt2 == 1
+    wt_res = json.loads(capsys.readouterr().out)
+    assert wt_res["status"] == "failed"
+    assert not (wt_out / ".host").exists()
 

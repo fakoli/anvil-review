@@ -167,3 +167,76 @@ def test_validate_case_dir_checks_custody_and_redaction(tmp_path: Path) -> None:
     combined = combine_validation_reports([rep_ok, rep_leak])
     assert combined["ok"] is False
     assert combined["target_count"] == 2
+
+
+def test_validate_case_dir_gates_host_delegated_and_mixed_rounds(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case-host"
+    (case_dir / "assets").mkdir(parents=True)
+    (case_dir / "rounds" / "round-01").mkdir(parents=True)
+    (case_dir / "case.md").write_text("# Host Case\n", encoding="utf-8")
+    (case_dir / "pr-comment.md").write_text("Host comment\n", encoding="utf-8")
+    (case_dir / "case.html").write_text("<html>Host</html>\n", encoding="utf-8")
+    (case_dir / "assets" / "style.css").write_text("body{}\n", encoding="utf-8")
+
+    host_round = {
+        "round_number": 1,
+        "status": "completed",
+        "execution_mode": "host",
+        "harness": "host",
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": False,
+            "teardown_status": "host_attested",
+            "host_attested_stages": ["verifier_judge"],
+            "stages": {},
+        },
+    }
+    (case_dir / "case.json").write_text(json.dumps({"rounds": [host_round]}), encoding="utf-8")
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(host_round), encoding="utf-8"
+    )
+
+    rep_denied = validate_case_dir(case_dir)
+    assert rep_denied["ok"] is False
+    denied_ids = {c["id"]: c["passed"] for c in rep_denied["checks"]}
+    assert denied_ids["host_delegated"] is False
+    assert denied_ids["round_custody"] is False
+
+    rep_allowed = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_allowed["ok"] is True
+    assert rep_allowed["metadata"]["execution_mode"] == "host"
+
+    # Forged custody_verified=True on a host-delegated round fails honest attestation check.
+    forged_round = dict(host_round)
+    forged_round["sandbox_receipt"] = {
+        "backend": "local",
+        "custody_verified": True,
+        "teardown_status": "host_attested",
+        "host_attested_stages": ["verifier_judge"],
+    }
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(forged_round), encoding="utf-8"
+    )
+    rep_forged = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_forged["ok"] is False
+
+    # Mixed round with verified CLI stage receipt passes only with allow_host_delegated=True.
+    mixed_round = {
+        "round_number": 1,
+        "status": "completed",
+        "execution_mode": "mixed",
+        "harness": "host",
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": False,
+            "teardown_status": "completed",
+            "host_attested_stages": ["verifier_judge"],
+            "stages": {"contracts_hygiene": {"custody_verified": True}},
+        },
+    }
+    (case_dir / "case.json").write_text(json.dumps({"rounds": [mixed_round]}), encoding="utf-8")
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(mixed_round), encoding="utf-8"
+    )
+    assert validate_case_dir(case_dir)["ok"] is False
+    assert validate_case_dir(case_dir, allow_host_delegated=True)["ok"] is True

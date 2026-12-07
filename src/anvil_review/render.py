@@ -1187,6 +1187,17 @@ def _judge_report_relpath(
     return rel
 
 
+def _is_host_delegated_round(rnd: RoundRecord) -> bool:
+    receipt = rnd.sandbox_receipt or {}
+    return (
+        rnd.execution_mode in {"host", "mixed"}
+        or rnd.harness == "host"
+        or any(v == "host" for v in rnd.stage_harnesses.values())
+        or receipt.get("teardown_status") == "host_attested"
+        or bool(receipt.get("host_attested_stages"))
+    )
+
+
 def format_pr_comment(
     case: CaseRecord,
     round_rec: RoundRecord | None = None,
@@ -1250,6 +1261,12 @@ def format_pr_comment(
         f"**Dropped on verification:** {counts['dropped']} "
         f"(judge: {counts['dropped_judge']}, deterministic: {counts['dropped_deterministic']})",
     ]
+
+    if _is_host_delegated_round(target_round):
+        lines.append(
+            "- **Execution notice:** Host-delegated review (operator-attested) "
+            f"(`execution_mode={_inline_code_text(target_round.execution_mode)}`)"
+        )
 
     if target_round.status in {"skipped", "degraded", "failed"} or target_round.status_reason:
         reason = _collapse_single_line(
@@ -1323,6 +1340,12 @@ def _render_round_md_lines(
         f"- **Status:** `{rnd.status}` · **Tier:** `{rnd.resolved_tier}` (requested `{rnd.review_tier}`) · "
         f"**Sandbox:** `{rnd.sandbox_backend}`",
     ]
+    if _is_host_delegated_round(rnd):
+        out.append(
+            "> **Host-delegated review (operator-attested):** "
+            f"execution_mode=`{rnd.execution_mode}`"
+        )
+        out.append("")
     if rnd.status_reason:
         out.append(f"- **Status reason:** {rnd.status_reason}")
     if rnd.sandbox_receipt:
@@ -1554,18 +1577,40 @@ def render_case_bundle(
 
             # Round metadata, sandbox receipt, policy warnings, findings & dropped audit
             receipt = rnd.sandbox_receipt or {}
+            is_host_delegated = _is_host_delegated_round(rnd)
             custody_val = receipt.get("custody_verified")
             teardown_val = str(receipt.get("teardown_status", "not_applicable"))
-            custody_txt = (
-                "verified" if custody_val is True else ("unverified" if custody_val is False else "n/a")
-            )
-            custody_cls = "ok" if custody_val is True else ("bad" if custody_val is False else "muted")
+            if is_host_delegated and custody_val is False:
+                custody_txt = "host-attested (unverified)"
+                custody_cls = "warn"
+            else:
+                custody_txt = (
+                    "verified" if custody_val is True else ("unverified" if custody_val is False else "n/a")
+                )
+                custody_cls = "ok" if custody_val is True else ("bad" if custody_val is False else "muted")
+
+            host_banner_html = ""
+            if is_host_delegated:
+                attested_stages = receipt.get("host_attested_stages")
+                if isinstance(attested_stages, list) and attested_stages:
+                    stages_txt = ", ".join(str(s) for s in attested_stages)
+                    stages_suffix = f"; host stages: <code>{html.escape(stages_txt, quote=True)}</code>"
+                else:
+                    stages_suffix = ""
+                host_banner_html = (
+                    '<div class="banner info">'
+                    "<strong>Host-delegated review (operator-attested):</strong> "
+                    f"execution_mode=<code>{html.escape(rnd.execution_mode, quote=True)}</code>"
+                    f"{stages_suffix}."
+                    "</div>"
+                )
 
             banner_html = ""
-            if rnd.status in {"degraded", "failed", "skipped"} or rnd.status_reason or custody_val is False:
+            custody_failure = (not is_host_delegated) and custody_val is False
+            if rnd.status in {"degraded", "failed", "skipped"} or rnd.status_reason or custody_failure:
                 banner_cls = (
                     "bad"
-                    if (rnd.status == "failed" or custody_val is False)
+                    if (rnd.status == "failed" or custody_failure)
                     else ("warn" if rnd.status == "degraded" else "info")
                 )
                 reason_msg = rnd.status_reason or f"Round status: {rnd.status}"
@@ -1658,9 +1703,10 @@ def render_case_bundle(
                 f'<p class="meta">Head <code>{html.escape(rnd.head_sha[:12], quote=True)}</code> · '
                 f'Base <code>{html.escape(rnd.base_sha[:12], quote=True)}</code> · '
                 f'Harness <code>{html.escape(rnd.harness, quote=True)}</code> · '
+                f'Mode <code>{html.escape(rnd.execution_mode, quote=True)}</code> · '
                 f'Delta <code>{html.escape(rnd.delta_mode, quote=True)}</code> · '
                 f"{html.escape(rnd.created_at, quote=True)}</p>"
-                f"{banner_html}{warnings_html}{counts_html}{findings_html}{dropped_html}{stages_table}"
+                f"{host_banner_html}{banner_html}{warnings_html}{counts_html}{findings_html}{dropped_html}{stages_table}"
                 f"</div>"
             )
 

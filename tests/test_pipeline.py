@@ -2539,4 +2539,339 @@ def test_stage3_cancel_between_spec_build_and_group_run_persists_cleanly(
     assert Path(res["outputs"]["case_html"]).is_file()
 
 
+def _write_fake_host_answers(
+    pending_tasks: list[dict[str, Any]],
+    *,
+    responder: Any,
+) -> None:
+    for task in pending_tasks:
+        prompt_text = Path(task["prompt_abs_path"]).read_text(encoding="utf-8")
+        answer_text = responder(task["stage"], prompt_text)
+        Path(task["answer_abs_path"]).write_text(answer_text, encoding="utf-8")
+        meta: dict[str, Any] = {
+            "stage": task["stage"],
+            "model": task["required_model"],
+            "prompt_sha256": task["prompt_sha256"],
+            "duration_s": 0.15,
+        }
+        if task.get("effort") is not None:
+            meta["effort"] = task["effort"]
+        Path(task["answer_meta_abs_path"]).write_text(
+            json.dumps(meta, indent=2),
+            encoding="utf-8",
+        )
+
+
+def test_host_delegated_tiers_mixed_replay_and_determinism(tmp_path: Path) -> None:
+    from anvil_review.case_store import read_case
+    from anvil_review.host_harness import HostHarness
+    from anvil_review.pipeline import _should_pass_sandbox_executor
+
+    assert (
+        _should_pass_sandbox_executor(
+            HostHarness(),
+            explicit_executor_given=True,
+            sandbox_backend="local",
+        )
+        is False
+    )
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+
+    def _host_responder(stage: str, _prompt: str) -> str:
+        if stage == "verifier_judge":
+            return _make_judge_payload(recommendation="Approve")
+        if stage == "explorer":
+            return "## Explorer Dossier\n- `lib.py:1` modified."
+        return (
+            f"### Findings ({stage})\nNo issues found.\n\n"
+            "CANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+        )
+
+    # 1. light (2 invocations), standard (3 invocations), deep (4 invocations)
+    for tier_name, expected_pauses in (("light", 2), ("standard", 2), ("deep", 3)):
+        out_dir = tmp_path / f"case-host-{tier_name}"
+        host_dir = out_dir / ".host"
+        pauses = 0
+        final_res: dict[str, Any] | None = None
+        for _ in range(6):
+            res = run_review_pipeline(
+                repo=repo,
+                base_ref=base_sha,
+                out_dir=out_dir,
+                harness_name="host",
+                model="claude-opus-5-5",
+                tier=tier_name,
+            )
+            if res["status"] == "awaiting_host":
+                pauses += 1
+                assert not (out_dir / "case.json").exists()
+                assert not (out_dir / "rounds" / "round-01" / "round.json").exists()
+                for task in res["pending_tasks"]:
+                    assert Path(task["prompt_abs_path"]).is_absolute()
+                    assert Path(task["answer_abs_path"]).is_absolute()
+                    assert Path(task["answer_meta_abs_path"]).is_absolute()
+                _write_fake_host_answers(res["pending_tasks"], responder=_host_responder)
+                continue
+            final_res = res
+            break
+
+        assert final_res is not None
+        assert pauses == expected_pauses
+        assert final_res["ok"] is True
+        assert final_res["status"] == "completed"
+        assert final_res["execution_mode"] == "host"
+        assert final_res["summary"]["recommendation"] == "Approve"
+        assert final_res["sandbox_receipt"]["custody_verified"] is False
+        assert final_res["sandbox_receipt"]["teardown_status"] == "host_attested"
+        assert sorted(final_res["sandbox_receipt"]["host_attested_stages"]) == sorted(
+            final_res["stages"].keys()
+        )
+        assert not host_dir.exists()
+
+        case = read_case(out_dir)
+        rnd = case.rounds[-1]
+        assert rnd.execution_mode == "host"
+        assert rnd.status == "completed"
+        for art in rnd.stages.values():
+            assert art.resolved_model == "host-attested:claude-opus-5-5"
+            assert art.prompt_sha256
+
+    # 2. Stage 3 verifier_judge prompt_sha256 is deterministic regardless of specialist completion order
+    judge_shas: list[str] = []
+    for order_rev in (False, True):
+        out_det = tmp_path / f"case-det-{int(order_rev)}"
+        while True:
+            res = run_review_pipeline(
+                repo=repo,
+                base_ref=base_sha,
+                out_dir=out_det,
+                harness_name="host",
+                model="claude-opus-5-5",
+                tier="standard",
+            )
+            if res["status"] == "awaiting_host":
+                tasks = list(res["pending_tasks"])
+                if res["stage_group"] == "stage_3_verifier_judge":
+                    judge_shas.append(tasks[0]["prompt_sha256"])
+                if order_rev:
+                    tasks.reverse()
+                _write_fake_host_answers(tasks, responder=_host_responder)
+                continue
+            assert res["status"] == "completed"
+            break
+    assert len(judge_shas) == 2 and judge_shas[0] == judge_shas[1]
+
+    # 3. Mixed CLI + host round caches CLI result + restores sandbox_receipt on replay
+    cli_exec_count = 0
+
+    class _MixedReceiptExecutor(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="local")
+
+        def execute(
+            self,
+            cmd: Any,
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: Any = None,
+            timeout_s: int = 300,
+            head_sha: str | None = None,
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            nonlocal cli_exec_count
+            cli_exec_count += 1
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=0,
+                stdout="CLI contracts clean.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n",
+                stderr="",
+                duration_s=0.02,
+                custody_verified=True,
+                teardown_status="completed",
+            )
+
+        def cancel(self) -> None:
+            pass
+
+    mixed_out = tmp_path / "case-mixed"
+    mixed_final: dict[str, Any] | None = None
+    for _ in range(5):
+        res = run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            out_dir=mixed_out,
+            harness_name="host",
+            stage_harnesses={"contracts_hygiene": "mock"},
+            model="claude-opus-5-5",
+            harness_models={"mock": "mock-v1"},
+            tier="standard",
+            executor=_MixedReceiptExecutor(),
+        )
+        if res["status"] == "awaiting_host":
+            _write_fake_host_answers(res["pending_tasks"], responder=_host_responder)
+            continue
+        mixed_final = res
+        break
+
+    assert mixed_final is not None
+    assert cli_exec_count == 1
+    assert mixed_final["status"] == "completed"
+    assert mixed_final["execution_mode"] == "mixed"
+    assert mixed_final["sandbox_receipt"]["custody_verified"] is False
+    assert "contracts_hygiene" in mixed_final["sandbox_receipt"]["stages"]
+    assert (
+        mixed_final["sandbox_receipt"]["stages"]["contracts_hygiene"]["custody_verified"]
+        is True
+    )
+    assert mixed_final["sandbox_receipt"]["host_attested_stages"] == [
+        "correctness_invariants",
+        "simplicity_scope",
+        "verifier_judge",
+    ]
+    assert not (mixed_out / ".host").exists()
+
+
+def test_host_delegated_stale_tree_mutation_failure_cleanup_and_guards(
+    tmp_path: Path,
+) -> None:
+    from anvil_review.host_harness import HostProtocolError
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = tmp_path / "case-host-fail"
+    host_dir = out_dir / ".host"
+
+    # 1. Stale answer detection re-issues task with stale_stages
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=out_dir,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert r1["status"] == "awaiting_host"
+    first_task = r1["pending_tasks"][0]
+    Path(first_task["answer_abs_path"]).write_text("Old answer", encoding="utf-8")
+    Path(first_task["answer_meta_abs_path"]).write_text(
+        json.dumps({"model": "claude-opus-5-5", "prompt_sha256": "stale-sha"}),
+        encoding="utf-8",
+    )
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=out_dir,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert r2["status"] == "awaiting_host"
+    assert first_task["stage"] in r2["stale_stages"]
+
+    # 2. Terminal Stage 3 failure (JudgeParseError) deletes <host-dir>
+    _write_fake_host_answers(
+        r2["pending_tasks"],
+        responder=lambda _st, _p: "Clean.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n",
+    )
+    r3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=out_dir,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert r3["status"] == "awaiting_host"
+    _write_fake_host_answers(
+        r3["pending_tasks"],
+        responder=lambda _st, _p: "not valid judge json",
+    )
+    r4 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=out_dir,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert r4["ok"] is False
+    assert r4["status"] == "failed"
+    assert not host_dir.exists()
+
+    # 3. Working-tree byte edit under --head WORKTREE fails round and purges <host-dir>
+    (repo / "lib.py").write_text("def mul(a: int, b: int) -> int:\n    return a * b\n", encoding="utf-8")
+    (repo / "scratch.txt").write_text("v1\n", encoding="utf-8")
+    wt_out = tmp_path / "case-wt-mutate"
+    w1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="WORKTREE",
+        out_dir=wt_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert w1["status"] == "awaiting_host"
+    assert (wt_out / ".host").is_dir()
+    _write_fake_host_answers(
+        w1["pending_tasks"],
+        responder=lambda _st, _p: "ok",
+    )
+    # 1-byte edit to already-dirty tracked file catches content mutation
+    (repo / "lib.py").write_text("def mul(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    w2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="WORKTREE",
+        out_dir=wt_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert w2["ok"] is False
+    assert w2["status"] == "failed"
+    assert w2["status_reason"] == "working tree changed during host-delegated review"
+    assert not (wt_out / ".host").exists()
+
+    # 4. Safety guards reject untrusted, openshell, and in-repo --out/--host-dir
+    with pytest.raises(ValueError, match="untrusted"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            out_dir=tmp_path / "case-untrusted",
+            harness_name="host",
+            model="m1",
+            trust="untrusted",
+        )
+    with pytest.raises(ValueError, match="openshell"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            out_dir=tmp_path / "case-os",
+            harness_name="host",
+            model="m1",
+            sandbox_backend="openshell",
+        )
+    with pytest.raises(HostProtocolError, match="--out"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            out_dir=repo / "inside-out",
+            harness_name="host",
+            model="m1",
+        )
+    with pytest.raises(HostProtocolError, match="--host-dir"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            out_dir=tmp_path / "case-good-out",
+            host_dir=repo / "inside-host",
+            harness_name="host",
+            model="m1",
+        )
+
+
+
 
