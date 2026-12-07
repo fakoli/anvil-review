@@ -2962,6 +2962,52 @@ def test_host_unexpected_exception_preserves_host_dir_and_skip_tier_validates(
     assert s3["status"] == "completed"
     assert not (exc_out / ".host").exists()
 
+    # 3. Post-persistence host cleanup failure warns cleanly without failing return/custody.
+    clean_out = tmp_path / "case-cleanup-warn"
+    c1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=clean_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    _write_fake_host_answers(c1["pending_tasks"], responder=lambda _st, _p: "### Verdict\nNone.")
+    c2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=clean_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    _write_fake_host_answers(c2["pending_tasks"], responder=lambda _st, _p: _make_judge_payload())
+
+    from anvil_review import host_harness as hh_mod
+
+    monkeypatch.setattr(
+        hh_mod.HostSession,
+        "cleanup",
+        lambda _self: (_ for _ in ()).throw(hh_mod.HostProtocolError("cleanup permission denied")),
+    )
+    c3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=clean_out,
+        harness_name="host",
+        model="claude-opus-5-5",
+        tier="light",
+    )
+    assert c3["ok"] is True
+    assert c3["status"] == "completed"
+    assert c3["sandbox_receipt"]["teardown_status"] == "host_attested"
+    assert any("Host session cleanup failed" in note for note in c3["notes"])
+    assert validate_case_dir(clean_out, allow_host_delegated=True)["ok"] is True
+    monkeypatch.undo()
+
 
 
 

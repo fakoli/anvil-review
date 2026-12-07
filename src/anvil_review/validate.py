@@ -550,7 +550,7 @@ def validate_case_dir(
                 and receipt.get("teardown_status") == "host_attested"
             )
             custody_name = "Latest round.json records honest host attestation"
-        elif exec_mode in {"mixed", "cli"}:
+        elif exec_mode == "mixed":
             stage_recs = (
                 [v for v in (receipt.get("stages") or {}).values() if isinstance(v, Mapping)]
                 if isinstance(receipt, Mapping) and isinstance(receipt.get("stages"), Mapping)

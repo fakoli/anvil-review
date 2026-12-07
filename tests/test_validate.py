@@ -299,3 +299,15 @@ def test_validate_case_dir_gates_host_delegated_and_mixed_rounds(tmp_path: Path)
     )
     rep_skip = validate_case_dir(skip_case, require_completed=False)
     assert rep_skip["ok"] is True
+
+    # Tampered round claiming execution_mode="cli" alongside host markers must fail custody check.
+    inconsistent_round = dict(mixed_round)
+    inconsistent_round["execution_mode"] = "cli"
+    (case_dir / "case.json").write_text(
+        json.dumps({"rounds": [inconsistent_round]}), encoding="utf-8"
+    )
+    (case_dir / "rounds" / "round-01" / "round.json").write_text(
+        json.dumps(inconsistent_round), encoding="utf-8"
+    )
+    rep_inconsistent = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_inconsistent["ok"] is False
