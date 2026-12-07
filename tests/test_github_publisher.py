@@ -1714,7 +1714,8 @@ def test_format_inline_comment_body_includes_sanitized_contract_ref() -> None:
     body_inj = format_inline_comment_body(f_injected)
     assert "<script>" not in body_inj
     assert "\n## Break" not in body_inj
-    assert "**Contract ref:** `docs/contracts.md#&lt;script&gt;bad&lt;/script&gt; ## Break`" in body_inj
+    assert "&lt;" not in body_inj
+    assert "**Contract ref:** `docs/contracts.md#scriptbad/script ## Break`" in body_inj
 
     f_empty = _make_finding("F3")
     f_empty.contract_ref = "   "

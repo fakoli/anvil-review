@@ -1583,6 +1583,8 @@ def test_verify_judge_verdict_contract_ref_base_sha_grounding(tmp_path: Path) ->
         ("F_COLON", ":HEAD:docs/contracts.md", "invalid_path"),
         ("F_CTRL_PATH", "docs/contracts.md\x00#x", "invalid_path"),
         ("F_CTRL_ANCHOR", "docs/contracts.md#sec\n## Injected", "invalid_anchor"),
+        ("F_HTML_ANCHOR", "docs/contracts.md#<script>bad</script>", "invalid_anchor"),
+        ("F_BT_ANCHOR", "docs/contracts.md#sec`tick", "invalid_anchor"),
         ("F_EMPTY_ANCHOR", "docs/contracts.md#", "invalid_anchor"),
     ]
     for fid, bad_ref, expected_reason in bad_refs:

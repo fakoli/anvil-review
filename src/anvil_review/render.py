@@ -1156,7 +1156,7 @@ def _sanitize_contract_ref_md(contract_ref: str | None, *, max_len: int = 240) -
     cleaned = _sanitize_contract_ref_inline(contract_ref, max_len=max_len)
     if not cleaned:
         return ""
-    return cleaned.replace("`", "").replace("<", "&lt;").replace(">", "&gt;")
+    return cleaned.replace("`", "").replace("<", "").replace(">", "")
 
 
 def _sanitize_marker_id(case_id: str) -> str:

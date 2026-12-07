@@ -888,6 +888,9 @@ def _normalize_finding_path(raw_path: str) -> str | None:
     return "/".join(parts)
 
 
+_CONTRACT_ANCHOR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
 def _normalize_contract_ref_path(raw_doc_path: str) -> str | None:
     """Validate and normalize a contract_ref document path relative to base_sha."""
     if not isinstance(raw_doc_path, str):
@@ -905,6 +908,35 @@ def _normalize_contract_ref_path(raw_doc_path: str) -> str | None:
     return norm
 
 
+def _ls_tree_entry(
+    repo_path: Path,
+    rev: str,
+    relpath: str,
+) -> tuple[bool, bool, str | None]:
+    """Return ``(exists, is_regular, blob_sha)`` for ``relpath`` at ``rev`` via ``git ls-tree``."""
+    tree_proc = _run_git_bytes(
+        repo_path, ["ls-tree", "-z", "--end-of-options", rev, "--", relpath]
+    )
+    if tree_proc.returncode != 0:
+        err = tree_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-tree failed for {rev!r}: {err}")
+
+    listing = tree_proc.stdout
+    if not listing:
+        return False, False, None
+
+    first_entry = listing.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    header, _, entry_path = first_entry.partition("\t")
+    parts = header.split()
+    if len(parts) < 3 or entry_path != relpath:
+        return False, False, None
+
+    mode, obj_type, blob_sha = parts[0], parts[1], parts[2]
+    if obj_type != "blob" or mode not in ("100644", "100755"):
+        return True, False, None
+    return True, True, blob_sha
+
+
 def _check_base_regular_blob(
     repo_path: Path,
     base_rev: str,
@@ -916,34 +948,13 @@ def _check_base_regular_blob(
     if cached is not None:
         return cached
 
-    tree_proc = _run_git_bytes(
-        repo_path, ["ls-tree", "-z", "--end-of-options", base_rev, "--", relpath]
-    )
-    if tree_proc.returncode != 0:
-        err = tree_proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git ls-tree failed for {base_rev!r}: {err}")
-
-    listing = tree_proc.stdout
-    if not listing:
+    exists, is_regular, _ = _ls_tree_entry(repo_path, base_rev, relpath)
+    if not exists:
         res = (False, "missing_path_at_base")
-        cache[relpath] = res
-        return res
-
-    first_entry = listing.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-    header, _, entry_path = first_entry.partition("\t")
-    parts = header.split()
-    if len(parts) < 3 or entry_path != relpath:
-        res = (False, "missing_path_at_base")
-        cache[relpath] = res
-        return res
-
-    mode, obj_type = parts[0], parts[1]
-    if obj_type != "blob" or mode not in ("100644", "100755"):
+    elif not is_regular:
         res = (False, "non_regular_file")
-        cache[relpath] = res
-        return res
-
-    res = (True, "")
+    else:
+        res = (True, "")
     cache[relpath] = res
     return res
 
@@ -952,11 +963,11 @@ def _verify_finding_contract_ref(
     finding: Finding,
     *,
     repo_path: Path,
-    base_sha: str,
+    base_rev: str,
     contract_cache: dict[str, tuple[bool, str]],
     notes: list[str],
 ) -> None:
-    """Verify finding.contract_ref strictly against base_sha; strip invalid refs with a note."""
+    """Verify finding.contract_ref strictly against base_rev; strip invalid refs with a note."""
     raw_ref = _normalize_raw_contract_ref(finding.contract_ref)
     if raw_ref is None:
         finding.contract_ref = None
@@ -973,28 +984,13 @@ def _verify_finding_contract_ref(
 
     anchor = ""
     if has_hash:
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_anchor):
-            finding.contract_ref = None
-            notes.append(
-                f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> invalid_anchor"
-            )
-            return
         anchor = raw_anchor.strip()
-        if not anchor or "#" in anchor:
+        if not anchor or not _CONTRACT_ANCHOR_RE.fullmatch(anchor):
             finding.contract_ref = None
             notes.append(
                 f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> invalid_anchor"
             )
             return
-
-    try:
-        base_rev = _validate_git_ref(base_sha, allow_worktree=False)
-    except ValueError:
-        finding.contract_ref = None
-        notes.append(
-            f"stripped_invalid_contract_ref: {finding.finding_id} ({raw_ref!r}) -> invalid_base_sha"
-        )
-        return
 
     ok, reason = _check_base_regular_blob(
         repo_path, base_rev, norm_doc_path, cache=contract_cache
@@ -1119,15 +1115,8 @@ def _inspect_git_blob(
         cache[cache_key] = info
         return info
 
-    tree_proc = _run_git_bytes(
-        repo_path, ["ls-tree", "-z", "--end-of-options", rev, "--", relpath]
-    )
-    if tree_proc.returncode != 0:
-        err = tree_proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git ls-tree failed for {rev!r}: {err}")
-
-    listing = tree_proc.stdout
-    if not listing:
+    exists, is_regular, blob_sha = _ls_tree_entry(repo_path, rev, relpath)
+    if not exists:
         info = _BlobInfo(
             exists=False,
             is_regular=False,
@@ -1138,22 +1127,7 @@ def _inspect_git_blob(
         cache[cache_key] = info
         return info
 
-    first_entry = listing.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-    header, _, entry_path = first_entry.partition("\t")
-    parts = header.split()
-    if len(parts) < 3 or entry_path != relpath:
-        info = _BlobInfo(
-            exists=False,
-            is_regular=False,
-            is_binary=False,
-            line_count=0,
-            reason=missing_reason,
-        )
-        cache[cache_key] = info
-        return info
-
-    mode, obj_type, blob_sha = parts[0], parts[1], parts[2]
-    if obj_type != "blob" or mode not in ("100644", "100755"):
+    if not is_regular or blob_sha is None:
         info = _BlobInfo(
             exists=True,
             is_regular=False,
@@ -1843,6 +1817,7 @@ def verify_judge_verdict(
     head_rev = _validate_git_ref(diff_ctx.head_sha, allow_worktree=True)
     left_source = diff_ctx.merge_base_sha or diff_ctx.base_sha
     left_rev = _validate_git_ref(left_source, allow_worktree=False)
+    base_rev = _validate_git_ref(diff_ctx.base_sha, allow_worktree=False)
 
     by_path, by_old_path = _build_file_diff_indexes(diff_ctx.file_diffs)
     blob_cache: dict[tuple[str, str], _BlobInfo] = {}
@@ -1883,7 +1858,7 @@ def verify_judge_verdict(
         _verify_finding_contract_ref(
             finding,
             repo_path=repo_path,
-            base_sha=diff_ctx.base_sha,
+            base_rev=base_rev,
             contract_cache=contract_cache,
             notes=notes,
         )
@@ -2342,6 +2317,7 @@ def prefilter_candidate_claims(
     head_rev = _validate_git_ref(diff_ctx.head_sha, allow_worktree=True)
     left_source = diff_ctx.merge_base_sha or diff_ctx.base_sha
     left_rev = _validate_git_ref(left_source, allow_worktree=False)
+    base_rev = _validate_git_ref(diff_ctx.base_sha, allow_worktree=False)
 
     by_path, by_old_path = _build_file_diff_indexes(diff_ctx.file_diffs)
     blob_cache: dict[tuple[str, str], _BlobInfo] = {}
