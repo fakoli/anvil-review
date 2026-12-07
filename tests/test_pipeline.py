@@ -1958,5 +1958,191 @@ def test_round2_rebased_fallback_light_and_standard(tmp_path: Path) -> None:
         assert secret_commit_subject not in user_prompt
 
 
+def test_stage25_prefilter_and_clean_pr_fast_path_routing(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-m3"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    (repo / ".anvil-review.toml").write_text(
+        '[[suppressions]]\npath_glob = "lib.py"\ncategory = "suppressed_cat"\nreason = "Policy waived"\n',
+        encoding="utf-8",
+    )
+    (repo / "lib.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    (repo / "lib.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "head")
+
+    # 1. Clean PR fast path activates when all specialists succeed, emit valid CANDIDATE_CLAIMS_JSON,
+    #    and zero actionable claims remain after pruning non-existent/OOB/suppressed claims.
+    calls_fast: list[dict[str, Any]] = []
+
+    def respond_fast(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return (
+                "No real bugs.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+                + json.dumps(
+                    [
+                        {"path": "missing.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "blocker", "category": "bug", "title": "Nonexistent"},
+                        {"path": "lib.py", "side": "RIGHT", "line_start": 50, "line_end": 50, "severity": "should_fix", "category": "bug", "title": "OOB"},
+                        {"path": "lib.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "blocker", "category": "suppressed_cat", "title": "Suppressed"},
+                    ]
+                )
+                + "\n```\n"
+            )
+        return (
+            "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+            '[{"path":"lib.py","side":"RIGHT","line_start":2,"line_end":2,"severity":"nit","category":"style","title":"Nit only"}]\n'
+            "```\n"
+        )
+
+    res_fast = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-fast",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_fast, calls_fast)},
+    )
+    assert res_fast["status"] == "completed"
+    assert res_fast["clean_pr_fast_path"] is True
+    assert res_fast["prefilter_report"]["counts"]["dropped_missing_path"] == 1
+    assert res_fast["prefilter_report"]["counts"]["dropped_out_of_bounds"] == 1
+    assert res_fast["prefilter_report"]["counts"]["dropped_suppressed"] == 1
+    assert res_fast["prefilter_report"]["counts"]["actionable"] == 0
+    assert res_fast["prefilter_report"]["counts"]["non_actionable"] == 1
+
+    spec_calls_fast = [c for c in calls_fast if "Verification Judge" not in c["system_prompt"]]
+    judge_call_fast = [c for c in calls_fast if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" in judge_call_fast["system_prompt"]
+    assert "Clean-PR fast path: `active`" in judge_call_fast["user_prompt"]
+    assert "## Specialist Report:" not in judge_call_fast["user_prompt"]
+    assert judge_call_fast["user_prompt"].startswith(spec_calls_fast[0]["user_prompt"])
+
+    # 2. Absent structured blocks -> preserves full Markdown fallback (no clean-PR fast path).
+    calls_absent: list[dict[str, Any]] = []
+
+    def respond_absent(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return "CANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+        return "Plain markdown report without structured JSON."
+
+    res_absent = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-absent",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_absent, calls_absent)},
+    )
+    assert res_absent["clean_pr_fast_path"] is False
+    judge_call_absent = [c for c in calls_absent if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_absent["system_prompt"]
+    assert "## Specialist Report: contracts_simplicity" in judge_call_absent["user_prompt"]
+    assert "Plain markdown report without structured JSON." in judge_call_absent["user_prompt"]
+
+    # 3. Malformed CANDIDATE_CLAIMS_JSON -> falls back to full Markdown (no clean-PR fast path).
+    calls_malformed: list[dict[str, Any]] = []
+
+    def respond_malformed(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return "Analysis\nCANDIDATE_CLAIMS_JSON\n```json\n[{\"broken\":\n```\n"
+        return "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    res_malformed = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-malformed",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_malformed, calls_malformed)},
+    )
+    assert res_malformed["clean_pr_fast_path"] is False
+    assert res_malformed["prefilter_report"]["all_structured_valid"] is False
+    judge_call_mal = [c for c in calls_malformed if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_mal["system_prompt"]
+    assert "## Specialist Report: correctness_invariants" in judge_call_mal["user_prompt"]
+
+    # 4. Degraded Stage 2 specialist failure -> clean-PR fast path MUST NOT activate.
+    calls_degraded: list[dict[str, Any]] = []
+
+    def respond_degraded(sys_prompt: str, _user_prompt: str, _schema: Any) -> Any:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return HarnessResult(
+                harness="mock",
+                model="mock-m",
+                command=["mock"],
+                exit_code=1,
+                stdout="",
+                stderr="timeout",
+                duration_s=0.01,
+            )
+        return "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    res_degraded = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-degraded",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_degraded, calls_degraded)},
+    )
+    assert res_degraded["status"] == "degraded"
+    assert res_degraded["clean_pr_fast_path"] is False
+    judge_call_deg = [c for c in calls_degraded if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_deg["system_prompt"]
+
+    # 5. Actionable claims survive Stage 2.5 -> full Stage 3 receives merged summary + duplicate collapse.
+    calls_actionable: list[dict[str, Any]] = []
+
+    def respond_actionable(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Changes Requested",
+                findings=[_finding_dict(severity="blocker", line_start=1, line_end=2)],
+            )
+        if "Correctness & Invariants" in sys_prompt:
+            return (
+                "Found overflow.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+                '[{"path":"lib.py","side":"RIGHT","line_start":1,"line_end":1,"severity":"blocker","category":"correctness","title":"Overflow bug"}]\n'
+                "```\n"
+            )
+        return (
+            "Near duplicate.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+            '[{"path":"lib.py","side":"RIGHT","line_start":2,"line_end":2,"severity":"should_fix","category":"contracts","title":"Type edge"}]\n'
+            "```\n"
+        )
+
+    res_act = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-actionable",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_actionable, calls_actionable)},
+    )
+    assert res_act["status"] == "completed"
+    assert res_act["clean_pr_fast_path"] is False
+    assert res_act["prefilter_report"]["counts"]["actionable"] == 1
+    assert res_act["prefilter_report"]["counts"]["dropped_duplicate"] == 1
+    judge_call_act = [c for c in calls_actionable if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_act["system_prompt"]
+    assert "## Specialist Report: correctness_invariants" in judge_call_act["user_prompt"]
+    assert "## Stage 2.5 Deterministic Pre-Filter Summary" in judge_call_act["user_prompt"]
+    assert "Clean-PR fast path: `inactive`" in judge_call_act["user_prompt"]
+    assert "Overflow bug" in judge_call_act["user_prompt"]
+
+
 
 

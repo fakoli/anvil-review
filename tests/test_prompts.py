@@ -30,6 +30,7 @@ from anvil_review.prompts import (
     infer_language_hints,
     serialize_json_schema,
 )
+from anvil_review.verify import CandidateClaim, PreFilterResult
 
 
 def _make_diff_ctx(
@@ -857,3 +858,93 @@ def test_round2_rebased_fallback_sanitization_and_bounds() -> None:
     combined = ClaudeHarness()._stdin_payload(j_user, j_sys) or ""
     assert combined.count("\n## System Role\n") == 1
     assert combined.endswith(j_sys)
+
+
+def test_stage2_candidate_claims_instruction_and_clean_pr_fast_path_prompts() -> None:
+    stage2_lenses = (
+        *LIGHT_SPECIALISTS,
+        *STANDARD_SPECIALISTS,
+        *DEEP_SPECIALISTS,
+        "contracts_gates",
+        "code_correctness",
+    )
+    for lens in stage2_lenses:
+        prompt = _SYSTEM_PROMPTS[lens]
+        assert "CANDIDATE_CLAIMS_JSON" in prompt
+        for key in ("path", "side", "line_start", "line_end", "severity", "category", "title"):
+            assert key in prompt
+
+    assert "CANDIDATE_CLAIMS_JSON" not in _SYSTEM_PROMPTS["explorer"]
+    assert "CANDIDATE_CLAIMS_JSON" not in _SYSTEM_PROMPTS["verifier_judge"]
+
+    diff_ctx = _make_diff_ctx(changed_files=["src/app.py"])
+    shared = build_blind_shared_prefix(diff_ctx)
+    _, s_user = build_stage_prompt("correctness_invariants", diff_ctx)
+    assert s_user == shared
+
+    prefilter = PreFilterResult(
+        specialist_status={
+            "correctness_invariants": "parsed",
+            "contracts_simplicity": "parsed",
+        },
+        all_structured_valid=True,
+        has_any_structured=True,
+        candidates=[
+            CandidateClaim(
+                path="src/app.py",
+                side="RIGHT",
+                line_start=1,
+                line_end=1,
+                severity="nit",
+                category="style",
+                title="Minor naming nit",
+                source_stages=["contracts_simplicity"],
+                inline_eligible=True,
+            )
+        ],
+        actionable_count=0,
+        non_actionable_count=1,
+        counts={
+            "raw_candidates": 2,
+            "merged_candidates": 1,
+            "actionable": 0,
+            "non_actionable": 1,
+            "dropped_missing_path": 1,
+        },
+    )
+
+    verbose_reports = {
+        "correctness_invariants": "Long markdown analysis A...\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```",
+        "contracts_simplicity": "Long markdown analysis B...\nCANDIDATE_CLAIMS_JSON\n```json\n[...]\n```",
+    }
+
+    fast_sys, fast_user = build_stage_prompt(
+        "verifier_judge",
+        diff_ctx,
+        specialist_reports=verbose_reports,
+        prefilter_summary=prefilter,
+        clean_pr_fast_path=True,
+    )
+    assert "Verification Judge" in fast_sys
+    assert "Clean-PR Confirmation" in fast_sys
+    assert "JUDGE_VERDICT_SCHEMA" in fast_sys
+    assert "ANVIL_REVIEW_SUMMARY:" not in fast_sys
+    assert fast_user.startswith(shared)
+    assert "## Stage 2.5 Deterministic Pre-Filter Summary" in fast_user
+    assert "Clean-PR fast path: `active`" in fast_user
+    assert "Minor naming nit" in fast_user
+    assert "Long markdown analysis A" not in fast_user
+
+    std_sys, std_user = build_stage_prompt(
+        "verifier_judge",
+        diff_ctx,
+        specialist_reports=verbose_reports,
+        prefilter_summary=prefilter,
+        clean_pr_fast_path=False,
+    )
+    assert std_sys == _SYSTEM_PROMPTS["verifier_judge"]
+    assert std_user.startswith(shared)
+    assert "## Specialist Report: correctness_invariants" in std_user
+    assert "Long markdown analysis A" in std_user
+    assert "## Stage 2.5 Deterministic Pre-Filter Summary" in std_user
+    assert "Clean-PR fast path: `inactive`" in std_user
