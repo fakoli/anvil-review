@@ -1004,6 +1004,7 @@ class CodexHarness(ReviewHarness):
                 stderr,
                 prompt_chars=prompt_chars,
                 output_chars=len(message),
+                json_output=self._uses_json_output(cmd),
             )
             return HarnessResult(
                 harness=self.name,
@@ -1032,6 +1033,9 @@ class CodexHarness(ReviewHarness):
                     return match.group(1)
         return None
 
+    def _uses_json_output(self, cmd: Sequence[str]) -> bool:
+        return "--json" in cmd
+
     def _extract_telemetry(
         self,
         raw_stdout: str,
@@ -1041,7 +1045,9 @@ class CodexHarness(ReviewHarness):
         output_chars: int = 0,
         json_output: bool = True,
     ) -> StageTelemetry:
-        del stderr, json_output
+        del stderr
+        if not json_output:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
         objs = _iter_json_objects(raw_stdout)
         turn_count = 0
         tool_calls = 0
@@ -1076,7 +1082,8 @@ class CodexHarness(ReviewHarness):
                         saw_out = True
             elif ev_type == "item.completed":
                 item = obj.get("item")
-                if isinstance(item, Mapping) and item.get("type") in {
+                item_type = item.get("type") if isinstance(item, Mapping) else None
+                if isinstance(item_type, str) and item_type in {
                     "command_execution",
                     "mcp_tool_call",
                     "file_change",
@@ -1261,13 +1268,15 @@ class AgyHarness(ReviewHarness):
         last_result_items: list[Mapping[str, Any]] = []
         for obj in objs:
             ev = obj.get("event") or obj.get("type")
-            if isinstance(ev, str) and ev in _AGY_EVENT_TYPES:
-                saw_stream = True
-            if ev in {"tool_use", "tool_call"}:
-                tool_calls += 1
-            elif obj.get("event") == "step_update":
+            if isinstance(ev, str):
+                if ev in _AGY_EVENT_TYPES:
+                    saw_stream = True
+                if ev in {"tool_use", "tool_call"}:
+                    tool_calls += 1
+            if obj.get("event") == "step_update":
                 step = obj.get("step_update")
-                if isinstance(step, Mapping) and step.get("step_type") in {
+                step_type = step.get("step_type") if isinstance(step, Mapping) else None
+                if isinstance(step_type, str) and step_type in {
                     "tool_call",
                     "tool_use",
                     "command",

@@ -341,11 +341,11 @@ class RoundRecord:
             merge_base_sha=str(data.get("merge_base_sha") or ""),
             language_hints=[str(h) for h in (data.get("language_hints") or [])],
             notes=[str(n) for n in (data.get("notes") or [])],
-            diff_collect_s=_opt_float_or_none(data.get("diff_collect_s")),
-            policy_load_s=_opt_float_or_none(data.get("policy_load_s")),
-            context_pack_s=_opt_float_or_none(data.get("context_pack_s")),
-            verify_s=_opt_float_or_none(data.get("verify_s")),
-            render_s=_opt_float_or_none(data.get("render_s")),
+            diff_collect_s=_nonneg_float_or_none(data.get("diff_collect_s")),
+            policy_load_s=_nonneg_float_or_none(data.get("policy_load_s")),
+            context_pack_s=_nonneg_float_or_none(data.get("context_pack_s")),
+            verify_s=_nonneg_float_or_none(data.get("verify_s")),
+            render_s=_nonneg_float_or_none(data.get("render_s")),
         )
 
 

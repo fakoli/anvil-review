@@ -450,10 +450,66 @@ def test_profile_case_dir_lock_free_readonly_and_sandbox_timings(
         profile_case_dir(missing_dir)
     assert not missing_dir.exists()
 
-    # SandboxError carries setup/teardown timings into pipeline fallback receipt
-    err = SandboxError("boom", sandbox_setup_s=0.4, sandbox_teardown_s=0.2)
-    assert err.sandbox_setup_s == 0.4
-    assert err.sandbox_teardown_s == 0.2
+    # SandboxError fallback receipt preserves setup/teardown timings end-to-end in run_review_pipeline
+    class _FailingJudgeExecutor(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="local")
+            self.calls = 0
+
+        def execute(
+            self,
+            cmd: list[str],
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_s: int = 300,
+            head_sha: str = "HEAD",
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            del cmd, cwd, stdin_text, env, timeout_s, head_sha, cancel_token
+            self.calls += 1
+            if self.calls == 3:
+                raise SandboxError(
+                    "upload failed",
+                    sandbox_setup_s=0.4,
+                    sandbox_teardown_s=0.2,
+                )
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name="sb-ok",
+                exit_code=0,
+                stdout="No issues.",
+                stderr="",
+                duration_s=0.5,
+                custody_verified=True,
+                teardown_status="deleted",
+            )
+
+        def cancel(self) -> None:
+            return None
+
+    err_out = tmp_path / "case-sandbox-err"
+    err_res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=err_out,
+        harness_name="mock",
+        model="mock-v1",
+        tier="light",
+        executor=_FailingJudgeExecutor(),
+        harness_instances={
+            "correctness_invariants": _SimpleHarness(),
+            "contracts_simplicity": _SimpleHarness(),
+            "verifier_judge": _SimpleHarness(),
+        },
+        max_workers=1,
+    )
+    assert err_res["status"] == "failed"
+    vj_receipt = err_res["sandbox_receipt"]["stages"]["verifier_judge"]
+    assert vj_receipt["sandbox_setup_s"] == 0.4
+    assert vj_receipt["sandbox_teardown_s"] == 0.2
 
 
 def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
@@ -613,3 +669,111 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
     assert main(["profile", "--eval-receipt", str(bad_receipt), "--json"]) == 2
     err_payload = json.loads(capsys.readouterr().err)
     assert err_payload["ok"] is False
+
+    # 5. Failed Stage 2 specialists (exit_code != 0, duration 0.0) do not skew stage_2_min_s / skew
+    degraded_dir = tmp_path / "case-degraded-skew"
+    degraded_dir.mkdir()
+    degraded_case = CaseRecord(
+        schema_version="1.0",
+        case_id="c-deg",
+        title="Degraded skew",
+        repo="/tmp/example",
+        base_ref="main",
+        created_at="2026-12-07T00:00:00+00:00",
+        rounds=[
+            RoundRecord(
+                round_number=1,
+                created_at="2026-12-07T00:00:00+00:00",
+                base_sha="1" * 40,
+                head_sha="2" * 40,
+                prior_head_sha=None,
+                harness="claude",
+                merge_base_sha="1" * 40,
+                delta_mode="none",
+                status="degraded",
+                tier="standard",
+                stages={
+                    "correctness_invariants": StageArtifact(
+                        stage="correctness_invariants",
+                        harness="claude",
+                        model="m",
+                        exit_code=0,
+                        duration_s=2.0,
+                        report_relpath="rounds/round-01/correctness_invariants.md",
+                    ),
+                    "contracts_hygiene": StageArtifact(
+                        stage="contracts_hygiene",
+                        harness="claude",
+                        model="m",
+                        exit_code=0,
+                        duration_s=5.0,
+                        report_relpath="rounds/round-01/contracts_hygiene.md",
+                    ),
+                    "simplicity_scope": StageArtifact(
+                        stage="simplicity_scope",
+                        harness="claude",
+                        model="m",
+                        exit_code=1,
+                        duration_s=0.0,
+                        report_relpath="",
+                    ),
+                    "verifier_judge": StageArtifact(
+                        stage="verifier_judge",
+                        harness="claude",
+                        model="m",
+                        exit_code=0,
+                        duration_s=3.0,
+                        report_relpath="rounds/round-01/verifier_judge.md",
+                    ),
+                },
+            )
+        ],
+    )
+    (degraded_dir / "case.json").write_text(json.dumps(degraded_case.to_dict()), encoding="utf-8")
+    deg_prof = profile_case_dir(degraded_dir)
+    assert deg_prof["waterfall"]["stage_2_min_s"] == 2.0
+    assert deg_prof["waterfall"]["stage_2_max_s"] == 5.0
+    assert deg_prof["waterfall"]["stage_2_barrier_skew_s"] == 3.0
+    assert deg_prof["waterfall"]["stage_2_failed"] == ["simplicity_scope"]
+
+    # 6. Empty latency groups return None (not 0/0.0) and skipped cases are excluded from slowest_cases
+    no_clean_receipt = tmp_path / "no-clean.json"
+    no_clean_receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "status": "measured",
+                "selected_profile": {"profile": "std"},
+                "cases": [
+                    {"case_id": "d1", "is_clean_control": False, "status": "completed", "latency_s": 10.0},
+                    {"case_id": "skip1", "is_clean_control": False, "status": "skipped", "latency_s": 99.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    nc_prof = profile_eval_receipt(no_clean_receipt)["profiles"]["std"]
+    assert nc_prof["clean_p50_latency_s"] is None
+    assert nc_prof["p50_latency_s"] == 10
+    assert [row["case_id"] for row in nc_prof["slowest_cases"]] == ["d1"]
+
+    all_skipped_receipt = tmp_path / "all-skipped.json"
+    all_skipped_receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "status": "measured",
+                "selected_profile": {"profile": "std"},
+                "cases": [
+                    {"case_id": "s1", "is_clean_control": True, "status": "skipped", "latency_s": 5.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    as_prof = profile_eval_receipt(all_skipped_receipt)["profiles"]["std"]
+    assert as_prof["p50_latency_s"] is None
+    assert as_prof["p95_latency_s"] is None
+    assert as_prof["mean_latency_s"] is None
+    assert as_prof["max_latency_s"] is None
+    assert "p50=n/a" in format_profile_text(profile_eval_receipt(all_skipped_receipt))

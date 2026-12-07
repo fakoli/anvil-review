@@ -1609,15 +1609,11 @@ def run_review_pipeline(
         if isinstance(stage_rec, Mapping):
             s_setup = stage_rec.get("sandbox_setup_s")
             s_teardown = stage_rec.get("sandbox_teardown_s")
-            if s_setup is not None or s_teardown is not None:
-                tel = art.telemetry
-                if tel is None:
-                    tel = StageTelemetry()
-                    art.telemetry = tel
+            if art.telemetry is not None and (s_setup is not None or s_teardown is not None):
                 if s_setup is not None:
-                    tel.sandbox_setup_s = float(s_setup)
+                    art.telemetry.sandbox_setup_s = s_setup
                 if s_teardown is not None:
-                    tel.sandbox_teardown_s = float(s_teardown)
+                    art.telemetry.sandbox_teardown_s = s_teardown
 
     round_record = RoundRecord(
         round_number=round_number,

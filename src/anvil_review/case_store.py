@@ -243,11 +243,7 @@ def load_case(case_dir: str | Path) -> CaseRecord:
     if not root.is_dir():
         raise FileNotFoundError(f"Case file not found: {root / 'case.json'}")
     with case_lock(root):
-        case_file = _resolve_contained_path(root, "case.json")
-        if not case_file.is_file():
-            raise FileNotFoundError(f"Case file not found: {case_file}")
-        data = _parse_versioned_json(case_file, label="case.json")
-        return CaseRecord.from_dict(data)
+        return read_case(root)
 
 
 def load_or_create_case(

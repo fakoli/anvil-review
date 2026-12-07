@@ -138,16 +138,23 @@ def profile_case_dir(
     )
     specialist_names = [n for n in ordered_names if n not in {"explorer", "verifier_judge"}]
     stage_2_durations = {n: round(rnd.stages[n].duration_s, 3) for n in specialist_names}
+    completed_stage_2_durations = {
+        n: stage_2_durations[n]
+        for n in specialist_names
+        if rnd.stages[n].exit_code == 0
+        and (rnd.stages[n].duration_s > 0.0 or bool(rnd.stages[n].report_relpath))
+    }
+    stage_2_failed = [n for n in specialist_names if n not in completed_stage_2_durations]
 
-    if specialist_names:
-        stage_2_max_s = max(stage_2_durations.values())
-        stage_2_min_s = min(stage_2_durations.values())
+    if completed_stage_2_durations:
+        stage_2_max_s = max(completed_stage_2_durations.values())
+        stage_2_min_s = min(completed_stage_2_durations.values())
         stage_2_straggler = min(
-            (-dur, name) for name, dur in stage_2_durations.items()
+            (-dur, name) for name, dur in completed_stage_2_durations.items()
         )[1]
         stage_2_barrier_skew_s = (
             round(stage_2_max_s - stage_2_min_s, 3)
-            if len(specialist_names) >= 2
+            if len(completed_stage_2_durations) >= 2
             else 0.0
         )
     else:
@@ -156,18 +163,10 @@ def profile_case_dir(
         stage_2_straggler = None
         stage_2_barrier_skew_s = None
 
-    stage_0_parts = (rnd.diff_collect_s, rnd.policy_load_s, rnd.context_pack_s)
-    stage_0_total_s = (
-        round(sum(x or 0.0 for x in stage_0_parts), 3)
-        if any(x is not None for x in stage_0_parts)
-        else None
+    stage_0_total_s = _sum_optional_floats(
+        [rnd.diff_collect_s, rnd.policy_load_s, rnd.context_pack_s]
     )
-    stage_4_parts = (rnd.verify_s, rnd.render_s)
-    stage_4_total_s = (
-        round(sum(x or 0.0 for x in stage_4_parts), 3)
-        if any(x is not None for x in stage_4_parts)
-        else None
-    )
+    stage_4_total_s = _sum_optional_floats([rnd.verify_s, rnd.render_s])
     critical_path_s = round(
         (stage_0_total_s or 0.0)
         + (stage_1_s or 0.0)
@@ -241,6 +240,7 @@ def profile_case_dir(
             "stage_2_min_s": stage_2_min_s,
             "stage_2_straggler": stage_2_straggler,
             "stage_2_barrier_skew_s": stage_2_barrier_skew_s,
+            "stage_2_failed": stage_2_failed,
             "stage_3_s": stage_3_s,
             "verify_s": rnd.verify_s,
             "render_s": rnd.render_s,
@@ -375,7 +375,7 @@ def _summarize_eval_profile(
         dropped_det += dd
         suppressed += sup
 
-        if lat_f is not None:
+        if status != "skipped" and lat_f is not None:
             case_rows.append(
                 {
                     "case_id": case_id,
@@ -394,16 +394,28 @@ def _summarize_eval_profile(
             f"Expected mapping for {profile_name}.selected_profile.dropped_by_stage, got {type(sel_dbs).__name__}"
         )
 
+    p50_s: int | None
+    p95_s: int | None
     defect_p50_s: int | None
     clean_p50_s: int | None
     mean_s: float | None
     max_s: float | None
     if cases:
-        p50_s, p95_s = compute_latency_percentiles(all_latencies)
-        defect_p50_s, _ = compute_latency_percentiles(defect_latencies)
-        clean_p50_s, _ = compute_latency_percentiles(clean_latencies)
-        mean_s = round(sum(all_latencies) / len(all_latencies), 3) if all_latencies else 0.0
-        max_s = round(max(all_latencies), 3) if all_latencies else 0.0
+        if all_latencies:
+            p50_s, p95_s = compute_latency_percentiles(all_latencies)
+            mean_s = round(sum(all_latencies) / len(all_latencies), 3)
+            max_s = round(max(all_latencies), 3)
+        else:
+            p50_s = None
+            p95_s = None
+            mean_s = None
+            max_s = None
+        defect_p50_s = (
+            compute_latency_percentiles(defect_latencies)[0] if defect_latencies else None
+        )
+        clean_p50_s = (
+            compute_latency_percentiles(clean_latencies)[0] if clean_latencies else None
+        )
         if not saw_case_dropped_by_stage and isinstance(sel_dbs, Mapping):
             dropped_judge = _coerce_nonneg_int(
                 sel_dbs.get("dropped_judge"),
@@ -634,11 +646,15 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
         profiles = report.get("profiles") or {}
         for pname, pdata in profiles.items():
             je = pdata.get("judge_efficiency") or {}
+            p50_val = pdata.get("p50_latency_s")
+            p95_val = pdata.get("p95_latency_s")
             clean_p50 = pdata.get("clean_p50_latency_s")
+            p50_text = f"{p50_val}s" if p50_val is not None else "n/a"
+            p95_text = f"{p95_val}s" if p95_val is not None else "n/a"
             clean_p50_text = f"{clean_p50}s" if clean_p50 is not None else "n/a"
             lines.append(
-                f"  [{pname}] cases={pdata.get('case_count')} p50={pdata.get('p50_latency_s')}s "
-                f"p95={pdata.get('p95_latency_s')}s clean_p50={clean_p50_text} "
+                f"  [{pname}] cases={pdata.get('case_count')} p50={p50_text} "
+                f"p95={p95_text} clean_p50={clean_p50_text} "
                 f"calls={pdata.get('stage_call_count')} "
                 f"judge_drop={je.get('dropped_judge')} ({je.get('judge_drop_pct')}%)"
             )

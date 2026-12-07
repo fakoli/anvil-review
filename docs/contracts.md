@@ -55,7 +55,7 @@ This document specifies the formal engineering, security, verification, serving,
   2. `--harness-model HARNESS=MODEL` / `ANVIL_REVIEW_MODEL_<HARNESS>`
   3. `--model MODEL` / `ANVIL_REVIEW_MODEL` (scoped strictly to the default `--harness` so mixed-harness overrides never inherit an incompatible model string).
 - **Fail-closed unpinned guard:** Non-`mock` LLM stages reject execution with exit code `2` unless every active stage resolves an explicit model or `--allow-default-model` is set (`skip` tier makes zero LLM calls and does not trigger this check).
-- **Token hygiene & telemetry:** `validate_model_name` / `validate_effort_name` reject empty values, leading `-` flags, whitespace, and control characters. Runtime-reported `resolved_model` metadata is recorded in `round.json`, eval receipts, and Case File reports.
+- **Token hygiene & telemetry trust boundary:** `validate_model_name` / `validate_effort_name` reject empty values, leading `-` flags, whitespace, and control characters. Runtime-reported `resolved_model` metadata is recorded in `round.json`, eval receipts, and Case File reports. Structured `StageTelemetry` fields (`input_tokens`, `cached_input_tokens`, `output_tokens`, `turn_count`, `tool_call_count`, `ttft_s`) are extracted exclusively when a harness runs in structured JSON/stream mode (`_uses_json_output`); plain-text model stdout (`claude --output-format text`, default `codex` without `--json`) is never trusted or parsed as CLI telemetry so untrusted diff prose cannot spoof usage counters.
 
 ---
 
@@ -75,7 +75,7 @@ This document specifies the formal engineering, security, verification, serving,
 ## 6. Case File Durability, Secret Redaction & Static Serving Contract
 
 - **Files:** [`src/anvil_review/case_store.py`](../src/anvil_review/case_store.py), [`src/anvil_review/redact.py`](../src/anvil_review/redact.py), [`src/anvil_review/render.py`](../src/anvil_review/render.py), [`src/anvil_review/github_app.py`](../src/anvil_review/github_app.py)
-- **Concurrency & atomicity:** Case mutations acquire an advisory `.case.lock` (`fcntl.flock` / `msvcrt.locking`) and write via temp file + `fsync` + `os.replace`.
+- **Concurrency & atomicity:** Case mutations acquire an advisory `.case.lock` (`fcntl.flock` / `msvcrt.locking`) and write via temp file + `fsync` + `os.replace`. Read-only offline inspection (`case_store.read_case` / `anvil-review profile`) reads `case.json` without creating `.case.lock`, relying on atomic `os.replace` writes so read-only bundles are never mutated.
 - **Mandatory linear-time redaction:** Persisted `case.json`, `round.json`, Markdown/HTML reports, comparison bundles, and CLI error envelopes pass through `redact_data` / `redact_text` (PEM keys, Bearer/Authorization headers, URL userinfo, GitHub/AWS/OpenAI/Anthropic/Gemini tokens, JWTs, sensitive mapping keys).
 - **Hardened loopback HTTP server (`anvil-review serve`):**
   - Binds `127.0.0.1` by default (non-loopback requires explicit `--allow-non-loopback`).

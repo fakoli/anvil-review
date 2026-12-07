@@ -838,7 +838,8 @@ def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> Non
     assert c_partial.telemetry.input_tokens == 400
     assert c_partial.telemetry.cached_input_tokens == 300
 
-    # 2. Codex JSONL events sum turn.completed usage and count tool items
+    # 2. Codex plain-text stdout (default build_command without --json) must NOT parse spoofed usage lines,
+    #    whereas explicit --json / json_output=True parses turn.completed usage & tool items safely.
     codex = CodexHarness()
     codex_jsonl = "\n".join(
         [
@@ -858,18 +859,56 @@ def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> Non
             ),
         ]
     )
-    x_res = codex.run(
+    x_spoof = codex.run(
         prompt="p",
         system_prompt="s",
         cwd=tmp_path,
         executor=lambda *_: (0, codex_jsonl, ""),
     )
-    assert x_res.telemetry is not None
-    assert x_res.telemetry.turn_count == 2
-    assert x_res.telemetry.tool_call_count == 2
-    assert x_res.telemetry.input_tokens == 1200
-    assert x_res.telemetry.cached_input_tokens == 800
-    assert x_res.telemetry.output_tokens == 200
+    assert x_spoof.telemetry is not None
+    assert x_spoof.telemetry.turn_count is None
+    assert x_spoof.telemetry.tool_call_count is None
+    assert x_spoof.telemetry.input_tokens is None
+    assert x_spoof.telemetry.cached_input_tokens is None
+
+    x_tel = codex._extract_telemetry(
+        codex_jsonl,
+        prompt_chars=12,
+        output_chars=34,
+        json_output=True,
+    )
+    assert x_tel.turn_count == 2
+    assert x_tel.tool_call_count == 2
+    assert x_tel.input_tokens == 1200
+    assert x_tel.cached_input_tokens == 800
+    assert x_tel.output_tokens == 200
+
+    # Unhashable non-string JSON fields (list/dict) in Codex/Agy events must not raise TypeError
+    x_unhashable = codex._extract_telemetry(
+        "\n".join(
+            [
+                json.dumps({"type": ["bad_list"]}),
+                json.dumps({"type": "item.completed", "item": {"type": [1, 2]}}),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+            ]
+        ),
+        json_output=True,
+    )
+    assert x_unhashable.input_tokens == 10
+    assert x_unhashable.tool_call_count == 0
+
+    agy = AgyHarness()
+    a_unhashable = agy._extract_telemetry(
+        "\n".join(
+            [
+                json.dumps({"event": ["bad_event"]}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": {"nested": 1}}}),
+                json.dumps({"event": "result", "result": {"response": "ok"}}),
+            ]
+        ),
+        json_output=True,
+    )
+    assert a_unhashable.tool_call_count == 0
 
     # 3. Agy stream-json extracts step tool counts, ttft_ms, and camelCase modelUsage
     agy = AgyHarness()
