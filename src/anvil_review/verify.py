@@ -82,7 +82,9 @@ _MAX_RAW_KEY_LEN = 100
 
 _FENCE_OPEN_RE = re.compile(r"```([a-zA-Z0-9_-]*)\s*\r?\n")
 _CANDIDATE_CLAIMS_MARKER_RE = re.compile(
-    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:(?P<fence>`{3,})[ \t]*)?CANDIDATE_CLAIMS_JSON\b[ \t]*:?[ \t]*(?P<tail>.*)$"
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:(?P<fence>`{3,})[ \t]*)?"
+    r"(?:\*{1,2}|_{1,2})?CANDIDATE_CLAIMS_JSON(?:\*{1,2}|_{1,2})?[ \t]*:?[ \t]*"
+    r"(?:\*{1,2}|_{1,2})?[ \t]*(?P<tail>.*)$"
 )
 _LINE_REF_RE = re.compile(
     r"\b(?:lines?|ln)\s*(?:#\s*)?\d+(?:\s*[-–:]\s*\d+)?\b",
@@ -406,10 +408,6 @@ class PreFilterResult:
     non_actionable_count: int = 0
     counts: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
-
-    def to_markdown(self) -> str:
-        """Render a bounded, sanitized Markdown summary for Stage 3."""
-        return format_prefilter_summary_markdown(self)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the PreFilterResult to a JSON-compatible dictionary."""
@@ -1142,21 +1140,6 @@ def _is_inline_eligible_span(
     if not commentable or span_len > len(commentable):
         return False
     return all(ln in commentable for ln in range(line_start, line_end + 1))
-
-
-def _is_inline_eligible(
-    finding: Finding,
-    by_path: dict[str, FileDiff],
-    by_old_path: dict[str, FileDiff],
-) -> bool:
-    return _is_inline_eligible_span(
-        finding.path,
-        finding.side,
-        finding.line_start,
-        finding.line_end,
-        by_path,
-        by_old_path,
-    )
 
 
 def _check_claim_repo_grounding(
@@ -1913,12 +1896,7 @@ def _extract_candidate_claims_json(
     if len(raw_output) > _MAX_JUDGE_OUTPUT_CHARS:
         return "malformed", None, "Candidate output exceeds maximum size"
 
-    marker_re = re.compile(
-        r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:(?P<fence>`{3,})[ \t]*)?"
-        r"(?:\*{1,2}|_{1,2})?CANDIDATE_CLAIMS_JSON(?:\*{1,2}|_{1,2})?[ \t]*:?[ \t]*"
-        r"(?:\*{1,2}|_{1,2})?[ \t]*(?P<tail>.*)$"
-    )
-    matches = list(marker_re.finditer(raw_output))
+    matches = list(_CANDIDATE_CLAIMS_MARKER_RE.finditer(raw_output))
     if not matches:
         return "absent", None, None
 

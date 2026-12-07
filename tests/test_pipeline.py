@@ -1977,7 +1977,7 @@ def test_stage25_prefilter_and_clean_pr_fast_path_routing(tmp_path: Path) -> Non
     _git(repo, "commit", "-m", "head")
 
     # 1. Clean PR fast path activates when all specialists succeed, emit valid CANDIDATE_CLAIMS_JSON,
-    #    and zero actionable claims remain after pruning non-existent/OOB/suppressed claims.
+    #    zero actionable claims remain after suppressions, and no actionable claim was dropped by grounding.
     calls_fast: list[dict[str, Any]] = []
 
     def respond_fast(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
@@ -1988,8 +1988,8 @@ def test_stage25_prefilter_and_clean_pr_fast_path_routing(tmp_path: Path) -> Non
                 "No real bugs.\nCANDIDATE_CLAIMS_JSON\n```json\n"
                 + json.dumps(
                     [
-                        {"path": "missing.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "blocker", "category": "bug", "title": "Nonexistent"},
-                        {"path": "lib.py", "side": "RIGHT", "line_start": 50, "line_end": 50, "severity": "should_fix", "category": "bug", "title": "OOB"},
+                        {"path": "missing.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "nit", "category": "style", "title": "Nonexistent nit"},
+                        {"path": "lib.py", "side": "RIGHT", "line_start": 50, "line_end": 50, "severity": "subtract", "category": "style", "title": "OOB subtract"},
                         {"path": "lib.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "blocker", "category": "suppressed_cat", "title": "Suppressed"},
                     ]
                 )
@@ -2023,6 +2023,42 @@ def test_stage25_prefilter_and_clean_pr_fast_path_routing(tmp_path: Path) -> Non
     assert "Clean-PR fast path: `active`" in judge_call_fast["user_prompt"]
     assert "## Specialist Report:" not in judge_call_fast["user_prompt"]
     assert judge_call_fast["user_prompt"].startswith(spec_calls_fast[0]["user_prompt"])
+
+    # 1b. Grounding-dropped blocker/should_fix claim MUST keep clean-PR fast path OFF (fail-closed)
+    #     and pass full specialist reports so Stage 3 can relocate/verify the defect.
+    calls_dropped_act: list[dict[str, Any]] = []
+
+    def respond_dropped_actionable(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return (
+                "Possible deleted-file or mistyped-line bug.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+                + json.dumps(
+                    [
+                        {"path": "missing.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "blocker", "category": "bug", "title": "Mistyped path blocker"},
+                        {"path": "lib.py", "side": "RIGHT", "line_start": 50, "line_end": 50, "severity": "should_fix", "category": "bug", "title": "OOB should_fix"},
+                    ]
+                )
+                + "\n```\n"
+            )
+        return "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    res_dropped_act = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-dropped-actionable",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_dropped_actionable, calls_dropped_act)},
+    )
+    assert res_dropped_act["status"] == "completed"
+    assert res_dropped_act["clean_pr_fast_path"] is False
+    assert res_dropped_act["prefilter_report"]["counts"]["actionable"] == 0
+    judge_call_dropped_act = [c for c in calls_dropped_act if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_dropped_act["system_prompt"]
+    assert "## Specialist Report: correctness_invariants" in judge_call_dropped_act["user_prompt"]
+    assert "Possible deleted-file or mistyped-line bug." in judge_call_dropped_act["user_prompt"]
 
     # 2. Absent structured blocks -> preserves full Markdown fallback (no clean-PR fast path).
     calls_absent: list[dict[str, Any]] = []
