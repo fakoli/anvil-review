@@ -975,6 +975,262 @@ def test_openshell_codex_provider_policy_and_env_secret_guard(tmp_path: Path) ->
             executor.execute(["echo", "ok"], cwd=tmp_path, env={forbidden_key: "dummy"})
 
 
+def test_openshell_shared_round_session_reuses_snapshot_across_parallel_workers(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    repo = tmp_path / "repo"
+    sha1, sha2 = _init_git_repo(repo)
+    ops_lock = threading.Lock()
+    ops: list[tuple[str, ...]] = []
+    exec_names: list[str] = []
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def shared_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        stdin_text = kwargs.get("stdin_text") or ""
+        if cmd[1] == "status":
+            with ops_lock:
+                ops.append(("status",))
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        with ops_lock:
+            ops.append(op)
+        if op == ("sandbox", "exec"):
+            sbx_name = cmd[cmd.index("-n") + 1]
+            with ops_lock:
+                exec_names.append(sbx_name)
+            if stdin_text.startswith("spec-"):
+                barrier.wait()
+            return (0, f"ok:{stdin_text}", "")
+        if op == ("sandbox", "get"):
+            return (1, "", "sandbox not found")
+        return (0, "", "")
+
+    executor = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=shared_runner,
+    )
+
+    prep = executor.prepare(cwd=repo, head_sha=sha1)
+    assert prep is not None
+    assert prep.sandbox_name is not None
+    assert prep.staged_archive_sha256 is not None
+    assert prep.teardown_status == "shared_active"
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(
+                executor.execute,
+                ["claude", "-p"],
+                cwd=repo,
+                stdin_text=f"spec-{idx}",
+                head_sha=sha1,
+            )
+            for idx in range(3)
+        ]
+        spec_receipts = [f.result() for f in futs]
+
+    judge_receipt = executor.execute(
+        ["claude", "-p"],
+        cwd=repo,
+        stdin_text="judge",
+        head_sha=sha1,
+    )
+    teardown_receipt = executor.cleanup()
+    assert teardown_receipt is not None
+    assert teardown_receipt.custody_verified is True
+    assert teardown_receipt.teardown_status == "deleted"
+    assert teardown_receipt.sandbox_name == prep.sandbox_name
+    assert teardown_receipt.sandbox_teardown_s is not None
+    # Idempotent second cleanup does not issue duplicate stop/delete/get calls.
+    second_cleanup = executor.cleanup()
+    assert second_cleanup is not None
+    assert second_cleanup.sandbox_name == prep.sandbox_name
+
+    all_receipts = [*spec_receipts, judge_receipt]
+    assert all(r.sandbox_name == prep.sandbox_name for r in all_receipts)
+    assert all(r.staged_archive_sha256 == prep.staged_archive_sha256 for r in all_receipts)
+    assert len(set(exec_names)) == 1
+    non_zero_setup = [r for r in all_receipts if r.sandbox_setup_s != 0.0]
+    assert len(non_zero_setup) == 1
+
+    assert ops.count(("status",)) == 1
+    assert ops.count(("sandbox", "create")) == 1
+    assert ops.count(("sandbox", "upload")) == 1
+    assert ops.count(("sandbox", "exec")) == 4
+    assert ops.count(("sandbox", "stop")) == 1
+    assert ops.count(("sandbox", "delete")) == 1
+    assert ops.count(("sandbox", "get")) == 1
+
+    # Lazy prepare() (no cwd) also creates+uploads once under parallel execute() and allows round 2 reuse.
+    ops.clear()
+    exec_names.clear()
+    barrier_lazy = threading.Barrier(2, timeout=5.0)
+
+    def lazy_runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        stdin_text = kwargs.get("stdin_text") or ""
+        if cmd[1] == "status":
+            with ops_lock:
+                ops.append(("status",))
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        with ops_lock:
+            ops.append(op)
+        if op == ("sandbox", "exec"):
+            if stdin_text.startswith("lazy-"):
+                barrier_lazy.wait()
+            return (0, "ok", "")
+        if op == ("sandbox", "get"):
+            return (0, '{"status":"stopped"}', "")
+        return (0, "", "")
+
+    lazy_exec = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=lazy_runner,
+    )
+    assert lazy_exec.prepare() is None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        r_lazy = [
+            f.result()
+            for f in [
+                pool.submit(lazy_exec.execute, ["pi"], cwd=repo, stdin_text=f"lazy-{i}", head_sha=sha2)
+                for i in range(2)
+            ]
+        ]
+    clean_lazy = lazy_exec.cleanup()
+    assert clean_lazy is not None and clean_lazy.custody_verified is True
+    assert clean_lazy.teardown_status == "stopped"
+    assert r_lazy[0].sandbox_name == r_lazy[1].sandbox_name
+    assert ops.count(("sandbox", "create")) == 1
+    assert ops.count(("sandbox", "upload")) == 1
+    assert ops.count(("sandbox", "exec")) == 2
+    assert ops.count(("sandbox", "stop")) == 1
+    assert ops.count(("sandbox", "delete")) == 1
+
+
+def test_openshell_shared_session_guards_and_cancellation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sha1, sha2 = _init_git_repo(repo)
+    other_repo = tmp_path / "other"
+    _init_git_repo(other_repo)
+
+    # 1. Ref/repo mismatch, double prepare(), and partial upload failure custody
+    fail_ops: list[tuple[str, ...]] = []
+
+    def fail_upload_runner(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        fail_ops.append(op)
+        if op == ("sandbox", "upload"):
+            return (1, "", "upload error")
+        if op == ("sandbox", "get"):
+            return (1, "", "not found")
+        return (0, "", "")
+
+    exec_fail = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=fail_upload_runner,
+    )
+    with pytest.raises(SandboxError, match="Failed to upload"):
+        exec_fail.prepare(cwd=repo, head_sha=sha1)
+    assert fail_ops == [
+        ("sandbox", "create"),
+        ("sandbox", "upload"),
+        ("sandbox", "stop"),
+        ("sandbox", "delete"),
+        ("sandbox", "get"),
+    ]
+    clean_after_fail = exec_fail.cleanup()
+    assert clean_after_fail is not None
+    assert clean_after_fail.custody_verified is True
+    assert fail_ops.count(("sandbox", "stop")) == 1
+
+    ok_exec = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=lambda cmd, **_kw: (
+            (0, '{"status":"connected"}', "")
+            if cmd[1] == "status"
+            else ((1, "", "not found") if cmd[1:3] == ["sandbox", "get"] else (0, "", ""))
+        ),
+    )
+    ok_exec.prepare(cwd=repo, head_sha=sha1)
+    try:
+        with pytest.raises(SandboxError, match="already active"):
+            ok_exec.prepare(cwd=repo, head_sha=sha1)
+        with pytest.raises(SandboxError, match="differing refs"):
+            ok_exec.execute(["echo", "hi"], cwd=repo, head_sha=sha2)
+        with pytest.raises(SandboxError, match="differing repos"):
+            ok_exec.execute(["echo", "hi"], cwd=other_repo, head_sha=sha1)
+    finally:
+        ok_exec.cleanup()
+
+    # 2. Mid-exec cancellation via cancel() under real subprocess shim runs ONE teardown.
+    log_file = tmp_path / "shared-shim.log"
+    exec_started = tmp_path / "shared-exec.started"
+    shim = tmp_path / "openshell-shared"
+    shim.write_text(
+        f"""#!{sys.executable}
+import pathlib, sys, time
+
+log_path = pathlib.Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+
+if args[:1] == ["status"]:
+    print('{{"status": "connected"}}')
+    sys.exit(0)
+if args[:2] in (["sandbox", "create"], ["sandbox", "upload"], ["sandbox", "stop"], ["sandbox", "delete"]):
+    sys.exit(0)
+if args[:2] == ["sandbox", "exec"]:
+    pathlib.Path({str(exec_started)!r}).write_text("1", encoding="utf-8")
+    time.sleep(30)
+if args[:2] == ["sandbox", "get"]:
+    print("sandbox not found", file=sys.stderr)
+    sys.exit(1)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+
+    cancel_exec = OpenShellExecutor(
+        SandboxConfig(backend="openshell", openshell_binary=str(shim)),
+        which=lambda _: str(shim),
+        grace_period_s=0.1,
+    )
+    cancel_exec.prepare(cwd=repo, head_sha=sha1)
+
+    def _trigger_cancel() -> None:
+        deadline = time.monotonic() + 3.0
+        while not exec_started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        cancel_exec.cancel()
+
+    t = threading.Thread(target=_trigger_cancel, daemon=True)
+    t.start()
+    rec = cancel_exec.execute(["claude", "-p"], cwd=repo, head_sha=sha1, timeout_s=20)
+    t.join(timeout=2.0)
+    clean_rec = cancel_exec.cleanup()
+
+    assert rec.cancelled is True
+    assert clean_rec is not None
+    assert clean_rec.custody_verified is True
+    assert clean_rec.teardown_status == "deleted"
+    logged = log_file.read_text(encoding="utf-8").splitlines()
+    assert sum("sandbox create" in line for line in logged) == 1
+    assert sum("sandbox upload" in line for line in logged) == 1
+    assert sum("sandbox stop" in line for line in logged) == 1
+    assert sum("sandbox delete" in line for line in logged) == 1
+    assert sum("sandbox get" in line for line in logged) == 1
+
+
 @pytest.mark.skipif(
     os.environ.get("ANVIL_REVIEW_LIVE_OPENSHELL") != "1",
     reason="Set ANVIL_REVIEW_LIVE_OPENSHELL=1 to run live OpenShell 0.1.6 smoke test",

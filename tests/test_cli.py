@@ -3061,3 +3061,158 @@ def test_package_version_parity() -> None:
     assert anvil_review.__version__ == project_version
     assert github_client._USER_AGENT == f"anvil-review/{project_version}"
 
+
+def test_cli_concurrency_preset_and_local_endpoint_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = tmp_path / "case-cli-conc"
+    captured_run: dict[str, Any] = {}
+
+    def fake_run(**kwargs: Any) -> dict[str, Any]:
+        captured_run.clear()
+        captured_run.update(kwargs)
+        return {
+            "ok": True,
+            "case_id": "case-conc",
+            "round_number": 1,
+            "head_sha": "abc123",
+            "status": "completed",
+            "tier": "standard",
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {
+                "case_html": str(tmp_path / "case.html"),
+                "pr_comment_md": str(tmp_path / "pr.md"),
+            },
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run)
+
+    # 1. --concurrency-preset local-serialized resolves max_workers=1 cleanly with no warning
+    rc_seq = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(out_dir),
+            "--harness",
+            "pi",
+            "--model",
+            "anvil/llm.primary",
+            "--tier",
+            "standard",
+            "--concurrency-preset",
+            "local-serialized",
+            "--json",
+        ]
+    )
+    assert rc_seq == 0
+    assert captured_run["max_workers"] == 1
+    assert captured_run["concurrency_preset"] == "local-serialized"
+    io_seq = capsys.readouterr()
+    assert io_seq.err == ""
+
+    # 2. Local endpoint with max_workers=4 emits stderr warning while preserving JSON stdout
+    rc_warn = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(out_dir),
+            "--harness",
+            "pi",
+            "--model",
+            "anvil/llm.primary",
+            "--tier",
+            "standard",
+            "--max-workers",
+            "4",
+            "--json",
+        ]
+    )
+    assert rc_warn == 0
+    assert captured_run["max_workers"] == 4
+    io_warn = capsys.readouterr()
+    assert "anvil/llm.primary" in io_warn.err
+    assert "max_workers=4" in io_warn.err
+    assert json.loads(io_warn.out)["ok"] is True
+
+    # 3. Conflicting --concurrency-preset local-serialized --max-workers 4 exits 2
+    rc_conflict = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(out_dir),
+            "--harness",
+            "pi",
+            "--model",
+            "anvil/llm.primary",
+            "--concurrency-preset",
+            "local-serialized",
+            "--max-workers",
+            "4",
+        ]
+    )
+    assert rc_conflict == 2
+    assert json.loads(capsys.readouterr().err)["ok"] is False
+
+    # 4. eval --concurrency-preset local-serialized forwards max_workers=1
+    captured_eval: dict[str, Any] = {}
+    manifest_path = Path(__file__).resolve().parents[1] / "benchmarks" / "corpus.json"
+
+    def fake_eval(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_eval.clear()
+        captured_eval.update(kwargs)
+        return {
+            "status": "mock",
+            "selected_profile": {
+                "profile": "standard_3spec",
+                "precision_pct": 100,
+                "recall_pct": 100,
+                "f1_pct": 100,
+                "clean_pr_fpr_pct": 0,
+                "p50_latency_s": 1,
+                "p95_latency_s": 1,
+            },
+        }
+
+    monkeypatch.setattr(cli, "run_evaluation", fake_eval)
+    rc_eval = main(
+        [
+            "eval",
+            "--manifest",
+            str(manifest_path),
+            "--profile",
+            "standard_3spec",
+            "--harness",
+            "pi",
+            "--model",
+            "anvil/llm.primary",
+            "--concurrency-preset",
+            "local-serialized",
+            "--json",
+        ]
+    )
+    assert rc_eval == 0
+    assert captured_eval["max_workers"] == 1
+    assert capsys.readouterr().err == ""
+

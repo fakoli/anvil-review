@@ -38,7 +38,11 @@ from .harnesses import (
     validate_stage_value_map,
 )
 from .models import REVIEW_TIERS
-from .pipeline import run_review_pipeline, validate_explicit_stage_models
+from .pipeline import (
+    resolve_concurrency_settings,
+    run_review_pipeline,
+    validate_explicit_stage_models,
+)
 from .prompts import TIER_SPECIALISTS
 from .redact import redact_data, redact_text
 from .render import _CSS
@@ -143,9 +147,11 @@ class CandidateSpec:
     stage_efforts: dict[str, str] = field(default_factory=dict)
     allow_default_model: bool = False
     timeout_s: int = 300
-    max_workers: int = 4
+    max_workers: int | None = None
+    concurrency_preset: str = "auto"
     sandbox_backend: str = "local"
     notes: str = ""
+    warnings: list[str] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         self.name = _validate_candidate_name(self.name)
@@ -218,7 +224,10 @@ class CandidateSpec:
             raise CompareConfigError(
                 f"Candidate {self.name!r} timeout_s must be > 0, got {self.timeout_s!r}"
             )
-        if not _is_strict_int(self.max_workers) or self.max_workers <= 0:
+        explicit_workers = self.max_workers is not None
+        if explicit_workers and (
+            not _is_strict_int(self.max_workers) or self.max_workers <= 0  # type: ignore[operator]
+        ):
             raise CompareConfigError(
                 f"Candidate {self.name!r} max_workers must be > 0, got {self.max_workers!r}"
             )
@@ -232,11 +241,36 @@ class CandidateSpec:
         self.sandbox_backend = self.sandbox_backend.strip().lower()
         self.notes = str(self.notes or "").strip()
 
-        # Require explicit model pinning unless mock or allow_default_model.
-        has_default_pin = (
-            self.model is not None or self.harness in self.harness_models
+        specialist_stages = (
+            self.stages
+            if self.stages is not None
+            else TIER_SPECIALISTS.get(self.tier, ())
         )
-        if self.harness != "mock" and not self.allow_default_model and not has_default_pin:
+        try:
+            resolved_workers, resolved_preset, concurrency_warning = (
+                resolve_concurrency_settings(
+                    max_workers=self.max_workers,
+                    concurrency_preset=self.concurrency_preset,
+                    stages=specialist_stages,
+                    default_harness=self.harness,
+                    stage_harnesses=self.stage_harnesses,
+                    model=self.model,
+                    harness_models=self.harness_models,
+                    stage_models=self.stage_models,
+                    explicit_max_workers=explicit_workers,
+                    auto_serialize_local=True,
+                    context_label=f"Candidate {self.name!r} Stage 2",
+                )
+            )
+        except ValueError as exc:
+            raise CompareConfigError(f"Candidate {self.name!r}: {exc}") from exc
+        self.max_workers = resolved_workers
+        self.concurrency_preset = resolved_preset
+        if concurrency_warning:
+            self.warnings.append(concurrency_warning)
+
+        # Require explicit model pinning across all non-mock stages unless allow_default_model.
+        if not self.allow_default_model:
             stage_list = self._diff_stage_list()
             try:
                 validate_explicit_stage_models(
@@ -408,6 +442,7 @@ def parse_candidate_spec(raw: str) -> CandidateSpec:
         "stage_harnesses": stage_harnesses,
         "stage_models": stage_models,
         "stage_efforts": stage_efforts,
+        "concurrency_preset": fields.get("concurrency_preset", "auto"),
         "notes": fields.get("notes", ""),
         "sandbox_backend": fields.get("sandbox_backend", "local"),
     }
@@ -437,6 +472,12 @@ def _candidate_from_mapping(entry: Mapping[str, Any]) -> CandidateSpec:
     if "name" not in entry or "harness" not in entry:
         raise CompareConfigError("Each matrix candidate must define 'name' and 'harness'")
     timeout_val = entry.get("timeout_s", entry.get("timeout", 300))
+    raw_workers = entry.get("max_workers")
+    parsed_workers = (
+        _parse_positive_int(raw_workers, field_name="max_workers")
+        if raw_workers is not None
+        else None
+    )
     return CandidateSpec(
         name=str(entry["name"]),
         harness=str(entry["harness"]),
@@ -452,9 +493,8 @@ def _candidate_from_mapping(entry: Mapping[str, Any]) -> CandidateSpec:
         stage_efforts=dict(entry.get("stage_efforts") or {}),
         allow_default_model=bool(entry.get("allow_default_model", False)),
         timeout_s=_parse_positive_int(timeout_val, field_name="timeout_s"),
-        max_workers=_parse_positive_int(
-            entry.get("max_workers", 4), field_name="max_workers"
-        ),
+        max_workers=parsed_workers,
+        concurrency_preset=str(entry.get("concurrency_preset", "auto")),
         sandbox_backend=str(entry.get("sandbox_backend", "local")),
         notes=str(entry.get("notes") or ""),
     )
@@ -1089,9 +1129,11 @@ def _summarize_diff_candidate(
         "effort": spec.effort,
         "tier": str(result.get("resolved_tier") or result.get("tier") or spec.tier),
         "max_workers": spec.max_workers,
+        "concurrency_preset": spec.concurrency_preset,
         "timeout_s": spec.timeout_s,
         "sandbox_backend": spec.sandbox_backend,
         "notes": spec.notes,
+        "warnings": list(spec.warnings),
         "round_status": round_status,
         "status_reason": str(result.get("status_reason") or ""),
         "degraded": degraded,
@@ -1302,7 +1344,10 @@ def run_diff_comparison(
         decision_status = "failed_candidates"
 
     notes: list[str] = []
+    warnings: list[str] = []
     for row in candidate_rows:
+        for warn in row.get("warnings") or ():
+            warnings.append(str(warn))
         if row["timed_out_stages"]:
             notes.append(
                 f"{row['name']}: timed out in {', '.join(row['timed_out_stages'])}"
@@ -1337,6 +1382,7 @@ def run_diff_comparison(
         },
         "candidates": candidate_rows,
         "finding_overlap": overlap,
+        "warnings": warnings,
         "decision": {
             "status": decision_status,
             "baseline": baseline_name,
@@ -1616,7 +1662,9 @@ def run_corpus_comparison(
             "effort": spec.effort,
             "profile": spec.profile,
             "max_workers": spec.max_workers,
+            "concurrency_preset": spec.concurrency_preset,
             "timeout_s": spec.timeout_s,
+            "warnings": list(spec.warnings),
             "precision_pct": int(summary["precision_pct"]),
             "strict_precision_pct": int(summary["strict_precision_pct"]),
             "recall_pct": int(summary["recall_pct"]),
@@ -1672,6 +1720,11 @@ def run_corpus_comparison(
     else:
         overall_status = "measured"
 
+    warnings = [
+        str(w)
+        for row in candidate_rows
+        for w in (row.get("warnings") or ())
+    ]
     receipt: dict[str, Any] = {
         "schema_version": COMPARE_SCHEMA_VERSION,
         "kind": "corpus_comparison",
@@ -1684,6 +1737,7 @@ def run_corpus_comparison(
         "thresholds": active_thresholds.to_dict(),
         "baseline": baseline_name,
         "candidates": candidate_rows,
+        "warnings": warnings,
         "decision": decision,
         "candidate_details": candidate_receipts,
     }

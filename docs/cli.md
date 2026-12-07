@@ -75,6 +75,7 @@ Run adversarial review and render Case File.
 | `--title TITLE` | `""` | Optional Case File title. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
+| `--concurrency-preset {auto,local-serialized,parallel}` | `"auto"` | Stage 2 concurrency preset (`local-serialized` forces `max_workers=1`; targeting local endpoints with `max_workers > 2` emits a stderr/notes warning). |
 | `--tier {auto,skip,light,standard,deep}` | `"auto"` | Review depth tier. |
 | `--stages STAGES` | `None` | Comma-separated specialist stages to run in Stage 2 (overrides tier specialists). |
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
@@ -195,6 +196,7 @@ Run empirical corpus evaluation or stage ablation. See the [Evaluation guide](ev
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
+| `--concurrency-preset {auto,local-serialized,parallel}` | `"auto"` | Stage 2 concurrency preset (`local-serialized` forces `max_workers=1`; targeting local endpoints with `max_workers > 2` emits a warning). |
 | `--out-dir OUT_DIR` | `None` | Optional directory to retain per-profile/per-case Case Files. |
 | `--json` | `False` | Emit full receipt JSON to stdout. |
 
@@ -208,8 +210,8 @@ Run a side-by-side bakeoff on either a single PR diff (`--repo` + `--base`) or a
 | `--base BASE` | `None` | Base git ref/SHA (required with `--repo`). |
 | `--head HEAD` | `"HEAD"` | Head git ref/SHA or `WORKTREE` (with `--repo`). |
 | `--manifest MANIFEST` | `None` | Frozen corpus manifest JSON for corpus comparison. |
-| `--matrix MATRIX` | `None` | TOML/JSON candidate matrix (see [`benchmarks/model-matrix.example.toml`](../benchmarks/model-matrix.example.toml)). |
-| `--candidate SPEC` | `[]` | Repeatable candidate spec: `name=...,harness=...,model=...,effort=...,max_workers=...,timeout=...`. |
+| `--matrix MATRIX` | `None` | TOML/JSON candidate matrix (see [`benchmarks/model-matrix.example.toml`](../benchmarks/model-matrix.example.toml) and [`benchmarks/asymmetric-speed-matrix.example.toml`](../benchmarks/asymmetric-speed-matrix.example.toml)). |
+| `--candidate SPEC` | `[]` | Repeatable candidate spec: `name=...,harness=...,model=...,effort=...,concurrency_preset=...,max_workers=...,timeout=...`. |
 | `--baseline BASELINE` | `None` | Candidate name to compute deltas against. |
 | `--baseline-receipt PATH` | `None` | Measured eval receipt to load as a frozen baseline instead of re-running it (`--manifest` mode only; corpus digests must match). |
 | `--baseline-profile PROFILE` | `None` | Profile name inside `--baseline-receipt`. |
