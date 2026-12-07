@@ -360,10 +360,64 @@ def test_context_pack_worktree_symlink_traversal_binary_and_non_git(
     )
     assert exp_res["status"] == "completed"
     assert all("## Stage 0 Context Pack" not in p for p in explicit_prompts)
-    # Generated bundle is excluded from Stage 0 snapshots even if passed in active_files
+    # Generated bundle is excluded from Stage 0 snapshots even if passed in active_files or high_risk_files
     gen_ctx = collect_diff_context(repo, ign_base, "HEAD")
     gen_pack = build_context_pack(repo, gen_ctx, active_files=["dist/bundle.min.js"])
     assert gen_pack.file_snapshots == []
+    (repo / "dist" / "auth.min.js").write_text("var authToken=1;\n", encoding="utf-8")
+    _git(repo, "add", "dist/auth.min.js")
+    _git(repo, "commit", "-m", "minified auth bundle")
+    hr_gen_base = _git(repo, "rev-parse", "HEAD~1")
+    hr_gen_ctx = collect_diff_context(repo, hr_gen_base, "HEAD")
+    hr_gen_pack = build_context_pack(
+        repo, hr_gen_ctx, active_files=["dist/auth.min.js"], high_risk_files=["dist/auth.min.js"]
+    )
+    assert hr_gen_pack.file_snapshots == []
+
+    # Symbol ranking prioritizes lowercase public functions ahead of CamelCase/_private/tests, and skips redundant enclosing ClassDef
+    (repo / "ranked.py").write_text(
+        "class ServiceBroker:\n"
+        "    def inner_method(self):\n"
+        "        return 1\n\n"
+        "def _priv_alpha():\n    return 1\n"
+        "def _priv_beta():\n    return 2\n"
+        "def zeta_public_api():\n    return 3\n",
+        encoding="utf-8",
+    )
+    (repo / "many_api.py").write_text(
+        "\n".join(f"def pub_fn_{i:02d}():\n    return {i}\n" for i in range(14)),
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir(exist_ok=True)
+    (repo / "tests" / "test_many.py").write_text("def test_alpha_helper():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "ranked.py", "many_api.py", "tests/test_many.py")
+    _git(repo, "commit", "-m", "rank base")
+    rk_base = _git(repo, "rev-parse", "HEAD")
+    (repo / "ranked.py").write_text(
+        "class ServiceBroker:\n"
+        "    def inner_method(self):\n"
+        "        return 99\n\n"
+        "def _priv_alpha():\n    return 10\n"
+        "def _priv_beta():\n    return 20\n"
+        "def zeta_public_api():\n    return 30\n",
+        encoding="utf-8",
+    )
+    (repo / "many_api.py").write_text(
+        "\n".join(f"def pub_fn_{i:02d}():\n    return {i + 100}\n" for i in range(14)),
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_many.py").write_text("def test_alpha_helper():\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "ranked.py", "many_api.py", "tests/test_many.py")
+    _git(repo, "commit", "-m", "rank head")
+    rk_ctx = collect_diff_context(repo, rk_base, "HEAD")
+    rk_pack = build_context_pack(repo, rk_ctx, max_symbols=16)
+    assert len(rk_pack.extracted_symbols) == 16
+    assert "zeta_public_api" in rk_pack.extracted_symbols
+    assert "inner_method" in rk_pack.extracted_symbols
+    assert "ServiceBroker" not in rk_pack.extracted_symbols
+    assert "_priv_alpha" not in rk_pack.extracted_symbols
+    assert "test_alpha_helper" not in rk_pack.extracted_symbols
+    assert any("Truncated" in w for w in rk_pack.warnings)
 
     # Code files take snapshot and -W priority ahead of docs (.md)
     (repo / "README.md").write_text("# Docs\n" + ("word " * 120) + "\n", encoding="utf-8")
@@ -399,6 +453,9 @@ def test_context_pack_worktree_symlink_traversal_binary_and_non_git(
     assert "[diff budget manifest (max_bytes=320):" in fn_mb
     assert "zcode.py" in fn_mb
     assert "@@ " in fn_mb
+    assert collect_function_context_diff(
+        repo, mb_base, "HEAD", paths=["box.md", "zcode.py"], max_bytes=30
+    ) == ""
 
     assert is_safe_repo_relpath(":(glob)*") is False
     assert is_safe_repo_relpath("dir/") is False

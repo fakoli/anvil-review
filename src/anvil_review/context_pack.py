@@ -10,10 +10,10 @@ import re
 import subprocess
 
 from .git_context import (
+    _DEFAULT_GIT_TIMEOUT_S,
     MAX_FUNCTION_CONTEXT_BYTES,
     DiffContext,
     FileDiff,
-    _budget_diff_bytes,
     _is_doc_path,
     _validate_git_ref,
     collect_function_context_diff,
@@ -32,7 +32,6 @@ MAX_SYMBOLS = 16
 MAX_SIBLING_TESTS = 12
 MAX_GREP_LINE_CHARS = 240
 _MAX_SCAN_FILE_BYTES = 256 * 1024
-_DEFAULT_GIT_TIMEOUT_S = 15
 
 _PYTHON_SUFFIXES: frozenset[str] = frozenset({".py", ".pyi"})
 _JS_TS_SUFFIXES: frozenset[str] = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
@@ -149,11 +148,10 @@ def _filter_candidate_files(
     for raw in files:
         if raw in seen or not is_safe_repo_relpath(raw):
             continue
-        if raw not in high_risk_set:
-            if is_generated_or_lockfile(raw):
-                continue
-            if repo_policy is not None and repo_policy.is_ignored(raw):
-                continue
+        if is_generated_or_lockfile(raw):
+            continue
+        if raw not in high_risk_set and repo_policy is not None and repo_policy.is_ignored(raw):
+            continue
         seen.add(raw)
         selected.append(raw)
     selected.sort(key=lambda p: (_is_doc_path(p), p))
@@ -348,15 +346,46 @@ def _overlaps_any(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> bo
     return False
 
 
-def _extract_python_symbols(text: str, line_ranges: Sequence[tuple[int, int]]) -> list[str]:
+def _is_test_path(relpath: str) -> bool:
+    posix = PurePosixPath(relpath)
+    parts_lower = {p.lower() for p in posix.parts[:-1]}
+    if parts_lower & {"tests", "__tests__"}:
+        return True
+    name_lower = posix.name.lower()
+    stem_lower = posix.stem.lower()
+    return name_lower.startswith("test_") or stem_lower.endswith(("_test", ".test", ".spec"))
+
+
+def _extract_python_symbols(
+    text: str,
+    line_ranges: Sequence[tuple[int, int]],
+) -> list[tuple[str, bool]]:
     tree = ast.parse(text)
-    found: list[str] = []
+    fns: list[tuple[str, int, int]] = []
+    classes: list[tuple[str, int, int]] = []
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             start = node.lineno
             end = getattr(node, "end_lineno", None) or node.lineno
             if _overlaps_any(start, end, line_ranges) and _is_meaningful_symbol(node.name):
-                found.append(node.name)
+                fns.append((node.name, start, end))
+        elif isinstance(node, ast.ClassDef):
+            start = node.lineno
+            end = getattr(node, "end_lineno", None) or node.lineno
+            if _overlaps_any(start, end, line_ranges) and _is_meaningful_symbol(node.name):
+                classes.append((node.name, start, end))
+
+    found: list[tuple[str, bool]] = [(name, False) for name, _, _ in fns]
+    for cls_name, c_start, c_end in classes:
+        covering_methods = [(s, e) for _, s, e in fns if s >= c_start and e <= c_end]
+        uncovered = [
+            (r_start, r_end)
+            for r_start, r_end in line_ranges
+            if _overlaps_any(c_start, c_end, [(r_start, r_end)])
+            and not _overlaps_any(r_start, r_end, covering_methods)
+        ]
+        if uncovered or not covering_methods:
+            found.append((cls_name, True))
     return found
 
 
@@ -364,7 +393,7 @@ def _extract_regex_symbols(
     suffix: str,
     text: str,
     line_ranges: Sequence[tuple[int, int]],
-) -> list[str]:
+) -> list[tuple[str, bool]]:
     defs: list[tuple[int, str]] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         name: str | None = None
@@ -386,11 +415,11 @@ def _extract_regex_symbols(
     if not defs:
         return []
 
-    found: list[str] = []
+    found: list[tuple[str, bool]] = []
     for r_start, r_end in line_ranges:
         inside = [name for lineno, name in defs if r_start <= lineno <= r_end]
         if inside:
-            found.extend(name for name in inside if _is_meaningful_symbol(name))
+            found.extend((name, False) for name in inside if _is_meaningful_symbol(name))
         else:
             preceding = [
                 (lineno, name)
@@ -398,7 +427,7 @@ def _extract_regex_symbols(
                 if lineno < r_start and r_start - lineno <= 120
             ]
             if preceding and _is_meaningful_symbol(preceding[-1][1]):
-                found.append(preceding[-1][1])
+                found.append((preceding[-1][1], False))
     return found
 
 
@@ -406,7 +435,7 @@ def _extract_symbols_from_text(
     relpath: str,
     text: str,
     line_ranges: Sequence[tuple[int, int]],
-) -> list[str]:
+) -> list[tuple[str, bool]]:
     if not line_ranges:
         return []
     suffix = PurePosixPath(relpath).suffix.lower()
@@ -420,6 +449,22 @@ def _extract_symbols_from_text(
     return []
 
 
+def _select_top_symbols(
+    symbol_priorities: Mapping[str, tuple[bool, bool, bool, bool, str, str]],
+    max_symbols: int,
+    warnings: list[str] | None = None,
+) -> list[str]:
+    cap = max(0, max_symbols)
+    if cap == 0 or not symbol_priorities:
+        return []
+    ranked = sorted(symbol_priorities.items(), key=lambda item: item[1])
+    if len(ranked) > cap and warnings is not None:
+        warnings.append(
+            f"Truncated {len(ranked) - cap} modified symbol(s) to max_symbols={cap}."
+        )
+    return sorted(sym for sym, _ in ranked[:cap])
+
+
 def _scan_files_for_pack(
     repo_path: Path,
     target_ref: str,
@@ -430,7 +475,7 @@ def _scan_files_for_pack(
     list[tuple[str, str, int]],
     list[str],
     dict[str, set[int]],
-    set[str],
+    dict[str, tuple[bool, bool, bool, bool, str, str]],
 ]:
     file_diffs = diff_ctx.file_diffs or (
         parse_unified_diff(diff_ctx.diff_text) if diff_ctx.diff_text else []
@@ -439,7 +484,7 @@ def _scan_files_for_pack(
     mod_lines_by_path = _right_side_modified_line_sets(file_diffs)
     read_files: list[tuple[str, str, int]] = []
     oversized_paths: list[str] = []
-    symbols_set: set[str] = set()
+    symbol_priorities: dict[str, tuple[bool, bool, bool, bool, str, str]] = {}
     for relpath in candidates:
         text, byte_size = _read_repo_text_file(repo_path, target_ref, relpath, warnings)
         if text is None:
@@ -448,10 +493,15 @@ def _scan_files_for_pack(
             continue
         line_ranges = ranges_by_path.get(relpath, [])
         if line_ranges:
-            for sym in _extract_symbols_from_text(relpath, text, line_ranges):
-                symbols_set.add(sym)
+            is_test = _is_test_path(relpath)
+            is_doc = _is_doc_path(relpath)
+            for sym, is_class in _extract_symbols_from_text(relpath, text, line_ranges):
+                prio = (is_test, sym.startswith("_"), is_class, is_doc, sym.lower(), sym)
+                prev = symbol_priorities.get(sym)
+                if prev is None or prio < prev:
+                    symbol_priorities[sym] = prio
         read_files.append((relpath, text, byte_size))
-    return read_files, oversized_paths, mod_lines_by_path, symbols_set
+    return read_files, oversized_paths, mod_lines_by_path, symbol_priorities
 
 
 def extract_modified_symbols(
@@ -463,7 +513,7 @@ def extract_modified_symbols(
     high_risk_files: Sequence[str] | None = None,
     max_symbols: int = MAX_SYMBOLS,
 ) -> list[str]:
-    """Extract sorted modified symbol names across active changed files using AST/regex."""
+    """Extract priority-ranked, alphabetically sorted modified symbol names."""
     if max_symbols <= 0:
         return []
     repo_path = Path(repo).resolve()
@@ -479,10 +529,10 @@ def extract_modified_symbols(
         high_risk_files=high_risk_files,
     )
     warnings: list[str] = []
-    _, _, _, symbols_set = _scan_files_for_pack(
+    _, _, _, symbol_priorities = _scan_files_for_pack(
         repo_path, target_ref, diff_ctx, candidates, warnings
     )
-    return sorted(symbols_set)[:max_symbols]
+    return _select_top_symbols(symbol_priorities, max_symbols)
 
 
 def _sanitize_inline_snippet(text: str, max_chars: int = MAX_GREP_LINE_CHARS) -> str:
@@ -663,7 +713,7 @@ def build_context_pack(
         repo_policy,
         high_risk_files=high_risk_files,
     )
-    read_files, skipped_large_files, mod_lines_by_path, symbols_set = _scan_files_for_pack(
+    read_files, skipped_large_files, mod_lines_by_path, symbol_priorities = _scan_files_for_pack(
         repo_path, target_ref, diff_ctx, candidates, warnings
     )
 
@@ -690,31 +740,19 @@ def build_context_pack(
         else:
             skipped_large_files.append(relpath)
 
-    extracted_symbols = sorted(symbols_set)[: max(0, max_symbols)]
+    extracted_symbols = _select_top_symbols(symbol_priorities, max_symbols, warnings)
 
     function_context_diff = ""
     if skipped_large_files and max_function_context_bytes > 0:
         try:
-            diff_head_arg = "WORKTREE" if target_ref == "WORKTREE" else target_ref
             function_context_diff = collect_function_context_diff(
                 repo_path,
                 diff_ctx.base_sha or diff_ctx.base_ref,
-                diff_head_arg,
+                target_ref,
                 paths=skipped_large_files,
                 max_bytes=max_function_context_bytes,
             )
-            if not function_context_diff and diff_ctx.file_diffs:
-                # Re-budget fallback diff_ctx diffs for skipped large files if commit range had none.
-                subset_diffs = [
-                    fd for fd in diff_ctx.file_diffs if fd.path in set(skipped_large_files)
-                ]
-                if subset_diffs:
-                    function_context_diff, _, _ = _budget_diff_bytes(
-                        subset_diffs,
-                        max_bytes=max_function_context_bytes,
-                        deprioritize_docs=True,
-                    )
-        except Exception as exc:  # pragma: no cover - defensive git degradation
+        except Exception as exc:
             warnings.append(f"Function-context fallback failed: {exc}")
 
     caller_matches, grep_bytes = _collect_caller_matches(

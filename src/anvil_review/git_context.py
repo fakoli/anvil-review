@@ -538,21 +538,38 @@ def _validate_git_ref(ref: str, *, allow_worktree: bool = False) -> str:
     return ref
 
 
-def _compute_merge_base(repo_path: Path, base_sha: str, target_ref: str) -> str:
-    proc = _git_run(repo_path, ["merge-base", "--end-of-options", base_sha, target_ref])
+def _compute_merge_base(
+    repo_path: Path,
+    base_sha: str,
+    target_ref: str,
+    *,
+    timeout_s: int | None = None,
+) -> str:
+    proc = _git_run(
+        repo_path,
+        ["merge-base", "--end-of-options", base_sha, target_ref],
+        timeout_s=timeout_s,
+    )
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
     return base_sha
 
 
-def resolve_ref(repo: str | Path, ref: str) -> str:
+def resolve_ref(
+    repo: str | Path,
+    ref: str,
+    *,
+    timeout_s: int | None = None,
+) -> str:
     """Resolve a git ref to its full commit SHA, or return ``WORKTREE``."""
     _validate_git_ref(ref, allow_worktree=True)
     repo_path = Path(repo).resolve()
     if ref == "WORKTREE":
         return "WORKTREE"
     return _git(
-        repo_path, ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"]
+        repo_path,
+        ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        timeout_s=timeout_s,
     ).strip()
 
 
@@ -614,6 +631,14 @@ def _format_byte_budget_manifest(
     return raw.decode("utf-8", errors="ignore")
 
 
+@dataclass(slots=True)
+class _BudgetBlock:
+    path: str
+    header: str
+    hunks: list[str]
+    rendered: str
+
+
 def _budget_diff_bytes(
     file_diffs: Sequence[FileDiff],
     *,
@@ -637,7 +662,7 @@ def _budget_diff_bytes(
         )
     ]
 
-    kept_items: list[list[Any]] = []
+    kept_items: list[_BudgetBlock] = []
     omitted_files: list[str] = []
     truncated_files: list[str] = []
     used_bytes = 0
@@ -649,7 +674,7 @@ def _budget_diff_bytes(
         if not fd.hunks:
             hdr_bytes = _utf8_len(file_header)
             if used_bytes + sep_len + hdr_bytes <= max_bytes:
-                kept_items.append([fd.path, file_header, [], file_header])
+                kept_items.append(_BudgetBlock(fd.path, file_header, [], file_header))
                 used_bytes += sep_len + hdr_bytes
             else:
                 omitted_files.append(fd.path)
@@ -666,7 +691,7 @@ def _budget_diff_bytes(
 
         if kept_hunks:
             block = "\n".join([file_header, *kept_hunks])
-            kept_items.append([fd.path, file_header, kept_hunks, block])
+            kept_items.append(_BudgetBlock(fd.path, file_header, kept_hunks, block))
             used_bytes += sep_len + _utf8_len(block)
             if len(kept_hunks) < len(hunk_texts):
                 truncated_files.append(fd.path)
@@ -675,32 +700,31 @@ def _budget_diff_bytes(
             omitted_files.append(fd.path)
 
     if not omitted_files:
-        return "\n".join(item[3] for item in kept_items), [], []
+        return "\n".join(item.rendered for item in kept_items), [], []
 
     while kept_items:
-        body = "\n".join(item[3] for item in kept_items)
+        body = "\n".join(item.rendered for item in kept_items)
         footer = _format_byte_budget_manifest(max_bytes, truncated_files, omitted_files)
         candidate = f"{body}\n\n{footer}"
         if _utf8_len(candidate) <= max_bytes:
             return candidate, omitted_files, truncated_files
 
         last = kept_items[-1]
-        if len(last[2]) > 1:
-            last[2].pop()
-            last[3] = "\n".join([last[1], *last[2]])
-            if last[0] not in truncated_files:
-                truncated_files.append(last[0])
-            if last[0] not in omitted_files:
-                omitted_files.append(last[0])
+        if len(last.hunks) > 1:
+            last.hunks.pop()
+            last.rendered = "\n".join([last.header, *last.hunks])
+            if last.path not in truncated_files:
+                truncated_files.append(last.path)
+            if last.path not in omitted_files:
+                omitted_files.append(last.path)
         else:
             kept_items.pop()
-            if last[0] in truncated_files:
-                truncated_files.remove(last[0])
-            if last[0] not in omitted_files:
-                omitted_files.append(last[0])
+            if last.path in truncated_files:
+                truncated_files.remove(last.path)
+            if last.path not in omitted_files:
+                omitted_files.append(last.path)
 
-    footer_only = _format_byte_budget_manifest(max_bytes, truncated_files, omitted_files)
-    return footer_only, omitted_files, truncated_files
+    return "", omitted_files, truncated_files
 
 
 def collect_function_context_diff(
@@ -728,13 +752,17 @@ def collect_function_context_diff(
         pathspecs = valid_paths
 
     repo_path = Path(repo).resolve()
-    base_sha = resolve_ref(repo_path, base_ref)
+    base_sha = resolve_ref(repo_path, base_ref, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
     if head_ref == "WORKTREE":
-        merge_base_sha = _compute_merge_base(repo_path, base_sha, "HEAD")
+        merge_base_sha = _compute_merge_base(
+            repo_path, base_sha, "HEAD", timeout_s=_DEFAULT_GIT_TIMEOUT_S
+        )
         diff_args = [merge_base_sha]
     else:
-        head_sha = resolve_ref(repo_path, head_ref)
-        merge_base_sha = _compute_merge_base(repo_path, base_sha, head_sha)
+        head_sha = resolve_ref(repo_path, head_ref, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
+        merge_base_sha = _compute_merge_base(
+            repo_path, base_sha, head_sha, timeout_s=_DEFAULT_GIT_TIMEOUT_S
+        )
         diff_args = [f"{merge_base_sha}..{head_sha}"]
 
     cmd = [

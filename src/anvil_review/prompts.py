@@ -516,6 +516,8 @@ def build_blind_shared_prefix(
     )
     policy_section = _format_repo_policy_section(repo_policy)
     context_section = _format_context_pack_section(context_pack)
+    stat_text = diff_ctx.diff_stat or "(empty)"
+    stat_fence = markdown_code_fence(stat_text)
     blind_header = (
         f"# Review Target (Blind Diff Context)\n"
         f"- Round: {round_number}\n"
@@ -523,7 +525,7 @@ def build_blind_shared_prefix(
         f"- Head: `{diff_ctx.head_ref}` ({diff_ctx.head_sha})\n"
         f"- Changed files ({len(diff_ctx.changed_files)}): "
         f"{', '.join(diff_ctx.changed_files) or '(none)'}\n\n"
-        f"## Diff Stat\n```\n{diff_ctx.diff_stat or '(empty)'}\n```\n"
+        f"## Diff Stat\n{stat_fence}\n{stat_text}\n{stat_fence}\n"
     )
     parts = [blind_header]
     if budget_notice:
@@ -571,6 +573,10 @@ def build_stage_prompt(
         )
         policy_section = _format_repo_policy_section(repo_policy)
         context_section = _format_context_pack_section(context_pack)
+        commit_text = diff_ctx.commit_log or "(none)"
+        commit_fence = markdown_code_fence(commit_text)
+        stat_text = diff_ctx.diff_stat or "(empty)"
+        stat_fence = markdown_code_fence(stat_text)
         header = (
             f"# Review Target\n"
             f"- Title: {title or '(untitled change)'}\n"
@@ -579,8 +585,8 @@ def build_stage_prompt(
             f"- Head: `{diff_ctx.head_ref}` ({diff_ctx.head_sha})\n"
             f"- Changed files ({len(diff_ctx.changed_files)}): "
             f"{', '.join(diff_ctx.changed_files) or '(none)'}\n\n"
-            f"## Commits\n```\n{diff_ctx.commit_log or '(none)'}\n```\n\n"
-            f"## Diff Stat\n```\n{diff_ctx.diff_stat or '(empty)'}\n```\n"
+            f"## Commits\n{commit_fence}\n{commit_text}\n{commit_fence}\n\n"
+            f"## Diff Stat\n{stat_fence}\n{stat_text}\n{stat_fence}\n"
         )
         parts = [header]
         if budget_notice:
@@ -600,9 +606,9 @@ def build_stage_prompt(
                     "- Notice: Prior head is not an ancestor of the current head "
                     "(rebased or force-pushed); verify all facts against the full diff against merge-base."
                 )
-            delta_lines.append(
-                f"```diff\n{diff_ctx.delta_diff or '(no new code delta; re-verify prior dossier)'}\n```"
-            )
+            delta_body = diff_ctx.delta_diff or "(no new code delta; re-verify prior dossier)"
+            delta_fence = markdown_code_fence(delta_body)
+            delta_lines.append(f"{delta_fence}diff\n{delta_body}\n{delta_fence}")
             parts.extend(
                 [
                     (
