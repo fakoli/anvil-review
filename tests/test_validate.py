@@ -240,3 +240,33 @@ def test_validate_case_dir_gates_host_delegated_and_mixed_rounds(tmp_path: Path)
     )
     assert validate_case_dir(case_dir)["ok"] is False
     assert validate_case_dir(case_dir, allow_host_delegated=True)["ok"] is True
+
+    # Multi-round Case File: Round 1 host, Round 2 (latest) CLI with custody_verified=True.
+    cli_round_2 = {
+        "round_number": 2,
+        "status": "completed",
+        "execution_mode": "cli",
+        "harness": "claude",
+        "sandbox_receipt": {
+            "backend": "local",
+            "custody_verified": True,
+            "teardown_status": "completed",
+            "stages": {"verifier_judge": {"custody_verified": True}},
+        },
+    }
+    (case_dir / "rounds" / "round-02").mkdir(parents=True)
+    (case_dir / "case.json").write_text(
+        json.dumps({"rounds": [host_round, cli_round_2]}), encoding="utf-8"
+    )
+    (case_dir / "rounds" / "round-02" / "round.json").write_text(
+        json.dumps(cli_round_2), encoding="utf-8"
+    )
+    rep_multi_denied = validate_case_dir(case_dir)
+    assert rep_multi_denied["ok"] is False
+    multi_denied_checks = {c["id"]: c["passed"] for c in rep_multi_denied["checks"]}
+    assert multi_denied_checks["host_delegated"] is False
+    assert multi_denied_checks["round_custody"] is True
+
+    rep_multi_allowed = validate_case_dir(case_dir, allow_host_delegated=True)
+    assert rep_multi_allowed["ok"] is True
+    assert rep_multi_allowed["metadata"]["execution_mode"] == "cli"

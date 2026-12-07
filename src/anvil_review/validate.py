@@ -530,12 +530,13 @@ def validate_case_dir(
     round_status = str((round_obj or {}).get("status") or "")
     exec_mode = str((round_obj or {}).get("execution_mode") or "cli")
     case_rounds = (case_obj or {}).get("rounds") if isinstance(case_obj, Mapping) else None
-    is_host_round = _is_host_round_dict(round_obj) or (
+    latest_is_host = _is_host_round_dict(round_obj)
+    any_host_round = latest_is_host or (
         isinstance(case_rounds, list) and any(_is_host_round_dict(r) for r in case_rounds)
     )
     receipt = (round_obj or {}).get("sandbox_receipt")
 
-    if is_host_round:
+    if any_host_round:
         _add_check(
             checks,
             check_id="host_delegated",
@@ -548,7 +549,7 @@ def validate_case_dir(
             ),
         )
 
-    if is_host_round and allow_host_delegated:
+    if latest_is_host and allow_host_delegated:
         if exec_mode == "host":
             custody_ok = (
                 isinstance(receipt, Mapping)
@@ -556,7 +557,7 @@ def validate_case_dir(
                 and receipt.get("teardown_status") == "host_attested"
             )
             custody_name = "Latest round.json records honest host attestation"
-        else:
+        elif exec_mode == "mixed" or (latest_is_host and exec_mode == "cli"):
             stage_recs = (
                 [v for v in (receipt.get("stages") or {}).values() if isinstance(v, Mapping)]
                 if isinstance(receipt, Mapping) and isinstance(receipt.get("stages"), Mapping)
@@ -574,6 +575,9 @@ def validate_case_dir(
                 )
             )
             custody_name = "Latest mixed round.json records honest host attestation and CLI custody"
+        else:
+            custody_ok = False
+            custody_name = "Latest round.json has valid host execution_mode"
     else:
         custody_ok = bool(
             isinstance(receipt, Mapping)
