@@ -1517,7 +1517,7 @@ def run_review_pipeline(
         cancel_lock = threading.Lock()
         session_cleanup_receipt: SandboxReceipt | None = None
 
-        def _trigger_executor_cancel() -> None:
+        def _trigger_executor_cancel(*, mark_cleanup_failed: bool = True) -> None:
             nonlocal cancel_forwarded, cleanup_failed
             with cancel_lock:
                 if cancel_forwarded:
@@ -1526,7 +1526,8 @@ def run_review_pipeline(
             try:
                 active_executor.cancel()
             except Exception as cancel_exc:  # pragma: no cover - defensive cleanup
-                cleanup_failed = True
+                if mark_cleanup_failed:
+                    cleanup_failed = True
                 notes.append(f"Sandbox cancel failed during cleanup: {cancel_exc}")
 
         def _build_stage_spec(
@@ -1990,7 +1991,7 @@ def run_review_pipeline(
                     cleanup_failed = True
                     notes.append(f"Sandbox cleanup failed: {clean_exc}")
             if status == "failed" and not (_is_cancelled(cancel_event) or unexpected_exc):
-                _trigger_executor_cancel()
+                _trigger_executor_cancel(mark_cleanup_failed=cleanup_failed)
 
         sandbox_receipt_summary = _build_sandbox_receipt_summary(
             effective_sandbox_backend,

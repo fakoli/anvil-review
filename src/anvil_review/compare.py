@@ -235,11 +235,14 @@ class CandidateSpec:
         self.sandbox_backend = self.sandbox_backend.strip().lower()
         self.notes = str(self.notes or "").strip()
 
-        specialist_stages = (
-            self.stages
-            if self.stages is not None
-            else TIER_SPECIALISTS.get(self.tier, TIER_SPECIALISTS["standard"])
-        )
+        if self.stages is not None:
+            specialist_stages: Sequence[str] = self.stages
+        elif self.tier == "skip":
+            specialist_stages = ()
+        else:
+            specialist_stages = TIER_SPECIALISTS.get(
+                self.tier, TIER_SPECIALISTS["standard"]
+            )
         try:
             resolved_workers, resolved_preset, concurrency_warning = (
                 resolve_concurrency_settings(
@@ -284,13 +287,18 @@ class CandidateSpec:
                 ) from exc
 
     def _diff_stage_list(self) -> list[str]:
-        specs = (
-            self.stages
-            if self.stages is not None
-            else TIER_SPECIALISTS.get(self.tier, ())
-        )
+        if self.tier == "skip" and self.stages is None:
+            return []
+        if self.stages is not None:
+            specs: Sequence[str] = self.stages
+        elif self.tier == "auto":
+            specs = TIER_SPECIALISTS["deep"]
+        else:
+            specs = TIER_SPECIALISTS.get(self.tier, ())
         explorer = (
-            (self.tier == "deep") if self.run_explorer is None else self.run_explorer
+            (self.tier in {"deep", "auto"})
+            if self.run_explorer is None
+            else self.run_explorer
         )
         ordered = (["explorer"] if explorer else []) + list(specs) + ["verifier_judge"]
         return ordered
