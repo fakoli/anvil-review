@@ -1376,7 +1376,7 @@ def test_stop_timeout_escalation_cancels_and_joins_workers(tmp_path: Path) -> No
         assert started.wait(timeout=5.0)
 
         t0 = time.monotonic()
-        coord.stop(timeout=0.25, cancel_in_flight=False)
+        coord.stop(timeout=1.0, cancel_in_flight=False)
         elapsed = time.monotonic() - t0
         assert elapsed < 2.0
         assert cleanup_done.is_set()
