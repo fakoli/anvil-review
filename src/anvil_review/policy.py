@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 import re
 import subprocess
@@ -44,6 +45,34 @@ class TierThresholds:
     deep_min_files: int = _DEFAULT_DEEP_MIN_FILES
 
 
+def glob_match(pattern: str, relpath: str) -> bool:
+    """Match a POSIX relative path against a ``**``-aware gitignore-style glob."""
+    norm_pat = pattern.replace("\\", "/").lstrip("/")
+    norm_path = relpath.replace("\\", "/").lstrip("/")
+    if not norm_pat or not norm_path:
+        return False
+    pat_parts = [p for p in norm_pat.split("/") if p]
+    path_parts = [p for p in norm_path.split("/") if p]
+    if not pat_parts or not path_parts:
+        return False
+    if len(pat_parts) == 1 and "**" not in pat_parts[0]:
+        return fnmatchcase(path_parts[-1], pat_parts[0])
+    n = len(path_parts)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for pat in pat_parts:
+        if pat == "**":
+            for j in range(1, n + 1):
+                dp[j] = dp[j] or dp[j - 1]
+        else:
+            next_dp = [False] * (n + 1)
+            for j in range(1, n + 1):
+                if dp[j - 1] and fnmatchcase(path_parts[j - 1], pat):
+                    next_dp[j] = True
+            dp = next_dp
+    return dp[n]
+
+
 @dataclass(slots=True)
 class RepoPolicy:
     """Trusted-base repository policy and bounded untrusted prose excerpts."""
@@ -57,6 +86,10 @@ class RepoPolicy:
     policy_excerpts: dict[str, str] = field(default_factory=dict)
     wrapped_policy_block: str = ""
     warnings: list[str] = field(default_factory=list)
+
+    def is_ignored(self, relpath: str) -> bool:
+        """Return True when ``relpath`` matches any configured ignore glob pattern."""
+        return any(glob_match(pat, relpath) for pat in self.ignore_paths)
 
 
 def _is_non_negative_int(value: Any) -> bool:

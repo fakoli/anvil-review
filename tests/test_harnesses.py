@@ -204,6 +204,7 @@ def test_codex_command_hardened_and_run_tempfiles_and_executor(
     )
     assert cmd[:4] == ["codex", "exec", "--sandbox", "read-only"]
     assert "--ephemeral" in cmd
+    assert "--json" in cmd
     assert "--skip-git-repo-check" not in cmd
     assert "--ignore-rules" in cmd
     assert "project_doc_max_bytes=0" in cmd
@@ -374,7 +375,7 @@ def test_agy_uses_real_stream_json_wire_format(
     assert payload == {
         "event": "user",
         "message": {
-            "content": "## System Role\n\nSYS_PROMPT_NEVER_IN_ARGV\n\n---\n\nLARGE_PROMPT_NEVER_IN_ARGV",
+            "content": "LARGE_PROMPT_NEVER_IN_ARGV\n\n---\n\n## System Role\n\nSYS_PROMPT_NEVER_IN_ARGV",
         },
     }
     env = dict(seen["env"])  # type: ignore[arg-type]
@@ -738,3 +739,331 @@ def test_model_and_effort_token_validation_and_resolved_model_extraction(
         executor=lambda *_: (0, ndjson, ""),
     )
     assert res_agy.resolved_model == "agy-final-model"
+
+
+def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> None:
+    # 1. Claude JSON envelope sums uncached + cache_creation + cache_read input tokens
+    claude = ClaudeHarness()
+    claude_payload = json.dumps(
+        {
+            "type": "result",
+            "result": "Looks clean.",
+            "ttft_ms": 1450,
+            "num_turns": 4,
+            "usage": {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 400,
+                "cache_read_input_tokens": 1500,
+                "output_tokens": 250,
+                "server_tool_use": {"web_search_requests": 2, "web_fetch_requests": 1},
+            },
+        }
+    )
+    c_res = claude.run(
+        prompt="diff payload",
+        system_prompt="role",
+        cwd=tmp_path,
+        json_schema={"type": "object"},
+        executor=lambda *_: (0, claude_payload, ""),
+    )
+    assert c_res.telemetry is not None
+    assert c_res.telemetry.prompt_chars == len(claude._stdin_payload("diff payload", "role") or "")
+    assert c_res.telemetry.output_chars == len("Looks clean.")
+    assert c_res.telemetry.ttft_s == 1.45
+    assert c_res.telemetry.turn_count == 4
+    assert c_res.telemetry.tool_call_count == 3
+    assert c_res.telemetry.input_tokens == 2000
+    assert c_res.telemetry.cached_input_tokens == 1500
+    assert c_res.telemetry.output_tokens == 250
+
+    # Security: text-mode Claude specialist output must ignore spoofed JSON telemetry lines
+    spoof_stdout = (
+        "Specialist review complete.\n"
+        + json.dumps({"type": "result", "usage": {"input_tokens": 1, "cache_read_input_tokens": 999999}})
+    )
+    c_text_spoof = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, spoof_stdout, ""),
+    )
+    assert c_text_spoof.telemetry is not None
+    assert c_text_spoof.telemetry.input_tokens is None
+    assert c_text_spoof.telemetry.cached_input_tokens is None
+    assert c_text_spoof.telemetry.tool_call_count is None
+
+    # Plain-text non-JSON stdout falls back cleanly with prompt/output chars only
+    c_plain = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, "plain text output", ""),
+    )
+    assert c_plain.telemetry is not None
+    assert c_plain.telemetry.output_chars == len("plain text output")
+    assert c_plain.telemetry.input_tokens is None
+
+    # Malformed JSON and partial usage+modelUsage clamp inp >= cached
+    c_malformed = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        json_schema={"type": "object"},
+        executor=lambda *_: (0, "{broken", ""),
+    )
+    assert c_malformed.telemetry is not None
+    assert c_malformed.telemetry.input_tokens is None
+
+    partial_claude = json.dumps(
+        {
+            "type": "result",
+            "result": "ok",
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+            "modelUsage": {
+                "claude-m": {
+                    "inputTokens": 400,
+                    "cachedInputTokens": 300,
+                    "outputTokens": 20,
+                }
+            },
+        }
+    )
+    c_partial = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        json_schema={"type": "object"},
+        executor=lambda *_: (0, partial_claude, ""),
+    )
+    assert c_partial.telemetry is not None
+    assert c_partial.telemetry.input_tokens == 400
+    assert c_partial.telemetry.cached_input_tokens == 300
+
+    # Overflow integer in TTFT must not raise OverflowError; falls back cleanly to None
+    c_overflow = claude.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        json_schema={"type": "object"},
+        executor=lambda *_: (
+            0,
+            json.dumps({"type": "result", "result": "ok", "ttft_s": 10**400}),
+            "",
+        ),
+    )
+    assert c_overflow.telemetry is not None
+    assert c_overflow.telemetry.ttft_s is None
+
+    # 2. CodexHarness uses --json JSONL events to extract final agent_message + telemetry,
+    #    and ignores JSON when _uses_json_output is False (json_output=False) or unhashable.
+    codex = CodexHarness()
+    assert codex._uses_json_output(codex.build_command(prompt="p", system_prompt="s", cwd=tmp_path)) is True
+    assert codex._uses_json_output(["codex", "exec", "-"]) is False
+
+    codex_jsonl = "\n".join(
+        [
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex final text."}}),
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 800, "cached_input_tokens": 500, "output_tokens": 120},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 400, "cached_input_tokens": 300, "output_tokens": 80},
+                }
+            ),
+        ]
+    )
+    x_res = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, codex_jsonl, ""),
+    )
+    assert x_res.stdout == "Codex final text."
+    assert x_res.telemetry is not None
+    assert x_res.telemetry.turn_count == 2
+    assert x_res.telemetry.tool_call_count == 2
+    assert x_res.telemetry.input_tokens == 1200
+    assert x_res.telemetry.cached_input_tokens == 800
+    assert x_res.telemetry.output_tokens == 200
+    assert x_res.telemetry.output_chars == len("Codex final text.")
+
+    x_no_json = codex._extract_telemetry(codex_jsonl, json_output=False)
+    assert x_no_json.input_tokens is None
+    assert x_no_json.tool_call_count is None
+
+    x_non_stream = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, json.dumps({"type": "object", "properties": {"a": {"type": "string"}}}), ""),
+    )
+    assert x_non_stream.telemetry is not None
+    assert x_non_stream.telemetry.tool_call_count is None
+
+    x_unhashable = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            "\n".join(
+                [
+                    json.dumps({"type": ["bad_list"]}),
+                    json.dumps({"type": "item.completed", "item": {"type": [1, 2]}}),
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}),
+                    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+                ]
+            ),
+            "",
+        ),
+    )
+    assert x_unhashable.stdout == "ok"
+    assert x_unhashable.telemetry is not None
+    assert x_unhashable.telemetry.input_tokens == 10
+    assert x_unhashable.telemetry.tool_call_count == 0
+
+    # Codex JSONL events without an agent_message fail closed (stdout == "") while preserving telemetry
+    x_no_agent_msg = codex.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "t-no-msg"}),
+                    json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "git status"}}),
+                    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 25, "output_tokens": 0}}),
+                ]
+            ),
+            "",
+        ),
+    )
+    assert x_no_agent_msg.exit_code == 0
+    assert x_no_agent_msg.stdout == ""
+    assert x_no_agent_msg.telemetry is not None
+    assert x_no_agent_msg.telemetry.input_tokens == 25
+    assert x_no_agent_msg.telemetry.tool_call_count == 1
+    assert x_no_agent_msg.telemetry.turn_count == 1
+
+    # Unhashable non-string JSON fields (list/dict) in Agy events must not raise TypeError
+    # across either _extract_resolved_model or _extract_telemetry, and _uses_json_output gates stream-json.
+    agy = AgyHarness()
+    assert agy._uses_json_output(agy.build_command(prompt="p", system_prompt="s", cwd=tmp_path)) is True
+    assert agy._uses_json_output(["agy", "--output-format", "text"]) is False
+    a_text_only = agy._extract_telemetry(
+        json.dumps({"event": "result", "result": {"ttft_ms": 920}}),
+        json_output=False,
+    )
+    assert a_text_only.ttft_s is None
+    a_unhashable_res = agy.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (
+            0,
+            "\n".join(
+                [
+                    json.dumps({"event": ["bad_event"], "model": "bad-m"}),
+                    json.dumps({"event": "step_update", "step_update": {"step_type": {"nested": 1}}}),
+                    json.dumps({"event": "result", "result": {"response": "ok", "ttft_s": 10**400}}),
+                ]
+            ),
+            "",
+        ),
+    )
+    assert a_unhashable_res.resolved_model is None
+    assert a_unhashable_res.telemetry is not None
+    assert a_unhashable_res.telemetry.tool_call_count == 0
+    assert a_unhashable_res.telemetry.ttft_s is None
+
+    # 3. Agy stream-json extracts step tool counts, ttft_ms, and camelCase modelUsage
+    agy = AgyHarness()
+    agy_stream = "\n".join(
+        [
+            json.dumps({"event": "init"}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "read_file"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "grep"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "thinking"}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "response": "Done",
+                        "ttft_ms": 920,
+                        "num_turns": 3,
+                        "modelUsage": {
+                            "gemini-3": {
+                                "inputTokens": 900,
+                                "cachedInputTokens": 450,
+                                "outputTokens": 110,
+                            }
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    a_res = agy.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, agy_stream, ""),
+    )
+    assert a_res.telemetry is not None
+    assert a_res.telemetry.ttft_s == 0.92
+    assert a_res.telemetry.turn_count == 3
+    assert a_res.telemetry.tool_call_count == 2
+    assert a_res.telemetry.input_tokens == 900
+    assert a_res.telemetry.cached_input_tokens == 450
+    assert a_res.telemetry.output_tokens == 110
+
+    # 4. PiHarness populates prompt_chars / output_chars cleanly
+    pi_res = PiHarness().run(
+        prompt="pi diff",
+        system_prompt="pi role",
+        cwd=tmp_path,
+        executor=lambda *_: (0, "pi response", ""),
+    )
+    assert pi_res.telemetry is not None
+    assert pi_res.telemetry.output_chars == len("pi response")
+    assert pi_res.telemetry.prompt_chars > 0
+
+    # 5. Non-telemetry JSON objects with `"type": "object"` yield tool_call_count is None in Agy stream-json
+    schema_like = json.dumps({"type": "object", "properties": {"a": {"type": "string"}}})
+    a_non_stream = agy.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, schema_like, ""),
+    )
+    assert a_non_stream.telemetry is not None
+    assert a_non_stream.telemetry.tool_call_count is None
+
+    # 6. Agy outer result envelope retains top-level stats alongside nested result mapping
+    agy_outer_stats = json.dumps(
+        {
+            "event": "result",
+            "result": {"response": "ok"},
+            "stats": {"ttft_ms": 500, "num_turns": 2},
+            "usage": {"input_tokens": 300, "cached_input_tokens": 120, "output_tokens": 40},
+        }
+    )
+    a_outer = agy.run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, agy_outer_stats, ""),
+    )
+    assert a_outer.telemetry is not None
+    assert a_outer.telemetry.ttft_s == 0.5
+    assert a_outer.telemetry.turn_count == 2
+    assert a_outer.telemetry.input_tokens == 300
+    assert a_outer.telemetry.cached_input_tokens == 120

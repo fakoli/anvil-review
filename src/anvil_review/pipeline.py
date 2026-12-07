@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import replace
-from fnmatch import fnmatchcase
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path, PurePosixPath
 import re
 import threading
+import time
 from typing import Any
 
 from .case_store import (
@@ -19,6 +19,7 @@ from .case_store import (
     save_round_record,
     utc_now_iso,
 )
+from .context_pack import ContextPack, build_context_pack
 from .git_context import (
     DiffContext,
     FileDiff,
@@ -43,7 +44,9 @@ from .models import (
     ReviewSummary,
     RoundRecord,
     SCHEMA_VERSION,
+    STAGE_ORDER,
     StageArtifact,
+    StageTelemetry,
 )
 from .policy import RepoPolicy, load_repo_policy
 from .prompts import (
@@ -51,6 +54,7 @@ from .prompts import (
     TIER_SPECIALISTS,
     build_stage_prompt,
     infer_language_hints,
+    serialize_json_schema,
 )
 from .render import render_case_bundle
 from .sandbox import (
@@ -58,13 +62,19 @@ from .sandbox import (
     SandboxConfig,
     SandboxError,
     SandboxExecutor,
+    SandboxReceipt,
     create_executor,
 )
 from .verify import (
+    DroppedFinding,
     Finding,
     JudgeParseError,
+    PreFilterResult,
+    PriorRoundContext,
     VerificationReport,
+    build_prior_round_context,
     parse_judge_verdict,
+    prefilter_candidate_claims,
     verify_judge_verdict,
 )
 
@@ -189,37 +199,6 @@ def _is_cancelled(cancel_event: Any) -> bool:
     return bool(getattr(cancel_event, "cancelled", False))
 
 
-def _glob_match(pattern: str, relpath: str) -> bool:
-    norm_pat = pattern.replace("\\", "/").lstrip("/")
-    norm_path = relpath.replace("\\", "/").lstrip("/")
-    if not norm_pat or not norm_path:
-        return False
-    pat_parts = [p for p in norm_pat.split("/") if p]
-    path_parts = [p for p in norm_path.split("/") if p]
-    if not pat_parts or not path_parts:
-        return False
-    if len(pat_parts) == 1 and "**" not in pat_parts[0]:
-        return fnmatchcase(path_parts[-1], pat_parts[0])
-    n = len(path_parts)
-    dp = [False] * (n + 1)
-    dp[0] = True
-    for pat in pat_parts:
-        if pat == "**":
-            for j in range(1, n + 1):
-                dp[j] = dp[j] or dp[j - 1]
-        else:
-            next_dp = [False] * (n + 1)
-            for j in range(1, n + 1):
-                if dp[j - 1] and fnmatchcase(path_parts[j - 1], pat):
-                    next_dp[j] = True
-            dp = next_dp
-    return dp[n]
-
-
-def _path_matches_any_glob(relpath: str, patterns: Sequence[str]) -> bool:
-    return any(_glob_match(pat, relpath) for pat in patterns)
-
-
 def _normalize_relpath(relpath: str) -> str:
     norm = relpath.replace("\\", "/")
     while norm.startswith("./"):
@@ -281,7 +260,7 @@ def _resolve_tier_and_diff_summary(
         )
 
         # Trusted-base ignore_paths applies only when neither new nor old path is high-risk.
-        if not is_high_risk and _path_matches_any_glob(norm, repo_policy.ignore_paths):
+        if not is_high_risk and repo_policy.is_ignored(norm):
             ignored_files.append(raw_path)
             continue
 
@@ -352,8 +331,14 @@ def _resolve_prior_round_context(
     *,
     prior_head_sha: str | None,
     prior_findings: Sequence[Finding | Mapping[str, Any]] | None,
-) -> tuple[str | None, str | None, Sequence[Finding | Mapping[str, Any]] | None]:
-    """Resolve prior head SHA, validated explorer dossier, and prior findings from completed rounds."""
+    prior_dropped_findings: Sequence[DroppedFinding | Mapping[str, Any]] | None = None,
+) -> tuple[
+    str | None,
+    str | None,
+    Sequence[Finding | Mapping[str, Any]] | None,
+    PriorRoundContext,
+]:
+    """Resolve prior head SHA, explorer dossier, verified findings, and convergence state."""
     last_completed: RoundRecord | None = None
     for rnd in reversed(case.rounds):
         if rnd.status in {"completed", "degraded"}:
@@ -377,16 +362,25 @@ def _resolve_prior_round_context(
                 if stripped and not stripped.startswith(_ERROR_DOSSIER_PREFIXES):
                     prior_explorer = candidate
 
-    effective_prior_findings = prior_findings
-    if effective_prior_findings is None:
-        for rnd in reversed(case.rounds):
-            if rnd.status in {"completed", "degraded"} and rnd.verification_report is not None:
-                effective_prior_findings = rnd.verification_report.get(
-                    "verified_findings", []
-                )
-                break
+    prior_reports = [
+        rnd.verification_report
+        for rnd in case.rounds
+        if rnd.status in {"completed", "degraded"} and rnd.verification_report is not None
+    ]
+    prior_round_ctx = build_prior_round_context(
+        prior_reports,
+        latest_findings=prior_findings,
+        extra_dropped=prior_dropped_findings,
+    )
+    effective_prior_findings: Sequence[Finding | Mapping[str, Any]] | None
+    if prior_findings is not None:
+        effective_prior_findings = prior_findings
+    elif prior_reports:
+        effective_prior_findings = prior_round_ctx.prior_findings
+    else:
+        effective_prior_findings = None
 
-    return effective_prior_head, prior_explorer, effective_prior_findings
+    return effective_prior_head, prior_explorer, effective_prior_findings, prior_round_ctx
 
 
 def _resolve_stage_harness(
@@ -456,6 +450,160 @@ def resolve_stage_effort(
         if explicit is not None:
             return explicit
     return validate_effort_name(effort)
+
+
+CONCURRENCY_PRESETS: tuple[str, ...] = ("auto", "local-serialized", "parallel")
+
+_LOCAL_MODEL_PREFIXES: tuple[str, ...] = (
+    "anvil/",
+    "local/",
+    "ollama/",
+    "vllm/",
+    "sglang/",
+    "llamacpp/",
+    "llama.cpp/",
+    "lmstudio/",
+    "mlx/",
+)
+_LOCAL_MODEL_URL_MARKERS: tuple[str, ...] = (
+    "127.0.0.1",
+    "[::1]",
+    "::1",
+)
+
+
+def is_local_endpoint_model(model: str | None) -> bool:
+    """Return True when ``model`` targets a local inference endpoint or alias."""
+    if not model or not isinstance(model, str):
+        return False
+    lowered = model.strip().lower()
+    if not lowered:
+        return False
+    if lowered.startswith(_LOCAL_MODEL_PREFIXES):
+        return True
+    return any(marker in lowered for marker in _LOCAL_MODEL_URL_MARKERS)
+
+
+def detect_local_endpoint_targets(
+    stages: Sequence[str],
+    *,
+    default_harness: str,
+    stage_harnesses: Mapping[str, str] | None = None,
+    model: str | None = None,
+    harness_models: Mapping[str, str | None] | None = None,
+    stage_models: Mapping[str, str | None] | None = None,
+) -> list[str]:
+    """Return sorted unique local-endpoint model names resolved for ``stages``."""
+    overrides = stage_harnesses or {}
+    found: list[str] = []
+    seen: set[str] = set()
+    for stage in stages:
+        h_name = overrides.get(stage, default_harness)
+        resolved = resolve_stage_model(
+            stage,
+            h_name,
+            default_harness=default_harness,
+            model=model,
+            harness_models=harness_models,
+            stage_models=stage_models,
+        )
+        if resolved and is_local_endpoint_model(resolved) and resolved not in seen:
+            seen.add(resolved)
+            found.append(resolved)
+    return sorted(found)
+
+
+def normalize_concurrency_preset(preset: str | None) -> str:
+    """Validate and normalize a Stage 2 concurrency preset token."""
+    if preset is None:
+        return "auto"
+    if not isinstance(preset, str) or not preset.strip():
+        raise ValueError("concurrency_preset must be a non-empty string")
+    norm = preset.strip().lower()
+    if norm == "serialized":
+        norm = "local-serialized"
+    if norm not in CONCURRENCY_PRESETS:
+        valid = ", ".join(CONCURRENCY_PRESETS)
+        raise ValueError(
+            f"Unsupported concurrency_preset {preset!r}; expected one of: {valid}"
+        )
+    return norm
+
+
+def format_local_concurrency_warning(
+    local_models: Sequence[str],
+    *,
+    max_workers: int,
+    context_label: str = "Stage 2 specialists",
+) -> str:
+    """Build an operator warning when local endpoints run with ``max_workers > 2``."""
+    joined = ", ".join(local_models)
+    return (
+        f"{context_label} target local endpoint(s) [{joined}] with max_workers={max_workers} (> 2); "
+        "parallel requests may saturate single-GPU KV cache and cause timeouts. "
+        "Use concurrency_preset='local-serialized' or max_workers=1."
+    )
+
+
+def resolve_concurrency_settings(
+    *,
+    max_workers: int | None,
+    concurrency_preset: str | None = None,
+    stages: Sequence[str] = (),
+    default_harness: str = "claude",
+    stage_harnesses: Mapping[str, str] | None = None,
+    model: str | None = None,
+    harness_models: Mapping[str, str | None] | None = None,
+    stage_models: Mapping[str, str | None] | None = None,
+    explicit_max_workers: bool = False,
+    default_max_workers: int = 4,
+    auto_serialize_local: bool = False,
+    context_label: str = "Stage 2 specialists",
+) -> tuple[int, str, str | None]:
+    """Resolve effective ``max_workers``, preset name, and optional local-GPU warning."""
+    norm_preset = normalize_concurrency_preset(concurrency_preset)
+    if max_workers is not None:
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers <= 0:
+            raise ValueError(f"max_workers must be a positive integer, got {max_workers!r}")
+
+    local_targets = detect_local_endpoint_targets(
+        stages,
+        default_harness=default_harness,
+        stage_harnesses=stage_harnesses,
+        model=model,
+        harness_models=harness_models,
+        stage_models=stage_models,
+    )
+
+    if norm_preset == "local-serialized":
+        if explicit_max_workers and max_workers is not None and max_workers > 1:
+            raise ValueError(
+                "concurrency_preset='local-serialized' cannot be combined with max_workers > 1"
+            )
+        return 1, norm_preset, None
+
+    if norm_preset == "parallel":
+        if explicit_max_workers and max_workers is not None and max_workers == 1:
+            raise ValueError(
+                "concurrency_preset='parallel' cannot be combined with max_workers=1"
+            )
+        effective = max_workers if max_workers is not None else default_max_workers
+    else:
+        if max_workers is not None and (explicit_max_workers or not auto_serialize_local):
+            effective = max_workers
+        elif auto_serialize_local and local_targets:
+            effective = 1
+        else:
+            effective = max_workers if max_workers is not None else default_max_workers
+
+    warning: str | None = None
+    if effective > 2 and local_targets:
+        warning = format_local_concurrency_warning(
+            local_targets,
+            max_workers=effective,
+            context_label=context_label,
+        )
+    return effective, norm_preset, warning
 
 
 def validate_explicit_stage_models(
@@ -553,6 +701,8 @@ def _make_stage_command_executor(
                     "custody_verified": False,
                     "teardown_status": "failed",
                     "staged_archive_sha256": None,
+                    "sandbox_setup_s": getattr(exc, "sandbox_setup_s", None),
+                    "sandbox_teardown_s": getattr(exc, "sandbox_teardown_s", None),
                     "error": str(exc),
                 }
             raise
@@ -652,7 +802,7 @@ def _summary_from_verification_report(report: VerificationReport) -> ReviewSumma
 
 
 def _append_schema_instructions(user_prompt: str, schema: dict[str, Any]) -> str:
-    schema_str = json.dumps(schema, separators=(",", ":"))
+    schema_str = serialize_json_schema(schema)
     return (
         f"{user_prompt}\n\n"
         "Return ONLY a single ```json fenced code block whose JSON object conforms "
@@ -676,6 +826,7 @@ def _run_stage(
     sandbox_backend: str = "local",
     sandbox_workspace_dir: str = "/sandbox/workspace",
 ) -> tuple[str, StageArtifact, str, str, str | None]:
+    stage_prompt_chars = len(user_prompt) + len(sys_prompt)
     if _is_cancelled(cancel_event):
         err_text = f"Stage {stage} cancelled before start."
         artifact = StageArtifact(
@@ -688,6 +839,7 @@ def _run_stage(
             stderr=err_text,
             resolved_model=model,
             effort=effort,
+            telemetry=StageTelemetry(prompt_chars=stage_prompt_chars, output_chars=0),
         )
         return stage, artifact, "", f"> Stage cancelled before start.\n", err_text
 
@@ -722,6 +874,7 @@ def _run_stage(
             stderr=err_text,
             resolved_model=model,
             effort=effort,
+            telemetry=StageTelemetry(prompt_chars=stage_prompt_chars, output_chars=0),
         )
         return stage, artifact, "", body, err_text
 
@@ -742,6 +895,14 @@ def _run_stage(
     else:
         body = raw_stdout
 
+    telemetry = res.telemetry
+    if telemetry is None:
+        telemetry = StageTelemetry(
+            prompt_chars=stage_prompt_chars,
+            output_chars=len(raw_stdout.strip()),
+        )
+    elif not raw_stdout.strip():
+        telemetry = replace(telemetry, output_chars=0)
     artifact = StageArtifact(
         stage=stage,
         harness=res.harness,
@@ -752,8 +913,183 @@ def _run_stage(
         stderr=res.stderr,
         resolved_model=res.resolved_model,
         effort=effort,
+        telemetry=telemetry,
     )
     return stage, artifact, raw_stdout, body, error_msg
+
+
+@dataclass(slots=True)
+class StageSpec:
+    """Resolved execution specification for a single pipeline stage."""
+
+    stage: str
+    harness: ReviewHarness
+    system_prompt: str
+    user_prompt: str
+    model: str | None
+    effort: str | None
+    json_schema: dict[str, Any] | str | None = None
+    cmd_executor: CommandExecutor | None = None
+
+
+@dataclass(slots=True)
+class StageGroupResult:
+    """Aggregated result from executing a barriered stage group."""
+
+    outputs: dict[str, str] = field(default_factory=dict)
+    raw_outputs: dict[str, str] = field(default_factory=dict)
+    bodies: dict[str, str] = field(default_factory=dict)
+    artifacts: dict[str, StageArtifact] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+    failed_stages: list[str] = field(default_factory=list)
+    cancelled: bool = False
+
+
+def run_stage_group(
+    stages: Sequence[StageSpec],
+    *,
+    repo_path: Path,
+    case_path: Path,
+    round_number: int,
+    timeout_s: int,
+    max_workers: int,
+    cancel_event: Any,
+    on_cancel: Callable[[], None] | None,
+    sandbox_backend: str,
+    sandbox_workspace_dir: str,
+    stage_artifacts: dict[str, StageArtifact],
+    notes: list[str],
+    save_outputs: bool = True,
+    stage_label_prefix: str = "Stage",
+) -> StageGroupResult:
+    """Execute one or more stages behind a barrier with cooperative cancellation."""
+    result = StageGroupResult()
+    if not stages:
+        return result
+
+    def _notify_cancel() -> None:
+        if on_cancel is not None:
+            on_cancel()
+
+    if _is_cancelled(cancel_event):
+        _notify_cancel()
+        result.cancelled = True
+        return result
+
+    def _record_outcome(
+        stage_name: str,
+        art: StageArtifact,
+        raw: str,
+        body: str,
+        err: str | None,
+    ) -> None:
+        result.artifacts[stage_name] = art
+        result.raw_outputs[stage_name] = raw
+        result.bodies[stage_name] = body
+        if save_outputs:
+            _save_stage(
+                case_path,
+                round_number,
+                stage_name,
+                art,
+                body,
+                stage_artifacts,
+            )
+        if err is not None or art.exit_code != 0 or not raw.strip():
+            reason = _stage_failure_reason(f"{stage_label_prefix} {stage_name!r}", art, err)
+            result.failed_stages.append(stage_name)
+            result.errors[stage_name] = reason
+            if save_outputs:
+                notes.append(reason)
+        else:
+            result.outputs[stage_name] = body
+
+    if len(stages) == 1:
+        spec = stages[0]
+        _, art, raw, body, err = _run_stage(
+            spec.stage,
+            spec.harness,
+            spec.system_prompt,
+            spec.user_prompt,
+            repo_path,
+            timeout_s,
+            spec.model,
+            spec.effort,
+            json_schema=spec.json_schema,
+            cmd_executor=spec.cmd_executor,
+            cancel_event=cancel_event,
+            sandbox_backend=sandbox_backend,
+            sandbox_workspace_dir=sandbox_workspace_dir,
+        )
+        if _is_cancelled(cancel_event):
+            _notify_cancel()
+            result.cancelled = True
+        _record_outcome(spec.stage, art, raw, body, err)
+        return result
+
+    workers = max(1, min(max_workers, len(stages)))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending: dict[Future[tuple[str, StageArtifact, str, str, str | None]], str] = {}
+    try:
+        for spec in stages:
+            if _is_cancelled(cancel_event):
+                _notify_cancel()
+                result.cancelled = True
+                break
+            fut = pool.submit(
+                _run_stage,
+                spec.stage,
+                spec.harness,
+                spec.system_prompt,
+                spec.user_prompt,
+                repo_path,
+                timeout_s,
+                spec.model,
+                spec.effort,
+                json_schema=spec.json_schema,
+                cmd_executor=spec.cmd_executor,
+                cancel_event=cancel_event,
+                sandbox_backend=sandbox_backend,
+                sandbox_workspace_dir=sandbox_workspace_dir,
+            )
+            pending[fut] = spec.stage
+
+        while pending:
+            if _is_cancelled(cancel_event):
+                _notify_cancel()
+                result.cancelled = True
+                for rem_fut in list(pending):
+                    rem_fut.cancel()
+            done, _ = wait(
+                list(pending.keys()),
+                timeout=0.05,
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                continue
+            for fut in done:
+                queued_stage = pending.pop(fut)
+                if fut.cancelled():
+                    result.failed_stages.append(queued_stage)
+                    msg = f"{stage_label_prefix} {queued_stage!r} cancelled."
+                    result.errors[queued_stage] = msg
+                    if save_outputs:
+                        notes.append(msg)
+                    continue
+                st_name, st_art, st_raw, st_body, st_err = fut.result()
+                _record_outcome(st_name, st_art, st_raw, st_body, st_err)
+    except BaseException:
+        _notify_cancel()
+        for rem_fut in list(pending):
+            rem_fut.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    if _is_cancelled(cancel_event):
+        _notify_cancel()
+        result.cancelled = True
+    return result
 
 
 def _format_verification_markdown(report: VerificationReport) -> str:
@@ -865,12 +1201,54 @@ def _aggregate_teardown_status(
     return sorted(statuses)[0] if statuses else "not_applicable"
 
 
+_STAGE_ORDER_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(STAGE_ORDER)}
+
+
+def _reconcile_shared_sandbox_receipts(
+    stage_receipts: dict[str, dict[str, Any]],
+    cleanup_receipt: SandboxReceipt,
+    *,
+    receipts_lock: threading.Lock,
+) -> None:
+    """Propagate shared round teardown custody and timing onto stage receipts."""
+    shared_name = cleanup_receipt.sandbox_name
+    if not shared_name:
+        return
+    with receipts_lock:
+        matching = [
+            name
+            for name, rec in stage_receipts.items()
+            if rec.get("sandbox_name") == shared_name
+        ]
+        if not matching:
+            return
+        matching.sort(
+            key=lambda name: (_STAGE_ORDER_INDEX.get(name, len(_STAGE_ORDER_INDEX)), name)
+        )
+        for name in matching:
+            rec = stage_receipts[name]
+            rec["custody_verified"] = cleanup_receipt.custody_verified
+            if (
+                rec.get("teardown_status")
+                in {"shared_active", "pending_teardown", "not_applicable", None, ""}
+                or not cleanup_receipt.custody_verified
+            ):
+                rec["teardown_status"] = cleanup_receipt.teardown_status
+            if rec.get("sandbox_teardown_s") is None:
+                rec["sandbox_teardown_s"] = 0.0
+        if cleanup_receipt.sandbox_teardown_s is not None:
+            stage_receipts[matching[-1]]["sandbox_teardown_s"] = (
+                cleanup_receipt.sandbox_teardown_s
+            )
+
+
 def _build_sandbox_receipt_summary(
     backend: str,
     stage_receipts: dict[str, dict[str, Any]],
     *,
     error: str | None = None,
     cleanup_failed: bool = False,
+    session_receipt: SandboxReceipt | None = None,
 ) -> dict[str, Any]:
     ordered_stages = {k: stage_receipts[k] for k in sorted(stage_receipts)}
     receipt_list = list(ordered_stages.values())
@@ -879,20 +1257,44 @@ def _build_sandbox_receipt_summary(
         if receipt_list
         else True
     )
+    if session_receipt is not None and (
+        session_receipt.sandbox_name is not None or not session_receipt.custody_verified
+    ):
+        all_custody = all_custody and bool(session_receipt.custody_verified)
     if cleanup_failed:
         all_custody = False
     teardown_status = _aggregate_teardown_status(
         receipt_list, error=error, cleanup_failed=cleanup_failed
     )
+    if (
+        not receipt_list
+        and session_receipt is not None
+        and not error
+        and not cleanup_failed
+        and session_receipt.teardown_status
+    ):
+        teardown_status = session_receipt.teardown_status
+
+    sandboxes = list(
+        dict.fromkeys(r["sandbox_name"] for r in receipt_list if r.get("sandbox_name"))
+    )
+    if session_receipt is not None and session_receipt.sandbox_name:
+        if session_receipt.sandbox_name not in sandboxes:
+            sandboxes.append(session_receipt.sandbox_name)
+
     summary: dict[str, Any] = {
         "backend": backend,
         "custody_verified": all_custody and error is None,
         "teardown_status": teardown_status,
-        "sandboxes": [
-            r["sandbox_name"] for r in receipt_list if r.get("sandbox_name")
-        ],
+        "sandboxes": sandboxes,
         "stages": ordered_stages,
     }
+    if session_receipt is not None and session_receipt.sandbox_name is not None:
+        summary["shared_sandbox"] = True
+        summary["sandbox_setup_s"] = session_receipt.sandbox_setup_s
+        summary["sandbox_teardown_s"] = session_receipt.sandbox_teardown_s
+        if session_receipt.staged_archive_sha256:
+            summary["staged_archive_sha256"] = session_receipt.staged_archive_sha256
     if error:
         summary["error"] = error
     return summary
@@ -915,6 +1317,7 @@ def run_review_pipeline(
     title: str = "",
     timeout_s: int = 300,
     max_workers: int = 4,
+    concurrency_preset: str = "auto",
     specialists: tuple[str, ...] | None = None,
     run_explorer: bool | None = None,
     harness_instances: dict[str, ReviewHarness] | None = None,
@@ -926,6 +1329,7 @@ def run_review_pipeline(
     repo_policy: RepoPolicy | None = None,
     prior_head_sha: str | None = None,
     prior_findings: Sequence[Finding | Mapping[str, Any]] | None = None,
+    prior_dropped_findings: Sequence[DroppedFinding | Mapping[str, Any]] | None = None,
     cancel_event: Any = None,
     include_language_hints: bool = True,
     pr_body: str | None = None,
@@ -952,6 +1356,7 @@ def run_review_pipeline(
     clean_stage_efforts = validate_stage_value_map(
         stage_efforts, field_name="stage_efforts", validator=validate_effort_name
     )
+    resolved_preset = normalize_concurrency_preset(concurrency_preset)
 
     if executor is not None:
         active_executor = executor
@@ -967,16 +1372,18 @@ def run_review_pipeline(
         case_path, repo=str(repo_path), base_ref=base_ref, title=title
     )
     round_number = len(case.rounds) + 1
-    effective_prior_head, prior_explorer, effective_prior_findings = (
+    effective_prior_head, prior_explorer, effective_prior_findings, prior_round_ctx = (
         _resolve_prior_round_context(
             case_path,
             case,
             prior_head_sha=prior_head_sha,
             prior_findings=prior_findings,
+            prior_dropped_findings=prior_dropped_findings,
         )
     )
 
     # Stage 0: Git merge-base diff context, trusted-base policy, and tier routing.
+    t_diff = time.monotonic()
     if diff_ctx is None:
         diff_ctx = collect_diff_context(
             repo_path, base_ref, head_ref, prev_head=effective_prior_head
@@ -995,9 +1402,16 @@ def run_review_pipeline(
             diff_ctx.delta_stat = delta_stat
             diff_ctx.delta_diff = delta_diff
             diff_ctx.delta_mode = delta_mode
+    diff_collect_s = round(time.monotonic() - t_diff, 3)
 
     if repo_policy is None:
+        t_policy = time.monotonic()
         repo_policy = load_repo_policy(repo_path, diff_ctx.base_sha)
+        policy_load_s: float | None = round(time.monotonic() - t_policy, 3)
+    else:
+        policy_load_s = None
+    context_pack_s: float | None = None
+    verify_s: float | None = None
     policy_warnings = list(repo_policy.warnings)
 
     resolved_tier, skip_reason, diff_summary, active_files = _resolve_tier_and_diff_summary(
@@ -1011,13 +1425,35 @@ def run_review_pipeline(
         else diff_ctx
     )
 
+    context_pack: ContextPack | None = None
+    context_pack_md: str | None = None
+    notes: list[str] = []
+    if resolved_tier != "skip" and not _is_cancelled(cancel_event):
+        t_ctx = time.monotonic()
+        try:
+            context_pack = build_context_pack(
+                repo_path,
+                prompt_diff_ctx,
+                active_files=active_files,
+                repo_policy=repo_policy,
+                high_risk_files=diff_summary["high_risk_files"],
+            )
+            context_pack_md = context_pack.to_markdown() or None
+            notes.extend(context_pack.warnings)
+        except Exception as exc:
+            notes.append(f"Stage 0 context pack failed; degraded to empty ({type(exc).__name__})")
+        finally:
+            context_pack_s = round(time.monotonic() - t_ctx, 3)
+
     stage_artifacts: dict[str, StageArtifact] = {}
     used_harnesses: dict[str, str] = {}
     stage_receipts: dict[str, dict[str, Any]] = {}
     receipts_lock = threading.Lock()
-    notes: list[str] = []
     verification_report: VerificationReport | None = None
     verification_report_dict: dict[str, Any] | None = None
+    prefilter_report: PreFilterResult | None = None
+    prefilter_report_dict: dict[str, Any] | None = None
+    clean_pr_fast_path = False
     summary = ReviewSummary(recommendation="Comment")
     status = "completed"
     status_reason = ""
@@ -1055,6 +1491,20 @@ def run_review_pipeline(
             allow_default_model=allow_default_model,
             instances=instances,
         )
+        effective_max_workers, _, concurrency_warning = resolve_concurrency_settings(
+            max_workers=max_workers,
+            concurrency_preset=resolved_preset,
+            stages=active_specialists,
+            default_harness=harness_name,
+            stage_harnesses=overrides,
+            model=validated_model,
+            harness_models=clean_harness_models,
+            stage_models=clean_stage_models,
+            explicit_max_workers=False,
+        )
+        if concurrency_warning and len(active_specialists) > 2:
+            notes.append(concurrency_warning)
+
         explicit_exec = executor is not None
         sandbox_workspace_dir = (
             getattr(getattr(active_executor, "config", None), "workspace_dir", None)
@@ -1065,8 +1515,9 @@ def run_review_pipeline(
         unexpected_exc = False
         cancel_forwarded = False
         cancel_lock = threading.Lock()
+        session_cleanup_receipt: SandboxReceipt | None = None
 
-        def _trigger_executor_cancel() -> None:
+        def _trigger_executor_cancel(*, mark_cleanup_failed: bool = True) -> None:
             nonlocal cancel_forwarded, cleanup_failed
             with cancel_lock:
                 if cancel_forwarded:
@@ -1075,9 +1526,90 @@ def run_review_pipeline(
             try:
                 active_executor.cancel()
             except Exception as cancel_exc:  # pragma: no cover - defensive cleanup
-                cleanup_failed = True
+                if mark_cleanup_failed:
+                    cleanup_failed = True
                 notes.append(f"Sandbox cancel failed during cleanup: {cancel_exc}")
 
+        def _build_stage_spec(
+            stage: str,
+            *,
+            prior_explorer_text: str | None = None,
+            explorer_dossier_text: str | None = None,
+            specialist_reports: Mapping[str, str] | None = None,
+            schema: dict[str, Any] | None = None,
+            prefilter_summary: PreFilterResult | str | None = None,
+            clean_pr_fast_path: bool = False,
+        ) -> StageSpec:
+            h = _resolve_stage_harness(stage, harness_name, overrides, instances)
+            used_harnesses[stage] = h.name
+            sys_prompt, user_prompt = build_stage_prompt(
+                stage,
+                prompt_diff_ctx,
+                round_number=round_number,
+                prior_explorer=prior_explorer_text,
+                explorer_dossier=explorer_dossier_text,
+                specialist_reports=specialist_reports,
+                title=case.title,
+                repo_policy=repo_policy,
+                include_language_hints=include_language_hints,
+                context_pack=context_pack_md,
+                pr_body=pr_body,
+                prior_head_sha=effective_prior_head,
+                prior_findings=prior_round_ctx.prior_findings,
+                prior_resolved=prior_round_ctx.prior_resolved,
+                prior_suppressed=prior_round_ctx.prior_suppressed,
+                prior_dropped=(
+                    prior_round_ctx.prior_dropped if stage == "verifier_judge" else None
+                ),
+                prefilter_summary=prefilter_summary,
+                clean_pr_fast_path=clean_pr_fast_path,
+            )
+            eff_schema: dict[str, Any] | None = schema
+            # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
+            if (
+                schema is not None
+                and h.name == "codex"
+                and effective_sandbox_backend == "openshell"
+            ):
+                eff_schema = None
+                user_prompt = _append_schema_instructions(user_prompt, schema)
+
+            cmd_exec = _maybe_stage_executor(
+                stage,
+                h,
+                active_executor,
+                explicit_executor_given=explicit_exec,
+                sandbox_backend=effective_sandbox_backend,
+                head_sha=diff_ctx.head_sha,
+                cancel_event=cancel_event,
+                receipts_out=stage_receipts,
+                receipts_lock=receipts_lock,
+            )
+            st_model = resolve_stage_model(
+                stage,
+                h.name,
+                default_harness=harness_name,
+                model=validated_model,
+                harness_models=clean_harness_models,
+                stage_models=clean_stage_models,
+            )
+            st_effort = resolve_stage_effort(
+                stage,
+                effort=validated_effort,
+                stage_efforts=clean_stage_efforts,
+            )
+            return StageSpec(
+                stage=stage,
+                harness=h,
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                model=st_model,
+                effort=st_effort,
+                json_schema=eff_schema,
+                cmd_executor=cmd_exec,
+            )
+
+        executor_prepared = False
         try:
             if _is_cancelled(cancel_event):
                 _trigger_executor_cancel()
@@ -1087,88 +1619,92 @@ def run_review_pipeline(
                 summary = ReviewSummary(recommendation="Error")
                 aborted = True
             else:
-                prepare_fn = getattr(active_executor, "prepare", None)
-                if callable(prepare_fn):
-                    prepare_fn()
-                elif isinstance(active_executor, OpenShellExecutor):
-                    active_executor._preflight()
+                if isinstance(active_executor, OpenShellExecutor):
+                    uses_active_executor = any(
+                        _should_pass_sandbox_executor(
+                            _resolve_stage_harness(st, harness_name, overrides, instances),
+                            explicit_executor_given=explicit_exec,
+                            sandbox_backend=effective_sandbox_backend,
+                        )
+                        for st in planned_stages
+                    )
+                    executor_prepared = True
+                    if uses_active_executor:
+                        prep_receipt = active_executor.prepare(
+                            cwd=repo_path,
+                            head_sha=diff_ctx.head_sha,
+                            cancel_token=cancel_event,
+                        )
+                    else:
+                        prep_receipt = active_executor.prepare()
+                    if prep_receipt is not None and (
+                        prep_receipt.cancelled or prep_receipt.exit_code != 0
+                    ):
+                        status = "failed"
+                        status_reason = (
+                            "Review run cancelled during OpenShell sandbox setup."
+                            if prep_receipt.cancelled
+                            else (
+                                prep_receipt.stderr
+                                or f"OpenShell sandbox setup failed with exit code {prep_receipt.exit_code}."
+                            )
+                        )
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+                else:
+                    prepare_fn = getattr(active_executor, "prepare", None)
+                    if callable(prepare_fn):
+                        executor_prepared = True
+                        prepare_fn()
 
             # Stage 1: Explorer / Incremental Amendment
             exp_text: str | None = None
             if not aborted and effective_run_explorer:
-                exp_harness = _resolve_stage_harness(
-                    "explorer", harness_name, overrides, instances
-                )
-                used_harnesses["explorer"] = exp_harness.name
-                exp_sys, exp_user = build_stage_prompt(
+                exp_spec = _build_stage_spec(
                     "explorer",
-                    prompt_diff_ctx,
+                    prior_explorer_text=prior_explorer,
+                )
+                exp_group = run_stage_group(
+                    [exp_spec],
+                    repo_path=repo_path,
+                    case_path=case_path,
                     round_number=round_number,
-                    prior_explorer=prior_explorer,
-                    title=case.title,
-                    repo_policy=repo_policy,
-                    include_language_hints=include_language_hints,
-                    pr_body=pr_body,
-                )
-                exp_cmd_exec = _maybe_stage_executor(
-                    "explorer",
-                    exp_harness,
-                    active_executor,
-                    explicit_executor_given=explicit_exec,
-                    sandbox_backend=effective_sandbox_backend,
-                    head_sha=diff_ctx.head_sha,
+                    timeout_s=timeout_s,
+                    max_workers=1,
                     cancel_event=cancel_event,
-                    receipts_out=stage_receipts,
-                    receipts_lock=receipts_lock,
-                )
-                exp_model = resolve_stage_model(
-                    "explorer",
-                    exp_harness.name,
-                    default_harness=harness_name,
-                    model=validated_model,
-                    harness_models=clean_harness_models,
-                    stage_models=clean_stage_models,
-                )
-                exp_effort = resolve_stage_effort(
-                    "explorer",
-                    effort=validated_effort,
-                    stage_efforts=clean_stage_efforts,
-                )
-                _, exp_art, exp_raw, exp_body, exp_err = _run_stage(
-                    "explorer",
-                    exp_harness,
-                    exp_sys,
-                    exp_user,
-                    repo_path,
-                    timeout_s,
-                    exp_model,
-                    exp_effort,
-                    cmd_executor=exp_cmd_exec,
-                    cancel_event=cancel_event,
+                    on_cancel=_trigger_executor_cancel,
                     sandbox_backend=effective_sandbox_backend,
                     sandbox_workspace_dir=sandbox_workspace_dir,
+                    stage_artifacts=stage_artifacts,
+                    notes=notes,
+                    save_outputs=False,
+                    stage_label_prefix="Stage 1",
                 )
-
-                if _is_cancelled(cancel_event):
-                    _trigger_executor_cancel()
-                    _save_stage(
-                        case_path,
-                        round_number,
-                        "explorer",
-                        exp_art,
-                        "> Stage 1 explorer cancelled.\n",
-                        stage_artifacts,
-                    )
+                if exp_group.cancelled:
+                    exp_art = exp_group.artifacts.get("explorer")
+                    if exp_art is not None:
+                        _save_stage(
+                            case_path,
+                            round_number,
+                            "explorer",
+                            exp_art,
+                            "> Stage 1 explorer cancelled.\n",
+                            stage_artifacts,
+                        )
                     status = "failed"
-                    status_reason = "Review run cancelled during Stage 1 explorer."
+                    status_reason = (
+                        "Review run cancelled before Stage 1 explorer."
+                        if exp_art is None
+                        else "Review run cancelled during Stage 1 explorer."
+                    )
                     notes.append(status_reason)
                     summary = ReviewSummary(recommendation="Error")
                     aborted = True
-                elif exp_err is not None or exp_art.exit_code != 0 or not exp_raw.strip():
+                elif "explorer" in exp_group.errors:
+                    exp_art = exp_group.artifacts["explorer"]
                     status = "failed"
-                    status_reason = _stage_failure_reason(
-                        "Stage 1 explorer", exp_art, exp_err
-                    )
+                    status_reason = exp_group.errors["explorer"]
                     _save_stage(
                         case_path,
                         round_number,
@@ -1182,6 +1718,8 @@ def run_review_pipeline(
                     exp_text = None
                     aborted = True
                 else:
+                    exp_art = exp_group.artifacts["explorer"]
+                    exp_body = exp_group.bodies["explorer"]
                     _save_stage(
                         case_path,
                         round_number,
@@ -1203,126 +1741,29 @@ def run_review_pipeline(
                     summary = ReviewSummary(recommendation="Error")
                     aborted = True
                 else:
-                    workers = max(1, min(max_workers, len(active_specialists)))
-                    pool = ThreadPoolExecutor(max_workers=workers)
-                    pending: dict[
-                        Future[tuple[str, StageArtifact, str, str, str | None]], str
-                    ] = {}
-                    try:
-                        for spec in active_specialists:
-                            if _is_cancelled(cancel_event):
-                                _trigger_executor_cancel()
-                                break
-                            h = _resolve_stage_harness(
-                                spec, harness_name, overrides, instances
-                            )
-                            used_harnesses[spec] = h.name
-                            s_sys, s_user = build_stage_prompt(
-                                spec,
-                                prompt_diff_ctx,
-                                round_number=round_number,
-                                explorer_dossier=exp_text,
-                                title=case.title,
-                                repo_policy=repo_policy,
-                                include_language_hints=include_language_hints,
-                                pr_body=pr_body,
-                            )
-                            s_cmd_exec = _maybe_stage_executor(
-                                spec,
-                                h,
-                                active_executor,
-                                explicit_executor_given=explicit_exec,
-                                sandbox_backend=effective_sandbox_backend,
-                                head_sha=diff_ctx.head_sha,
-                                cancel_event=cancel_event,
-                                receipts_out=stage_receipts,
-                                receipts_lock=receipts_lock,
-                            )
-                            spec_model = resolve_stage_model(
-                                spec,
-                                h.name,
-                                default_harness=harness_name,
-                                model=validated_model,
-                                harness_models=clean_harness_models,
-                                stage_models=clean_stage_models,
-                            )
-                            spec_effort = resolve_stage_effort(
-                                spec,
-                                effort=validated_effort,
-                                stage_efforts=clean_stage_efforts,
-                            )
-                            fut = pool.submit(
-                                _run_stage,
-                                spec,
-                                h,
-                                s_sys,
-                                s_user,
-                                repo_path,
-                                timeout_s,
-                                spec_model,
-                                spec_effort,
-                                cmd_executor=s_cmd_exec,
-                                cancel_event=cancel_event,
-                                sandbox_backend=effective_sandbox_backend,
-                                sandbox_workspace_dir=sandbox_workspace_dir,
-                            )
-                            pending[fut] = spec
-
-                        while pending:
-                            if _is_cancelled(cancel_event):
-                                _trigger_executor_cancel()
-                                for rem_fut in list(pending):
-                                    rem_fut.cancel()
-                            done, _ = wait(
-                                list(pending.keys()),
-                                timeout=0.05,
-                                return_when=FIRST_COMPLETED,
-                            )
-                            if not done:
-                                continue
-                            for fut in done:
-                                queued_spec = pending.pop(fut)
-                                if fut.cancelled():
-                                    failed_specialists.append(queued_spec)
-                                    notes.append(
-                                        f"Stage 2 specialist {queued_spec!r} cancelled."
-                                    )
-                                    continue
-                                spec_name, spec_art, spec_raw, spec_body, spec_err = (
-                                    fut.result()
-                                )
-                                _save_stage(
-                                    case_path,
-                                    round_number,
-                                    spec_name,
-                                    spec_art,
-                                    spec_body,
-                                    stage_artifacts,
-                                )
-                                if (
-                                    spec_err is not None
-                                    or spec_art.exit_code != 0
-                                    or not spec_raw.strip()
-                                ):
-                                    failed_specialists.append(spec_name)
-                                    notes.append(
-                                        _stage_failure_reason(
-                                            f"Stage 2 specialist {spec_name!r}",
-                                            spec_art,
-                                            spec_err,
-                                        )
-                                    )
-                                else:
-                                    spec_outputs[spec_name] = spec_body
-                    except BaseException:
-                        _trigger_executor_cancel()
-                        for rem_fut in list(pending):
-                            rem_fut.cancel()
-                        raise
-                    finally:
-                        pool.shutdown(wait=True, cancel_futures=True)
-
-                    if _is_cancelled(cancel_event):
+                    spec_specs = [
+                        _build_stage_spec(spec, explorer_dossier_text=exp_text)
+                        for spec in active_specialists
+                    ]
+                    spec_group = run_stage_group(
+                        spec_specs,
+                        repo_path=repo_path,
+                        case_path=case_path,
+                        round_number=round_number,
+                        timeout_s=timeout_s,
+                        max_workers=effective_max_workers,
+                        cancel_event=cancel_event,
+                        on_cancel=_trigger_executor_cancel,
+                        sandbox_backend=effective_sandbox_backend,
+                        sandbox_workspace_dir=sandbox_workspace_dir,
+                        stage_artifacts=stage_artifacts,
+                        notes=notes,
+                        save_outputs=True,
+                        stage_label_prefix="Stage 2 specialist",
+                    )
+                    failed_specialists = list(spec_group.failed_stages)
+                    spec_outputs = dict(spec_group.outputs)
+                    if spec_group.cancelled or _is_cancelled(cancel_event):
                         _trigger_executor_cancel()
                         status = "failed"
                         status_reason = "Review run cancelled during Stage 2 specialists."
@@ -1356,86 +1797,87 @@ def run_review_pipeline(
                     notes.append(status_reason)
                     summary = ReviewSummary(recommendation="Error")
                 else:
-                    judge_harness = _resolve_stage_harness(
-                        "verifier_judge", harness_name, overrides, instances
-                    )
-                    used_harnesses["verifier_judge"] = judge_harness.name
-                    j_sys, j_user = build_stage_prompt(
-                        "verifier_judge",
-                        prompt_diff_ctx,
-                        round_number=round_number,
-                        explorer_dossier=exp_text,
-                        specialist_reports=spec_outputs,
-                        title=case.title,
-                        repo_policy=repo_policy,
-                        include_language_hints=include_language_hints,
-                        pr_body=pr_body,
-                    )
-                    # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
-                    if (
-                        judge_harness.name == "codex"
-                        and effective_sandbox_backend == "openshell"
-                    ):
-                        judge_schema: dict[str, Any] | None = None
-                        j_user = _append_schema_instructions(j_user, JUDGE_VERDICT_SCHEMA)
-                    else:
-                        judge_schema = JUDGE_VERDICT_SCHEMA
+                    stage3_prefilter_summary: PreFilterResult | None = None
+                    if active_specialists and spec_outputs:
+                        try:
+                            prefilter_report = prefilter_candidate_claims(
+                                spec_outputs,
+                                repo=repo_path,
+                                diff_ctx=diff_ctx,
+                                repo_policy=repo_policy,
+                                expected_specialists=active_specialists,
+                            )
+                        except Exception as exc:
+                            notes.append(
+                                "Stage 2.5 pre-filter failed; falling back to full Markdown "
+                                f"({type(exc).__name__})"
+                            )
+                            prefilter_report = None
+                        else:
+                            prefilter_report_dict = prefilter_report.to_dict()
+                            if prefilter_report.has_any_structured:
+                                stage3_prefilter_summary = prefilter_report
+                            has_dropped_actionable = any(
+                                d.severity in {"blocker", "should_fix"}
+                                and not d.reason.startswith("near_duplicate")
+                                for d in prefilter_report.dropped_claims
+                            )
+                            clean_pr_fast_path = (
+                                not failed_specialists
+                                and len(spec_outputs) == len(active_specialists)
+                                and prefilter_report.all_structured_valid
+                                and prefilter_report.actionable_count == 0
+                                and not has_dropped_actionable
+                                and not prior_round_ctx.prior_findings
+                            )
 
-                    j_cmd_exec = _maybe_stage_executor(
+                    judge_spec = _build_stage_spec(
                         "verifier_judge",
-                        judge_harness,
-                        active_executor,
-                        explicit_executor_given=explicit_exec,
-                        sandbox_backend=effective_sandbox_backend,
-                        head_sha=diff_ctx.head_sha,
+                        explorer_dossier_text=exp_text,
+                        specialist_reports=spec_outputs,
+                        schema=JUDGE_VERDICT_SCHEMA,
+                        prefilter_summary=stage3_prefilter_summary,
+                        clean_pr_fast_path=clean_pr_fast_path,
+                    )
+                    judge_group = run_stage_group(
+                        [judge_spec],
+                        repo_path=repo_path,
+                        case_path=case_path,
+                        round_number=round_number,
+                        timeout_s=timeout_s,
+                        max_workers=1,
                         cancel_event=cancel_event,
-                        receipts_out=stage_receipts,
-                        receipts_lock=receipts_lock,
-                    )
-                    judge_model = resolve_stage_model(
-                        "verifier_judge",
-                        judge_harness.name,
-                        default_harness=harness_name,
-                        model=validated_model,
-                        harness_models=clean_harness_models,
-                        stage_models=clean_stage_models,
-                    )
-                    judge_effort = resolve_stage_effort(
-                        "verifier_judge",
-                        effort=validated_effort,
-                        stage_efforts=clean_stage_efforts,
-                    )
-                    _, j_art, j_raw, j_body, j_err = _run_stage(
-                        "verifier_judge",
-                        judge_harness,
-                        j_sys,
-                        j_user,
-                        repo_path,
-                        timeout_s,
-                        judge_model,
-                        judge_effort,
-                        json_schema=judge_schema,
-                        cmd_executor=j_cmd_exec,
-                        cancel_event=cancel_event,
+                        on_cancel=_trigger_executor_cancel,
                         sandbox_backend=effective_sandbox_backend,
                         sandbox_workspace_dir=sandbox_workspace_dir,
+                        stage_artifacts=stage_artifacts,
+                        notes=notes,
+                        save_outputs=False,
+                        stage_label_prefix="Stage 3",
                     )
-
-                    if _is_cancelled(cancel_event):
+                    if judge_group.cancelled or _is_cancelled(cancel_event):
                         _trigger_executor_cancel()
-                        _save_stage(
-                            case_path,
-                            round_number,
-                            "verifier_judge",
-                            j_art,
-                            "> Stage 3 verifier_judge cancelled.\n",
-                            stage_artifacts,
-                        )
+                        j_art = judge_group.artifacts.get("verifier_judge")
+                        if j_art is not None:
+                            _save_stage(
+                                case_path,
+                                round_number,
+                                "verifier_judge",
+                                j_art,
+                                "> Stage 3 verifier_judge cancelled.\n",
+                                stage_artifacts,
+                            )
                         status = "failed"
-                        status_reason = "Review run cancelled during Stage 3 verifier_judge."
+                        status_reason = (
+                            "Review run cancelled before Stage 3 verifier_judge."
+                            if j_art is None
+                            else "Review run cancelled during Stage 3 verifier_judge."
+                        )
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
-                    elif j_err is not None or j_art.exit_code != 0 or not j_raw.strip():
+                    elif "verifier_judge" in judge_group.errors:
+                        j_art = judge_group.artifacts["verifier_judge"]
+                        j_body = judge_group.bodies["verifier_judge"]
                         _save_stage(
                             case_path,
                             round_number,
@@ -1445,12 +1887,13 @@ def run_review_pipeline(
                             stage_artifacts,
                         )
                         status = "failed"
-                        status_reason = _stage_failure_reason(
-                            "Stage 3 verifier_judge", j_art, j_err
-                        )
+                        status_reason = judge_group.errors["verifier_judge"]
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                     else:
+                        j_art = judge_group.artifacts["verifier_judge"]
+                        j_raw = judge_group.raw_outputs["verifier_judge"]
+                        t_verify = time.monotonic()
                         try:
                             judge_verdict = parse_judge_verdict(j_raw)
                             verification_report = verify_judge_verdict(
@@ -1459,8 +1902,10 @@ def run_review_pipeline(
                                 diff_ctx=diff_ctx,
                                 repo_policy=repo_policy,
                                 prior_findings=effective_prior_findings,
+                                prior_dropped_findings=prior_round_ctx.prior_dropped,
                             )
                         except JudgeParseError as exc:
+                            verify_s = round(time.monotonic() - t_verify, 3)
                             fail_body = (
                                 f"> Stage 3 verifier_judge output failed JSON schema parsing: {exc}\n\n"
                                 f"```\n{j_raw}\n```\n"
@@ -1480,6 +1925,7 @@ def run_review_pipeline(
                             notes.append(status_reason)
                             summary = ReviewSummary(recommendation="Error")
                         else:
+                            verify_s = round(time.monotonic() - t_verify, 3)
                             if failed_specialists:
                                 status = "degraded"
                                 status_reason = (
@@ -1526,23 +1972,33 @@ def run_review_pipeline(
             _trigger_executor_cancel()
             raise
         finally:
-            if _is_cancelled(cancel_event) or unexpected_exc or status == "failed":
+            if _is_cancelled(cancel_event) or unexpected_exc:
                 _trigger_executor_cancel()
             cleanup_fn = getattr(active_executor, "cleanup", None)
             if not callable(cleanup_fn):
                 cleanup_fn = getattr(active_executor, "teardown", None)
             if callable(cleanup_fn):
                 try:
-                    cleanup_fn()
+                    cleanup_res = cleanup_fn()
+                    if executor_prepared and isinstance(cleanup_res, SandboxReceipt):
+                        session_cleanup_receipt = cleanup_res
+                        _reconcile_shared_sandbox_receipts(
+                            stage_receipts,
+                            cleanup_res,
+                            receipts_lock=receipts_lock,
+                        )
                 except Exception as clean_exc:
                     cleanup_failed = True
                     notes.append(f"Sandbox cleanup failed: {clean_exc}")
+            if status == "failed" and not (_is_cancelled(cancel_event) or unexpected_exc):
+                _trigger_executor_cancel(mark_cleanup_failed=cleanup_failed)
 
         sandbox_receipt_summary = _build_sandbox_receipt_summary(
             effective_sandbox_backend,
             stage_receipts,
             error=sandbox_error,
             cleanup_failed=cleanup_failed,
+            session_receipt=session_cleanup_receipt,
         )
         if not sandbox_receipt_summary["custody_verified"]:
             notes.append("Sandbox custody verification failed or incomplete.")
@@ -1580,6 +2036,15 @@ def run_review_pipeline(
             used_models[st_name] = eff_model
         if art.effort:
             used_efforts[st_name] = art.effort
+        stage_rec = stage_receipts.get(st_name)
+        if isinstance(stage_rec, Mapping):
+            s_setup = stage_rec.get("sandbox_setup_s")
+            s_teardown = stage_rec.get("sandbox_teardown_s")
+            if art.telemetry is not None and (s_setup is not None or s_teardown is not None):
+                if s_setup is not None:
+                    art.telemetry.sandbox_setup_s = s_setup
+                if s_teardown is not None:
+                    art.telemetry.sandbox_teardown_s = s_teardown
 
     round_record = RoundRecord(
         round_number=round_number,
@@ -1607,11 +2072,20 @@ def run_review_pipeline(
         merge_base_sha=diff_ctx.merge_base_sha,
         language_hints=language_hints,
         notes=notes,
+        diff_collect_s=diff_collect_s,
+        policy_load_s=policy_load_s,
+        context_pack_s=context_pack_s,
+        verify_s=verify_s,
+        render_s=None,
     )
     case.rounds.append(round_record)
     save_round_record(case_path, round_record)
     save_case(case_path, case)
+    t_render = time.monotonic()
     rendered = render_case_bundle(case_path, case)
+    round_record.render_s = round(time.monotonic() - t_render, 3)
+    save_round_record(case_path, round_record)
+    save_case(case_path, case)
     round_dict = round_record.to_dict()
 
     return {
@@ -1633,11 +2107,20 @@ def run_review_pipeline(
         "policy_warnings": policy_warnings,
         "language_hints": language_hints,
         "diff_summary": diff_summary,
+        "timings": {
+            "diff_collect_s": round_record.diff_collect_s,
+            "policy_load_s": round_record.policy_load_s,
+            "context_pack_s": round_record.context_pack_s,
+            "verify_s": round_record.verify_s,
+            "render_s": round_record.render_s,
+        },
         "notes": notes,
         "stage_harnesses": used_harnesses,
         "stage_models": used_models,
         "stage_efforts": used_efforts,
         "summary": round_dict["summary"],
+        "prefilter_report": prefilter_report_dict,
+        "clean_pr_fast_path": clean_pr_fast_path,
         "verification_report": verification_report_dict,
         "stages": {k: v.exit_code for k, v in stage_artifacts.items()},
         "outputs": rendered,

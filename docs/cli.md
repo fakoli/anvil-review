@@ -14,6 +14,7 @@ Entrypoint: `anvil-review` (installed console script) or `PYTHONPATH=src python3
 | [`eval`](#anvil-review-eval) | Score review quality against a frozen PR corpus, or run a stage-count ablation. |
 | [`compare`](#anvil-review-compare) | Run a head-to-head bakeoff between pinned model/harness candidates on one diff or a corpus. |
 | [`validate`](#anvil-review-validate) | Run zero-LLM deterministic checks on corpora, receipts, comparisons, and Case Files. |
+| [`profile`](#anvil-review-profile) | Summarize execution waterfall, token/cache stats, and judge drop ratio from Case Files or eval receipts offline. |
 
 ## Exit Codes
 
@@ -74,6 +75,7 @@ Run adversarial review and render Case File.
 | `--title TITLE` | `""` | Optional Case File title. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
+| `--concurrency-preset {auto,local-serialized,parallel}` | `"auto"` | Stage 2 concurrency preset (`local-serialized` forces `max_workers=1`; targeting local endpoints with `max_workers > 2` emits a stderr/notes warning). |
 | `--tier {auto,skip,light,standard,deep}` | `"auto"` | Review depth tier. |
 | `--stages STAGES` | `None` | Comma-separated specialist stages to run in Stage 2 (overrides tier specialists). |
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
@@ -194,6 +196,7 @@ Run empirical corpus evaluation or stage ablation. See the [Evaluation guide](ev
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
+| `--concurrency-preset {auto,local-serialized,parallel}` | `"auto"` | Stage 2 concurrency preset (`local-serialized` forces `max_workers=1`; targeting local endpoints with `max_workers > 2` emits a warning). |
 | `--out-dir OUT_DIR` | `None` | Optional directory to retain per-profile/per-case Case Files. |
 | `--json` | `False` | Emit full receipt JSON to stdout. |
 
@@ -207,8 +210,8 @@ Run a side-by-side bakeoff on either a single PR diff (`--repo` + `--base`) or a
 | `--base BASE` | `None` | Base git ref/SHA (required with `--repo`). |
 | `--head HEAD` | `"HEAD"` | Head git ref/SHA or `WORKTREE` (with `--repo`). |
 | `--manifest MANIFEST` | `None` | Frozen corpus manifest JSON for corpus comparison. |
-| `--matrix MATRIX` | `None` | TOML/JSON candidate matrix (see [`benchmarks/model-matrix.example.toml`](../benchmarks/model-matrix.example.toml)). |
-| `--candidate SPEC` | `[]` | Repeatable candidate spec: `name=...,harness=...,model=...,effort=...,max_workers=...,timeout=...`. |
+| `--matrix MATRIX` | `None` | TOML/JSON candidate matrix (see [`benchmarks/model-matrix.example.toml`](../benchmarks/model-matrix.example.toml) and [`benchmarks/asymmetric-speed-matrix.example.toml`](../benchmarks/asymmetric-speed-matrix.example.toml)). |
+| `--candidate SPEC` | `[]` | Repeatable candidate spec: `name=...,harness=...,model=...,effort=...,concurrency_preset=...,max_workers=...,timeout=...`. |
 | `--baseline BASELINE` | `None` | Candidate name to compute deltas against. |
 | `--baseline-receipt PATH` | `None` | Measured eval receipt to load as a frozen baseline instead of re-running it (`--manifest` mode only; corpus digests must match). |
 | `--baseline-profile PROFILE` | `None` | Profile name inside `--baseline-receipt`. |
@@ -263,6 +266,20 @@ Zero-LLM deterministic validation. Pass one or more targets; exits `0` only when
 | `--out OUT` | `None` | Optional output validation report JSON path. |
 | `--json` | `False` | Emit JSON output. |
 
+### `anvil-review profile`
+
+Zero-LLM profiling of critical-path latency, Stage 2 straggler skew, token/cache counts, sandbox setup/teardown overhead, and judge drop ratio from rendered Case Files or evaluation receipts. For Case Files, `stage_2_max_s`, `critical_path_s`, and `stage_2_failed` account for all persisted Stage 2 specialists (treating a specialist as failed on `exit_code != 0` or empty output `telemetry.output_chars == 0`), while `stage_2_min_s`, `stage_2_straggler`, and `stage_2_barrier_skew_s` measure completed (`exit_code == 0` with non-empty output) specialists only; pre-M1 artifacts without `telemetry` deserialize with `telemetry: null` (`0` character totals, `null` token counts, exit-code-only failure detection), while M1 plain-text stages record `prompt_chars`/`output_chars` only.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--case-dir CASE_DIR` | `None` | Rendered Case File directory to profile. |
+| `--round N` | `None` | Specific round number inside `--case-dir` (defaults to latest round). |
+| `--eval-receipt PATH` | `None` | Evaluation or ablation receipt JSON to profile. |
+| `--profile PROFILE` | `None` | Specific ablation profile name inside `--eval-receipt`. |
+| `--top N` | `5` | Number of slowest cases to include per evaluation profile. |
+| `--out OUT` | `None` | Optional output profile report JSON path. |
+| `--json` | `False` | Emit JSON output. |
+
 ---
 
 ## Examples
@@ -292,4 +309,10 @@ anvil-review run \
 anvil-review validate \
   --manifest benchmarks/corpus.json \
   --eval-receipt benchmarks/v1-ablation-receipt.json
+
+# Profile latency, stage calls, and judge drops on an existing Case File or receipt
+anvil-review profile \
+  --eval-receipt benchmarks/v1-ablation-receipt.json \
+  --profile no_explorer_ablation \
+  --json
 ```

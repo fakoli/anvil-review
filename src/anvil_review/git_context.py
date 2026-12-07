@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 import re
@@ -9,6 +10,9 @@ import subprocess
 
 
 MAX_DIFF_CHARS = 120_000
+MAX_FUNCTION_CONTEXT_BYTES = 16_384
+_DEFAULT_GIT_TIMEOUT_S = 15
+_DOC_SUFFIXES: frozenset[str] = frozenset({".md", ".rst", ".txt", ".adoc"})
 
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
@@ -143,24 +147,40 @@ def is_generated_or_lockfile(path: str) -> bool:
     return bool(parts_lower & _GENERATED_DIRS)
 
 
-def _git_run(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _is_doc_path(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in _DOC_SUFFIXES
+
+
+def _git_run(
+    repo: Path,
+    args: list[str],
+    *,
+    timeout_s: int | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout_s,
         check=False,
     )
 
 
-def _git(repo: Path, args: list[str]) -> str:
+def _git(
+    repo: Path,
+    args: list[str],
+    *,
+    timeout_s: int | None = None,
+) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout_s,
         check=True,
     )
     return proc.stdout.strip("\n")
@@ -518,21 +538,38 @@ def _validate_git_ref(ref: str, *, allow_worktree: bool = False) -> str:
     return ref
 
 
-def _compute_merge_base(repo_path: Path, base_sha: str, target_ref: str) -> str:
-    proc = _git_run(repo_path, ["merge-base", "--end-of-options", base_sha, target_ref])
+def _compute_merge_base(
+    repo_path: Path,
+    base_sha: str,
+    target_ref: str,
+    *,
+    timeout_s: int | None = None,
+) -> str:
+    proc = _git_run(
+        repo_path,
+        ["merge-base", "--end-of-options", base_sha, target_ref],
+        timeout_s=timeout_s,
+    )
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
     return base_sha
 
 
-def resolve_ref(repo: str | Path, ref: str) -> str:
+def resolve_ref(
+    repo: str | Path,
+    ref: str,
+    *,
+    timeout_s: int | None = None,
+) -> str:
     """Resolve a git ref to its full commit SHA, or return ``WORKTREE``."""
     _validate_git_ref(ref, allow_worktree=True)
     repo_path = Path(repo).resolve()
     if ref == "WORKTREE":
         return "WORKTREE"
     return _git(
-        repo_path, ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"]
+        repo_path,
+        ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        timeout_s=timeout_s,
     ).strip()
 
 
@@ -550,6 +587,253 @@ def _truncate_lines(text: str, max_chars: int, label: str) -> str:
     body = "\n".join(kept)
     notice = f"[{label} truncated after {max_chars} chars]"
     return f"{body}\n\n{notice}" if body else notice
+
+
+def is_safe_repo_relpath(path: str) -> bool:
+    """Return True when ``path`` is a safe repository-relative POSIX path."""
+    if not path or not isinstance(path, str):
+        return False
+    if path.startswith("/") or path.endswith("/") or path[0] in {"-", ":"} or "\\" in path:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+    parts = path.split("/")
+    return not any(part in {"", ".", ".."} or part.lower() == ".git" for part in parts)
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _format_byte_budget_manifest(
+    max_bytes: int,
+    truncated_files: Sequence[str],
+    omitted_files: Sequence[str],
+) -> str:
+    truncated_set = set(truncated_files)
+    omitted_only = [p for p in omitted_files if p not in truncated_set]
+    manifest_parts: list[str] = []
+    if truncated_files:
+        manifest_parts.append(f"truncated: {', '.join(truncated_files)}")
+    if omitted_only:
+        manifest_parts.append(f"omitted: {', '.join(omitted_only)}")
+    full_footer = (
+        f"[diff budget manifest (max_bytes={max_bytes}): {'; '.join(manifest_parts)}]"
+    )
+    if _utf8_len(full_footer) <= max_bytes:
+        return full_footer
+    compact_parts: list[str] = []
+    if truncated_files:
+        compact_parts.append(f"{len(truncated_files)} truncated")
+    if omitted_only:
+        compact_parts.append(f"{len(omitted_only)} omitted")
+    return f"[diff budget manifest (max_bytes={max_bytes}): {', '.join(compact_parts)}]"
+
+
+@dataclass(slots=True)
+class _BudgetBlock:
+    path: str
+    header: str
+    hunks: list[str]
+    rendered: str
+
+
+def _budget_diff_bytes(
+    file_diffs: Sequence[FileDiff],
+    *,
+    max_bytes: int,
+    deprioritize_docs: bool = True,
+) -> tuple[str, list[str], list[str]]:
+    """Assemble whole-hunk diff text + manifest footer strictly within UTF-8 ``max_bytes``."""
+    if not file_diffs or max_bytes <= 0:
+        return "", [], []
+
+    prioritized = [
+        fd
+        for _, fd in sorted(
+            enumerate(file_diffs),
+            key=lambda item: (
+                item[1].is_generated_or_lockfile,
+                _is_doc_path(item[1].path) if deprioritize_docs else False,
+                item[1].path,
+                item[0],
+            ),
+        )
+    ]
+
+    kept_items: list[_BudgetBlock] = []
+    omitted_files: list[str] = []
+    truncated_files: list[str] = []
+    used_bytes = 0
+
+    for fd in prioritized:
+        file_header = "\n".join(fd.header_lines)
+        sep_len = 1 if kept_items else 0
+
+        if not fd.hunks:
+            hdr_bytes = _utf8_len(file_header)
+            if used_bytes + sep_len + hdr_bytes <= max_bytes:
+                kept_items.append(_BudgetBlock(fd.path, file_header, [], file_header))
+                used_bytes += sep_len + hdr_bytes
+            else:
+                omitted_files.append(fd.path)
+            continue
+
+        hunk_texts = [_render_hunk(h) for h in fd.hunks]
+        kept_hunks: list[str] = []
+        for h_text in hunk_texts:
+            cand_block = "\n".join([file_header, *kept_hunks, h_text])
+            if used_bytes + sep_len + _utf8_len(cand_block) <= max_bytes:
+                kept_hunks.append(h_text)
+            else:
+                break
+
+        if kept_hunks:
+            block = "\n".join([file_header, *kept_hunks])
+            kept_items.append(_BudgetBlock(fd.path, file_header, kept_hunks, block))
+            used_bytes += sep_len + _utf8_len(block)
+            if len(kept_hunks) < len(hunk_texts):
+                truncated_files.append(fd.path)
+                omitted_files.append(fd.path)
+        else:
+            omitted_files.append(fd.path)
+
+    if not omitted_files:
+        return "\n".join(item.rendered for item in kept_items), [], []
+
+    while kept_items:
+        body = "\n".join(item.rendered for item in kept_items)
+        footer = _format_byte_budget_manifest(max_bytes, truncated_files, omitted_files)
+        candidate = f"{body}\n\n{footer}"
+        if _utf8_len(candidate) <= max_bytes:
+            return candidate, omitted_files, truncated_files
+
+        last = kept_items[-1]
+        if len(last.hunks) > 1:
+            last.hunks.pop()
+            last.rendered = "\n".join([last.header, *last.hunks])
+            if last.path not in truncated_files:
+                truncated_files.append(last.path)
+            if last.path not in omitted_files:
+                omitted_files.append(last.path)
+        else:
+            kept_items.pop()
+            if last.path in truncated_files:
+                truncated_files.remove(last.path)
+            if last.path not in omitted_files:
+                omitted_files.append(last.path)
+
+    return "", omitted_files, truncated_files
+
+
+def _resolve_rename_old_paths(
+    repo_path: Path,
+    diff_args: Sequence[str],
+    target_paths: set[str],
+) -> set[str]:
+    """Return old paths for renamed/copied files whose destination is in ``target_paths``."""
+    proc = _git_run(
+        repo_path,
+        ["diff", "--name-status", "-M", "-z", "--end-of-options", *diff_args, "--"],
+        timeout_s=_DEFAULT_GIT_TIMEOUT_S,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return set()
+    tokens = proc.stdout.split("\0")
+    old_paths: set[str] = set()
+    i = 0
+    n = len(tokens)
+    while i < n:
+        status = tokens[i]
+        i += 1
+        if not status:
+            continue
+        if status[0] in {"R", "C"}:
+            if i + 1 < n:
+                old_p, new_p = tokens[i], tokens[i + 1]
+                i += 2
+                if new_p in target_paths and is_safe_repo_relpath(old_p):
+                    old_paths.add(old_p)
+            else:
+                break
+        elif i < n:
+            i += 1
+    return old_paths
+
+
+def collect_function_context_diff(
+    repo: str | Path,
+    base_ref: str,
+    head_ref: str = "HEAD",
+    *,
+    paths: Sequence[str] | None = None,
+    max_bytes: int = MAX_FUNCTION_CONTEXT_BYTES,
+) -> str:
+    """Collect a bounded ``git diff -W`` function-context patch without mutating caller diffs."""
+    if max_bytes <= 0:
+        return ""
+    _validate_git_ref(base_ref, allow_worktree=False)
+    _validate_git_ref(head_ref, allow_worktree=True)
+
+    valid_path_set: set[str] | None = None
+    if paths is not None:
+        valid_paths = sorted(
+            {p for p in paths if is_safe_repo_relpath(p)},
+            key=lambda p: (is_generated_or_lockfile(p), _is_doc_path(p), p),
+        )
+        if not valid_paths:
+            return ""
+        valid_path_set = set(valid_paths)
+
+    repo_path = Path(repo).resolve()
+    base_sha = resolve_ref(repo_path, base_ref, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
+    if head_ref == "WORKTREE":
+        merge_base_sha = _compute_merge_base(
+            repo_path, base_sha, "HEAD", timeout_s=_DEFAULT_GIT_TIMEOUT_S
+        )
+        diff_args = [merge_base_sha]
+    else:
+        head_sha = resolve_ref(repo_path, head_ref, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
+        merge_base_sha = _compute_merge_base(
+            repo_path, base_sha, head_sha, timeout_s=_DEFAULT_GIT_TIMEOUT_S
+        )
+        diff_args = [f"{merge_base_sha}..{head_sha}"]
+
+    pathspecs: list[str] | None = None
+    if valid_path_set is not None:
+        extra_old_paths = _resolve_rename_old_paths(repo_path, diff_args, valid_path_set)
+        pathspecs = sorted(
+            {*valid_path_set, *extra_old_paths},
+            key=lambda p: (is_generated_or_lockfile(p), _is_doc_path(p), p),
+        )
+
+    cmd = [
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "-M",
+        "-W",
+        "-U3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--end-of-options",
+        *diff_args,
+        "--",
+    ]
+    if pathspecs is not None:
+        cmd.extend(pathspecs)
+    raw_diff = _git(repo_path, cmd, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
+    if not raw_diff.strip():
+        return ""
+    parsed = parse_unified_diff(raw_diff)
+    if valid_path_set is not None:
+        parsed = [fd for fd in parsed if fd.path in valid_path_set]
+    budgeted, _, _ = _budget_diff_bytes(
+        parsed, max_bytes=max_bytes, deprioritize_docs=True
+    )
+    return budgeted
 
 
 def _collect_delta_detail(

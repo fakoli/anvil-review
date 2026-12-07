@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -1722,6 +1723,820 @@ def test_explicit_model_precedence_no_leakage_fail_closed_and_persistence(
     )
     assert res_opt["status"] == "completed"
     assert all(c["model"] is None for c in calls)
+
+
+def test_round2_standard_and_light_delta_first_and_convergence_guard(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    secret_pr_body = "PR_BODY_CONFIDENTIAL_DO_NOT_LEAK"
+    secret_title = "PR_TITLE_CONFIDENTIAL_DO_NOT_LEAK"
+    seen: list[tuple[str, str]] = []
+    phase = {"round": 1}
+
+    def responder(sys_prompt: str, user_prompt: str) -> str:
+        seen.append((sys_prompt, user_prompt))
+        if "Verification Judge" in sys_prompt:
+            if phase["round"] == 1:
+                return _make_judge_payload(
+                    recommendation="Changes Requested",
+                    summary_markdown="Verified F1 and dropped speculative claim.",
+                    findings=[
+                        _finding_dict(
+                            finding_id="F1",
+                            severity="should_fix",
+                            path="lib.py",
+                            line_start=1,
+                            line_end=2,
+                            title="Missing overflow check",
+                        ),
+                        _finding_dict(
+                            finding_id="F_NOFILE",
+                            severity="nit",
+                            path="nonexistent.py",
+                            line_start=1,
+                            line_end=1,
+                            title="Phantom file claim",
+                        ),
+                    ],
+                    dropped_findings=[
+                        {
+                            "title": "Speculative division guard",
+                            "path": "lib.py",
+                            "line_start": 1,
+                            "source_stage": "simplicity_scope",
+                            "reason": "Denominator is constant non-zero",
+                        }
+                    ],
+                )
+            if phase["round"] == 2:
+                return _make_judge_payload(
+                    recommendation="Approve",
+                    summary_markdown="F1 fixed in Round 2 delta.",
+                    findings=[],
+                    dropped_findings=[
+                        {
+                            "title": "Round 2 disproved style nit",
+                            "path": "lib.py",
+                            "line_start": 2,
+                            "source_stage": "contracts_hygiene",
+                            "reason": "Matches documented contract",
+                        }
+                    ],
+                )
+            return _make_judge_payload(
+                recommendation="Approve",
+                summary_markdown="Round 3 clean.",
+                findings=[],
+            )
+        return "Specialist ok."
+
+    mock_inst = MockHarness(responder=responder)
+
+    # Round 1: standard tier (explorer disabled)
+    case_std = tmp_path / "case-std-m4"
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_std,
+        harness_name="mock",
+        tier="standard",
+        title=secret_title,
+        pr_body=secret_pr_body,
+        harness_instances={"mock": mock_inst},
+    )
+    assert r1["status"] == "completed"
+    assert r1["tier"] == "standard"
+    assert "explorer" not in r1["stages"]
+    f1_fp = r1["verification_report"]["verified_findings"][0]["fingerprint"]
+    r1_drop_fp = r1["verification_report"]["dropped_judge"][0]["fingerprint"]
+    assert r1_drop_fp
+
+    # Round 2: direct incremental delta on standard tier
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return int(a) + int(b)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "fix overflow in add")
+    seen.clear()
+    phase["round"] = 2
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_std,
+        harness_name="mock",
+        tier="standard",
+        title=secret_title,
+        pr_body=secret_pr_body,
+        harness_instances={"mock": mock_inst},
+    )
+    assert r2["status"] == "completed"
+    assert r2["delta_mode"] == "direct"
+    assert r2["tier"] == "standard"
+    assert "explorer" not in r2["stages"]
+    assert r2["summary"]["resolved"] == 1
+
+    r2_spec_prompts = [up for sp, up in seen if "Verification Judge" not in sp]
+    r2_judge_prompts = [up for sp, up in seen if "Verification Judge" in sp]
+    assert len(r2_spec_prompts) == 3
+    assert len(r2_judge_prompts) == 1
+    judge_r2_user = r2_judge_prompts[0]
+
+    for spec_user in r2_spec_prompts:
+        assert "## Incremental Delta Since Previous Round" in spec_user
+        assert "Delta mode: `direct`" in spec_user
+        assert "+    return int(a) + int(b)" in spec_user
+        assert "## Prior Round Findings & Resolved Summary" in spec_user
+        assert f"F1 (fp={f1_fp})" in spec_user
+        assert "lib.py:1-2" in spec_user
+        assert "## Stage 2 Incremental Focus" in spec_user
+        assert "## Convergence Guard" not in spec_user
+        assert secret_pr_body not in spec_user
+        assert secret_title not in spec_user
+        shared_cut = spec_user.index("## Stage 2 Incremental Focus")
+        assert judge_r2_user.startswith(spec_user[:shared_cut])
+
+    assert "## Convergence Guard (Prior Decisions & Disproved Claims)" in judge_r2_user
+    assert r1_drop_fp in judge_r2_user
+    assert "Speculative division guard" in judge_r2_user
+    assert "Phantom file claim" not in judge_r2_user
+    assert secret_pr_body not in judge_r2_user
+    assert secret_title not in judge_r2_user
+
+    # Round 3: prior resolved F1 + dropped claims from BOTH Round 1 and Round 2 carry forward
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return int(a) + int(b) + 0\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "noop follow-up")
+    seen.clear()
+    phase["round"] = 3
+
+    r3 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_std,
+        harness_name="mock",
+        tier="light",
+        title=secret_title,
+        pr_body=secret_pr_body,
+        harness_instances={"mock": mock_inst},
+    )
+    assert r3["status"] == "completed"
+    assert r3["tier"] == "light"
+    assert r3["delta_mode"] == "direct"
+    r3_judge_user = [up for sp, up in seen if "Verification Judge" in sp][0]
+    r3_spec_users = [up for sp, up in seen if "Verification Judge" not in sp]
+    assert len(r3_spec_users) == 2
+    assert f"[resolved] F1 (fp={f1_fp})" in r3_spec_users[0]
+    assert "Speculative division guard" in r3_judge_user
+    assert "Round 2 disproved style nit" in r3_judge_user
+    assert secret_pr_body not in r3_judge_user
+
+
+def test_round2_rebased_fallback_light_and_standard(tmp_path: Path) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    case_dir = tmp_path / "case-rebased-m4"
+    seen: list[tuple[str, str]] = []
+
+    def responder(sys_prompt: str, user_prompt: str) -> str:
+        seen.append((sys_prompt, user_prompt))
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Approve",
+                summary_markdown="Verified after rebase.",
+                findings=[],
+            )
+        return "Specialist ok."
+
+    mock_inst = MockHarness(responder=responder)
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r1["status"] == "completed"
+
+    # Amend the PR commit with a unique subject so Round 1 head_sha is no longer an ancestor of HEAD
+    secret_commit_subject = "SECRET_AMENDED_COMMIT_SUBJECT_DO_NOT_LEAK"
+    (repo / "lib.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 1\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "--amend", "-m", secret_commit_subject)
+    seen.clear()
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="mock",
+        tier="light",
+        pr_body="REBASE_SECRET_PR_BODY",
+        harness_instances={"mock": mock_inst},
+    )
+    assert r2["status"] == "completed"
+    assert r2["delta_mode"] == "rebased_fallback"
+    assert "explorer" not in r2["stages"]
+    assert len(seen) == 3
+    for _, user_prompt in seen:
+        assert "Delta mode: `rebased_fallback`" in user_prompt
+        assert "not an ancestor of the current head" in user_prompt
+        assert "range-diff omitted from blind prompt to exclude commit messages" in user_prompt
+        assert "REBASE_SECRET_PR_BODY" not in user_prompt
+        assert secret_commit_subject not in user_prompt
+
+
+def test_stage25_prefilter_and_clean_pr_fast_path_routing(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-m3"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    (repo / ".anvil-review.toml").write_text(
+        '[[suppressions]]\npath_glob = "lib.py"\ncategory = "suppressed_cat"\nreason = "Policy waived"\n',
+        encoding="utf-8",
+    )
+    (repo / "lib.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    (repo / "lib.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    _git(repo, "add", "lib.py")
+    _git(repo, "commit", "-m", "head")
+
+    # 1. Clean PR fast path activates when all specialists succeed, emit valid CANDIDATE_CLAIMS_JSON,
+    #    zero actionable claims remain after suppressions, and no actionable claim was dropped by grounding.
+    calls_fast: list[dict[str, Any]] = []
+
+    def respond_fast(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return (
+                "No real bugs.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+                + json.dumps(
+                    [
+                        {"path": "missing.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "nit", "category": "style", "title": "Nonexistent nit"},
+                        {"path": "lib.py", "side": "RIGHT", "line_start": 50, "line_end": 50, "severity": "subtract", "category": "style", "title": "OOB subtract"},
+                        {"path": "lib.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "blocker", "category": "suppressed_cat", "title": "Suppressed"},
+                    ]
+                )
+                + "\n```\n"
+            )
+        return (
+            "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+            '[{"path":"lib.py","side":"RIGHT","line_start":2,"line_end":2,"severity":"nit","category":"style","title":"Nit only"}]\n'
+            "```\n"
+        )
+
+    res_fast = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-fast",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_fast, calls_fast)},
+    )
+    assert res_fast["status"] == "completed"
+    assert res_fast["clean_pr_fast_path"] is True
+    assert res_fast["prefilter_report"]["counts"]["dropped_missing_path"] == 1
+    assert res_fast["prefilter_report"]["counts"]["dropped_out_of_bounds"] == 1
+    assert res_fast["prefilter_report"]["counts"]["dropped_suppressed"] == 1
+    assert res_fast["prefilter_report"]["counts"]["actionable"] == 0
+    assert res_fast["prefilter_report"]["counts"]["non_actionable"] == 1
+
+    spec_calls_fast = [c for c in calls_fast if "Verification Judge" not in c["system_prompt"]]
+    judge_call_fast = [c for c in calls_fast if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" in judge_call_fast["system_prompt"]
+    assert "Clean-PR fast path: `active`" in judge_call_fast["user_prompt"]
+    assert "## Specialist Report:" not in judge_call_fast["user_prompt"]
+    assert judge_call_fast["user_prompt"].startswith(spec_calls_fast[0]["user_prompt"])
+
+    # 1b. Grounding-dropped blocker/should_fix claim MUST keep clean-PR fast path OFF (fail-closed)
+    #     and pass full specialist reports so Stage 3 can relocate/verify the defect.
+    calls_dropped_act: list[dict[str, Any]] = []
+
+    def respond_dropped_actionable(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return (
+                "Possible deleted-file or mistyped-line bug.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+                + json.dumps(
+                    [
+                        {"path": "missing.py", "side": "RIGHT", "line_start": 1, "line_end": 1, "severity": "blocker", "category": "bug", "title": "Mistyped path blocker"},
+                        {"path": "lib.py", "side": "RIGHT", "line_start": 50, "line_end": 50, "severity": "should_fix", "category": "bug", "title": "OOB should_fix"},
+                    ]
+                )
+                + "\n```\n"
+            )
+        return "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    res_dropped_act = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-dropped-actionable",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_dropped_actionable, calls_dropped_act)},
+    )
+    assert res_dropped_act["status"] == "completed"
+    assert res_dropped_act["clean_pr_fast_path"] is False
+    assert res_dropped_act["prefilter_report"]["counts"]["actionable"] == 0
+    judge_call_dropped_act = [c for c in calls_dropped_act if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_dropped_act["system_prompt"]
+    assert "## Specialist Report: correctness_invariants" in judge_call_dropped_act["user_prompt"]
+    assert "Possible deleted-file or mistyped-line bug." in judge_call_dropped_act["user_prompt"]
+
+    # 2. Absent structured blocks -> preserves full Markdown fallback (no clean-PR fast path).
+    calls_absent: list[dict[str, Any]] = []
+
+    def respond_absent(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return "CANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+        return "Plain markdown report without structured JSON."
+
+    res_absent = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-absent",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_absent, calls_absent)},
+    )
+    assert res_absent["clean_pr_fast_path"] is False
+    judge_call_absent = [c for c in calls_absent if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_absent["system_prompt"]
+    assert "## Specialist Report: contracts_simplicity" in judge_call_absent["user_prompt"]
+    assert "Plain markdown report without structured JSON." in judge_call_absent["user_prompt"]
+
+    # 3. Malformed CANDIDATE_CLAIMS_JSON -> falls back to full Markdown (no clean-PR fast path).
+    calls_malformed: list[dict[str, Any]] = []
+
+    def respond_malformed(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return "Analysis\nCANDIDATE_CLAIMS_JSON\n```json\n[{\"broken\":\n```\n"
+        return "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    res_malformed = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-malformed",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_malformed, calls_malformed)},
+    )
+    assert res_malformed["clean_pr_fast_path"] is False
+    assert res_malformed["prefilter_report"]["all_structured_valid"] is False
+    judge_call_mal = [c for c in calls_malformed if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_mal["system_prompt"]
+    assert "## Specialist Report: correctness_invariants" in judge_call_mal["user_prompt"]
+
+    # 4. Degraded Stage 2 specialist failure -> clean-PR fast path MUST NOT activate.
+    calls_degraded: list[dict[str, Any]] = []
+
+    def respond_degraded(sys_prompt: str, _user_prompt: str, _schema: Any) -> Any:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        if "Correctness & Invariants" in sys_prompt:
+            return HarnessResult(
+                harness="mock",
+                model="mock-m",
+                command=["mock"],
+                exit_code=1,
+                stdout="",
+                stderr="timeout",
+                duration_s=0.01,
+            )
+        return "Clean.\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    res_degraded = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-degraded",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_degraded, calls_degraded)},
+    )
+    assert res_degraded["status"] == "degraded"
+    assert res_degraded["clean_pr_fast_path"] is False
+    judge_call_deg = [c for c in calls_degraded if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_deg["system_prompt"]
+
+    # 5. Actionable claims survive Stage 2.5 -> full Stage 3 receives merged summary + duplicate collapse.
+    calls_actionable: list[dict[str, Any]] = []
+
+    def respond_actionable(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Changes Requested",
+                findings=[_finding_dict(severity="blocker", line_start=1, line_end=2)],
+            )
+        if "Correctness & Invariants" in sys_prompt:
+            return (
+                "Found overflow.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+                '[{"path":"lib.py","side":"RIGHT","line_start":1,"line_end":1,"severity":"blocker","category":"correctness","title":"Overflow bug"}]\n'
+                "```\n"
+            )
+        return (
+            "Near duplicate.\nCANDIDATE_CLAIMS_JSON\n```json\n"
+            '[{"path":"lib.py","side":"RIGHT","line_start":2,"line_end":2,"severity":"should_fix","category":"contracts","title":"Type edge"}]\n'
+            "```\n"
+        )
+
+    res_act = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-actionable",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": _RecordingHarness("mock", respond_actionable, calls_actionable)},
+    )
+    assert res_act["status"] == "completed"
+    assert res_act["clean_pr_fast_path"] is False
+    assert res_act["prefilter_report"]["counts"]["actionable"] == 1
+    assert res_act["prefilter_report"]["counts"]["dropped_duplicate"] == 1
+    judge_call_act = [c for c in calls_actionable if "Verification Judge" in c["system_prompt"]][0]
+    assert "Clean-PR Confirmation" not in judge_call_act["system_prompt"]
+    assert "## Specialist Report: correctness_invariants" in judge_call_act["user_prompt"]
+    assert "## Stage 2.5 Deterministic Pre-Filter Summary" in judge_call_act["user_prompt"]
+    assert "Clean-PR fast path: `inactive`" in judge_call_act["user_prompt"]
+    assert "Overflow bug" in judge_call_act["user_prompt"]
+
+
+def test_shared_per_round_openshell_pipeline_parallel_and_telemetry(tmp_path: Path) -> None:
+    from anvil_review.profile import profile_case_dir
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    ops_lock = threading.Lock()
+    ops: list[tuple[str, ...]] = []
+    exec_sandboxes: list[str] = []
+    spec_barrier = threading.Barrier(3, timeout=5.0)
+
+    def _fake_openshell_runner(
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[int, str, str]:
+        del cwd, timeout_s
+        if cmd[1] == "status":
+            with ops_lock:
+                ops.append(("status",))
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        with ops_lock:
+            ops.append(op)
+        if op == ("sandbox", "exec"):
+            sbx_name = cmd[cmd.index("-n") + 1]
+            with ops_lock:
+                exec_sandboxes.append(sbx_name)
+            payload = stdin_text or ""
+            if "Verification Judge" in payload:
+                out = json.dumps(
+                    {
+                        "type": "result",
+                        "structured_output": json.loads(_make_judge_payload(recommendation="Approve")),
+                    }
+                )
+            else:
+                # Confirm all 3 Stage 2 specialists truly run in parallel against the shared sandbox.
+                spec_barrier.wait()
+                out = "Specialist clean check."
+            return (0, out, "")
+        if op == ("sandbox", "get"):
+            return (1, "", "sandbox not found")
+        return (0, "", "")
+
+    executor = OpenShellExecutor(
+        SandboxConfig(backend="openshell"),
+        which=lambda b: f"/usr/bin/{b}",
+        runner=_fake_openshell_runner,
+    )
+    claude = ClaudeHarness(supports_restricted=True, supports_safe_mode=False)
+    case_dir = tmp_path / "case-shared-os"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-opus-5-5",
+        tier="standard",
+        max_workers=4,
+        executor=executor,
+        harness_instances={"claude": claude},
+    )
+
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert res["summary"]["recommendation"] == "Approve"
+    assert ops.count(("status",)) == 1
+    assert ops.count(("sandbox", "create")) == 1
+    assert ops.count(("sandbox", "upload")) == 1
+    assert ops.count(("sandbox", "exec")) == 4
+    assert ops.count(("sandbox", "stop")) == 1
+    assert ops.count(("sandbox", "delete")) == 1
+    assert ops.count(("sandbox", "get")) == 1
+    assert len(set(exec_sandboxes)) == 1
+
+    sbx_rec = res["sandbox_receipt"]
+    assert sbx_rec["custody_verified"] is True
+    assert sbx_rec["teardown_status"] == "deleted"
+    assert sbx_rec["shared_sandbox"] is True
+    assert sbx_rec["sandboxes"] == [exec_sandboxes[0]]
+    assert sbx_rec["sandbox_setup_s"] is not None
+    assert sbx_rec["sandbox_teardown_s"] is not None
+    assert set(sbx_rec["stages"].keys()) == {
+        "contracts_hygiene",
+        "correctness_invariants",
+        "simplicity_scope",
+        "verifier_judge",
+    }
+    for st_rec in sbx_rec["stages"].values():
+        assert st_rec["custody_verified"] is True
+        assert st_rec["teardown_status"] == "deleted"
+
+    prof = profile_case_dir(case_dir)
+    assert prof["tokens"]["total_sandbox_setup_s"] == pytest.approx(sbx_rec["sandbox_setup_s"])
+    assert prof["tokens"]["total_sandbox_teardown_s"] == pytest.approx(sbx_rec["sandbox_teardown_s"])
+
+
+def test_shared_openshell_pipeline_cancel_and_failed_teardown_custody(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _init_sample_repo(tmp_path)
+    claude = ClaudeHarness(supports_restricted=True, supports_safe_mode=False)
+
+    # 1. cancel_event during Stage 2 aborts Stage 3 and tears down the shared sandbox once.
+    cancel_ev = threading.Event()
+    exec_started = threading.Event()
+    cancel_ops: list[tuple[str, ...]] = []
+    cancel_lock = threading.Lock()
+
+    def _cancel_runner(
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[int, str, str]:
+        del cwd, stdin_text, timeout_s
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        with cancel_lock:
+            cancel_ops.append(op)
+        if op == ("sandbox", "exec"):
+            exec_started.set()
+            cancel_ev.wait(timeout=3.0)
+            return (130, "", "cancelled")
+        if op == ("sandbox", "get"):
+            return (1, "", "sandbox not found")
+        return (0, "", "")
+
+    def _fire_cancel() -> None:
+        if exec_started.wait(timeout=3.0):
+            cancel_ev.set()
+
+    t = threading.Thread(target=_fire_cancel, daemon=True)
+    t.start()
+    res_cancel = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-shared-cancel",
+        harness_name="claude",
+        model="claude-opus-5-5",
+        tier="standard",
+        max_workers=2,
+        cancel_event=cancel_ev,
+        executor=OpenShellExecutor(
+            SandboxConfig(backend="openshell"),
+            which=lambda b: f"/usr/bin/{b}",
+            runner=_cancel_runner,
+        ),
+        harness_instances={"claude": claude},
+    )
+    t.join(timeout=2.0)
+
+    assert res_cancel["ok"] is False
+    assert res_cancel["status"] == "failed"
+    assert res_cancel["sandbox_receipt"]["custody_verified"] is True
+    assert res_cancel["sandbox_receipt"]["teardown_status"] == "deleted"
+    assert "verifier_judge" not in res_cancel["stages"]
+    assert cancel_ops.count(("sandbox", "create")) == 1
+    assert cancel_ops.count(("sandbox", "stop")) == 1
+    assert cancel_ops.count(("sandbox", "delete")) == 1
+    assert cancel_ops.count(("sandbox", "get")) == 1
+
+    # 2. Failed round-end custody (get -> Ready) degrades round & downgrades Approve -> Comment.
+    def _bad_custody_runner(
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[int, str, str]:
+        del cwd, timeout_s
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        if op == ("sandbox", "exec"):
+            if "Verification Judge" in (stdin_text or ""):
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "type": "result",
+                            "structured_output": json.loads(_make_judge_payload(recommendation="Approve")),
+                        }
+                    ),
+                    "",
+                )
+            return (0, "OK.", "")
+        if op == ("sandbox", "get"):
+            return (0, '{"phase": "Ready"}', "")
+        return (0, "", "")
+
+    res_bad_custody = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-shared-bad-custody",
+        harness_name="claude",
+        model="claude-opus-5-5",
+        tier="light",
+        executor=OpenShellExecutor(
+            SandboxConfig(backend="openshell"),
+            which=lambda b: f"/usr/bin/{b}",
+            runner=_bad_custody_runner,
+            teardown_max_polls=1,
+            teardown_poll_interval_s=0.0,
+        ),
+        harness_instances={"claude": claude},
+    )
+    assert res_bad_custody["status"] == "degraded"
+    assert res_bad_custody["sandbox_receipt"]["custody_verified"] is False
+    assert res_bad_custody["sandbox_receipt"]["teardown_status"] == "failed"
+    assert res_bad_custody["summary"]["recommendation"] == "Comment"
+    assert any("custody" in n.lower() for n in res_bad_custody["notes"])
+
+    # 3. Non-cancel stage failure must NOT mark shared sandbox teardown as cancelled (exit_code=130).
+    def _non_cancel_fail_runner(
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[int, str, str]:
+        del cwd, stdin_text, timeout_s
+        if cmd[1] == "status":
+            return (0, '{"status":"connected"}', "")
+        op = (cmd[1], cmd[2])
+        if op == ("sandbox", "exec"):
+            return (1, "", "model error")
+        if op == ("sandbox", "get"):
+            return (1, "", "sandbox not found")
+        return (0, "", "")
+
+    res_fail = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-shared-noncancel-fail",
+        harness_name="claude",
+        model="claude-opus-5-5",
+        tier="light",
+        executor=OpenShellExecutor(
+            SandboxConfig(backend="openshell"),
+            which=lambda b: f"/usr/bin/{b}",
+            runner=_non_cancel_fail_runner,
+        ),
+        harness_instances={"claude": claude},
+    )
+    assert res_fail["status"] == "failed"
+    assert res_fail["sandbox_receipt"]["custody_verified"] is True
+    assert res_fail["sandbox_receipt"]["teardown_status"] == "deleted"
+    assert all(
+        st_rec["cancelled"] is False and st_rec["exit_code"] == 1
+        for st_rec in res_fail["sandbox_receipt"]["stages"].values()
+    )
+
+
+def test_local_concurrency_preset_serialization_and_warning(tmp_path: Path) -> None:
+    from anvil_review.pipeline import resolve_concurrency_settings
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    active_lock = threading.Lock()
+    active_specs = 0
+    max_observed = 0
+
+    def _tracking_responder(sys_prompt: str, _up: str, _schema: Any) -> str:
+        nonlocal active_specs, max_observed
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        with active_lock:
+            active_specs += 1
+            max_observed = max(max_observed, active_specs)
+        time.sleep(0.03)
+        with active_lock:
+            active_specs -= 1
+        return "Checked."
+
+    h = _RecordingHarness("pi", _tracking_responder, [])
+    res_seq = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-local-seq",
+        harness_name="pi",
+        model="anvil/llm.primary",
+        tier="standard",
+        max_workers=4,
+        concurrency_preset="local-serialized",
+        harness_instances={"pi": h},
+    )
+    assert res_seq["status"] == "completed"
+    assert max_observed == 1
+    assert not any("max_workers=" in n for n in res_seq["notes"])
+
+    res_warn = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-local-warn",
+        harness_name="pi",
+        model="anvil/llm.primary",
+        tier="standard",
+        max_workers=4,
+        concurrency_preset="auto",
+        harness_instances={"pi": h},
+    )
+    assert res_warn["status"] == "completed"
+    assert any("anvil/llm.primary" in n and "max_workers=4" in n for n in res_warn["notes"])
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        resolve_concurrency_settings(
+            max_workers=4,
+            concurrency_preset="local-serialized",
+            explicit_max_workers=True,
+        )
+
+
+def test_stage3_cancel_between_spec_build_and_group_run_persists_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import anvil_review.pipeline as pipeline_mod
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    cancel_ev = threading.Event()
+    real_build_prompt = pipeline_mod.build_stage_prompt
+
+    def _cancel_on_judge_prompt(stage: str, *args: Any, **kwargs: Any) -> tuple[str, str]:
+        res = real_build_prompt(stage, *args, **kwargs)
+        if stage == "verifier_judge":
+            cancel_ev.set()
+        return res
+
+    monkeypatch.setattr(pipeline_mod, "build_stage_prompt", _cancel_on_judge_prompt)
+
+    out_dir = tmp_path / "case-stage3-late-cancel"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=out_dir,
+        harness_name="mock",
+        tier="light",
+        cancel_event=cancel_ev,
+        harness_instances={
+            "mock": MockHarness(
+                responder=lambda sp, _up: _make_judge_payload() if "Verification Judge" in sp else "OK."
+            )
+        },
+    )
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["summary"]["recommendation"] == "Error"
+    assert "cancelled before Stage 3 verifier_judge" in res["status_reason"]
+    assert "verifier_judge" not in res["stages"]
+    assert (out_dir / "case.json").is_file()
+    assert (out_dir / "rounds/round-01/round.json").is_file()
+    assert Path(res["outputs"]["case_html"]).is_file()
 
 
 

@@ -21,7 +21,7 @@ import urllib.request
 _LOGGER = logging.getLogger(__name__)
 
 _API_VERSION = "2022-11-28"
-_USER_AGENT = "anvil-review/0.2.0"
+_USER_AGENT = "anvil-review/2.0.0"
 _TOKEN_REFRESH_MARGIN_S = 60.0
 _MAX_JWT_TTL_S = 600
 _JWT_CLOCK_SKEW_S = 60

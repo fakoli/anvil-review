@@ -64,10 +64,16 @@ from .harnesses import (
     validate_model_name,
     validate_stage_value_map,
 )
-from .models import REVIEW_TIERS
-from .pipeline import run_review_pipeline
+from .models import REVIEW_TIERS, SCHEMA_VERSION
+from .pipeline import (
+    CONCURRENCY_PRESETS,
+    resolve_concurrency_settings,
+    run_review_pipeline,
+)
+from .profile import format_profile_text, profile_case_dir, profile_eval_receipt
+from .prompts import TIER_SPECIALISTS
 from .queue_store import QueueStore
-from .redact import redact_text
+from .redact import redact_data, redact_text
 from .render import render_case_bundle
 from .sandbox import SandboxConfig, SandboxError
 from .validate import (
@@ -280,6 +286,21 @@ def _build_sandbox_config(args: argparse.Namespace) -> SandboxConfig:
         raise ValueError(str(exc)) from exc
 
 
+class _TrackExplicitIntAction(argparse.Action):
+    """Store integer value while recording whether the flag was explicitly supplied."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build argument parser for ``anvil-review``."""
     parser = argparse.ArgumentParser(
@@ -308,7 +329,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_selection_flags(p_run)
     p_run.add_argument("--title", default="", help="Optional Case File title")
     p_run.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
-    p_run.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
+    p_run.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        action=_TrackExplicitIntAction,
+        help="Max parallel specialists",
+    )
+    p_run.add_argument(
+        "--concurrency-preset",
+        choices=CONCURRENCY_PRESETS,
+        default="auto",
+        help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
+    )
     p_run.add_argument(
         "--tier",
         choices=REVIEW_TIERS,
@@ -542,7 +575,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execution isolation backend",
     )
     p_eval.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
-    p_eval.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
+    p_eval.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        action=_TrackExplicitIntAction,
+        help="Max parallel specialists",
+    )
+    p_eval.add_argument(
+        "--concurrency-preset",
+        choices=CONCURRENCY_PRESETS,
+        default="auto",
+        help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
+    )
     p_eval.add_argument("--out-dir", default=None, help="Optional evaluation Case Files output dir")
     p_eval.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -620,6 +665,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--skip-redaction-check", action="store_true", help="Skip secret-redaction scan on Case Files")
     p_val.add_argument("--out", default=None, help="Optional output validation JSON report path")
     p_val.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_prof = sub.add_parser(
+        "profile",
+        help="Summarize zero-LLM execution waterfall, token/cache stats, and judge drop ratio from Case Files or eval receipts",
+    )
+    p_prof.add_argument("--case-dir", default=None, help="Rendered Case File directory to profile")
+    p_prof.add_argument("--round", type=int, default=None, help="Specific round number in --case-dir (default: latest)")
+    p_prof.add_argument("--eval-receipt", default=None, help="Evaluation/ablation receipt JSON to profile")
+    p_prof.add_argument("--profile", default=None, help="Specific ablation profile name inside --eval-receipt")
+    p_prof.add_argument("--top", type=int, default=5, help="Number of slowest cases to list per eval profile")
+    p_prof.add_argument("--out", default=None, help="Optional output profile JSON report path")
+    p_prof.add_argument("--json", action="store_true", help="Emit JSON output")
 
     return parser
 
@@ -988,6 +1045,29 @@ def _handle_run(args: argparse.Namespace) -> int:
     sandbox_cfg = _build_sandbox_config(args)
     public_base_url = _validate_public_base_url(args.public_base_url)
 
+    if specialists is not None:
+        concurrency_stages: tuple[str, ...] = specialists
+    elif args.tier == "auto":
+        concurrency_stages = TIER_SPECIALISTS["standard"]
+    else:
+        concurrency_stages = TIER_SPECIALISTS.get(args.tier, ())
+
+    effective_max_workers, resolved_preset, concurrency_warning = (
+        resolve_concurrency_settings(
+            max_workers=args.max_workers,
+            concurrency_preset=getattr(args, "concurrency_preset", "auto"),
+            stages=concurrency_stages,
+            default_harness=args.harness,
+            stage_harnesses=overrides,
+            model=model,
+            harness_models=harness_models or None,
+            stage_models=stage_models or None,
+            explicit_max_workers=bool(getattr(args, "_max_workers_explicit", False)),
+        )
+    )
+    if concurrency_warning and len(concurrency_stages) > 2:
+        print(f"Warning: {redact_text(concurrency_warning)}", file=sys.stderr)
+
     cancel_event = threading.Event()
     prev_sigint: Any = None
     prev_sigterm: Any = None
@@ -1044,7 +1124,8 @@ def _handle_run(args: argparse.Namespace) -> int:
             allow_default_model=allow_default_model,
             title=args.title,
             timeout_s=args.timeout,
-            max_workers=args.max_workers,
+            max_workers=effective_max_workers,
+            concurrency_preset=resolved_preset,
             specialists=specialists,
             tier=args.tier,
             sandbox_backend=args.sandbox_backend,
@@ -1164,6 +1245,38 @@ def _handle_eval(args: argparse.Namespace) -> int:
     if args.select_profile is not None and not is_ablation:
         raise ValueError("--select-profile requires --ablation or --profiles")
 
+    eval_profiles_selected = (
+        tuple(p.strip() for p in args.profiles.split(",") if p.strip())
+        if (is_ablation and args.profiles is not None)
+        else (DEFAULT_ABLATION_PROFILES if is_ablation else (args.profile,))
+    )
+    eval_stage_names: list[str] = []
+    max_eval_specs = 0
+    for prof_name in eval_profiles_selected:
+        prof_cfg = EVAL_PROFILES.get(prof_name)
+        if prof_cfg is not None:
+            specs_tuple = getattr(prof_cfg, "specialists", ()) or ()
+            max_eval_specs = max(max_eval_specs, len(specs_tuple))
+            for st in specs_tuple:
+                if st not in eval_stage_names:
+                    eval_stage_names.append(st)
+
+    effective_max_workers, _resolved_preset, concurrency_warning = (
+        resolve_concurrency_settings(
+            max_workers=args.max_workers,
+            concurrency_preset=getattr(args, "concurrency_preset", "auto"),
+            stages=eval_stage_names,
+            default_harness=args.harness,
+            stage_harnesses=overrides,
+            model=model,
+            harness_models=harness_models or None,
+            stage_models=stage_models or None,
+            explicit_max_workers=bool(getattr(args, "_max_workers_explicit", False)),
+        )
+    )
+    if concurrency_warning and max_eval_specs > 2:
+        print(f"Warning: {redact_text(concurrency_warning)}", file=sys.stderr)
+
     common_kwargs: dict[str, Any] = {
         "review_harness": args.harness,
         "review_model": model,
@@ -1181,7 +1294,7 @@ def _handle_eval(args: argparse.Namespace) -> int:
         "out_dir": args.out_dir,
         "sandbox_backend": args.sandbox_backend,
         "timeout_s": args.timeout,
-        "max_workers": args.max_workers,
+        "max_workers": effective_max_workers,
     }
 
     if is_ablation:
@@ -1266,6 +1379,10 @@ def _handle_compare(args: argparse.Namespace) -> int:
         raise ValueError(
             "--baseline-receipt and --baseline-profile are only supported in --manifest corpus mode"
         )
+
+    for cand in candidates:
+        for warn in getattr(cand, "warnings", ()):
+            print(f"Warning: {redact_text(str(warn))}", file=sys.stderr)
 
     title = args.title or str(matrix_meta.get("title") or "")
     judge_cfg = matrix_meta.get("judge") or {}
@@ -1432,6 +1549,48 @@ def _handle_validate(args: argparse.Namespace) -> int:
     return 0 if bundle["ok"] else 1
 
 
+def _handle_profile(args: argparse.Namespace) -> int:
+    if not args.case_dir and not args.eval_receipt:
+        raise ValueError("profile requires at least one of --case-dir or --eval-receipt")
+    if args.top < 1:
+        raise ValueError(f"--top must be >= 1, got {args.top}")
+    if args.round is not None and args.round < 1:
+        raise ValueError(f"--round must be >= 1, got {args.round}")
+
+    reports: list[dict[str, Any]] = []
+    if args.case_dir:
+        reports.append(profile_case_dir(args.case_dir, round_number=args.round))
+    if args.eval_receipt:
+        reports.append(
+            profile_eval_receipt(
+                args.eval_receipt,
+                profile_name=args.profile,
+                top_n=args.top,
+            )
+        )
+
+    bundle: dict[str, Any] = (
+        reports[0]
+        if len(reports) == 1
+        else {
+            "schema_version": SCHEMA_VERSION,
+            "ok": True,
+            "reports": reports,
+        }
+    )
+    redacted_bundle = redact_data(bundle)
+    if args.out:
+        target = Path(args.out).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(redacted_bundle, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(redacted_bundle, indent=2))
+    else:
+        print(format_profile_text(redacted_bundle))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
@@ -1446,6 +1605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "eval": _handle_eval,
         "compare": _handle_compare,
         "validate": _handle_validate,
+        "profile": _handle_profile,
     }
     handler = handlers.get(args.command)
     if handler is None:

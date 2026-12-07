@@ -186,7 +186,7 @@ Open `./anvil-case/case.html` in a browser. It contains:
 
 ## Project Status
 
-Anvil Review is **pre-1.0** (`0.2.0`). The review pipeline, GitHub App service, and evaluation suite are functional and covered by an offline test suite, but CLI flags and artifact schemas may still change between minor versions. It is not yet published to PyPI.
+Anvil Review is at **`2.0.0`** (`schema_version = "1.0"`). The v2.0 latency optimizations (M1–M5), GitHub App service, and evaluation/validation suite are implemented and verified by the offline test suite, deterministic receipt validation, and incremental `anvil-review` dogfood reviews; full 21-PR live corpus re-benchmarking against the frozen Opus 5.5 baseline receipt remains an operator-run measurement gate. It is not yet published to PyPI.
 
 ## Contributing
 
