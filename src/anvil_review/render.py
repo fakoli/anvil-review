@@ -21,6 +21,7 @@ from .verify import DroppedFinding, Finding, SEVERITY_RANK, VerificationReport
 
 
 _STAGE_TITLES: dict[str, str] = {
+    "charter_gate": "Charter & Scope Gate",
     "explorer": "Explorer / Amendment Dossier",
     "value_charter": "Value & Charter Analysis",
     "subtraction": "Subtraction & Simplicity",
@@ -1224,6 +1225,79 @@ def _is_host_delegated_round(rnd: RoundRecord) -> bool:
     )
 
 
+def _extract_charter_gate_info(rnd: RoundRecord) -> dict[str, Any] | None:
+    if rnd.status_reason != "charter_gate_stopped":
+        return None
+    raw_vr = rnd.verification_report
+    raw_cg = raw_vr.get("charter_gate") if isinstance(raw_vr, Mapping) else None
+    cg = raw_cg if isinstance(raw_cg, Mapping) else {}
+    summary_md = str(cg.get("summary_markdown") or "")
+    if not summary_md and isinstance(raw_vr, Mapping):
+        summary_md = str(raw_vr.get("summary_markdown") or "")
+    split_recs = [
+        str(x).strip()
+        for x in (cg.get("split_recommendations") or [])
+        if isinstance(x, str) and x.strip()
+    ]
+    contract_refs = [
+        str(x).strip()
+        for x in (cg.get("contract_refs") or [])
+        if isinstance(x, str) and x.strip()
+    ]
+    subsystems = [
+        str(x).strip()
+        for x in (cg.get("subsystems_touched") or [])
+        if isinstance(x, str) and x.strip()
+    ]
+    return {
+        "summary_markdown": summary_md.strip(),
+        "split_recommendations": split_recs,
+        "contract_refs": contract_refs,
+        "subsystems_touched": subsystems,
+        "scope_aligned": cg.get("scope_aligned"),
+        "bundled_unrelated_work": cg.get("bundled_unrelated_work"),
+    }
+
+
+def _escape_markdown_html(text: str) -> str:
+    """Escape angle brackets so untrusted text in Markdown cannot inject raw HTML."""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _render_charter_gate_banner_html(charter_info: Mapping[str, Any]) -> str:
+    parts = [
+        '<div class="banner info">',
+        "<strong>Charter &amp; Scope Gate stopped review before Stage 1/2/3</strong> "
+        "(recommendation: <code>Comment</code>, status_reason: <code>charter_gate_stopped</code>).",
+    ]
+    summary_md = str(charter_info.get("summary_markdown") or "").strip()
+    if summary_md:
+        parts.append(markdown_to_html(summary_md))
+    subsystems = charter_info.get("subsystems_touched") or []
+    if subsystems:
+        sub_html = ", ".join(
+            f"<code>{html.escape(str(s), quote=True)}</code>" for s in subsystems
+        )
+        parts.append(f"<p><strong>Subsystems touched:</strong> {sub_html}</p>")
+    split_recs = charter_info.get("split_recommendations") or []
+    if split_recs:
+        rec_items = "".join(
+            f"<li>{_inline_html(str(item))}</li>" for item in split_recs
+        )
+        parts.append(f"<p><strong>Split recommendations:</strong></p><ul>{rec_items}</ul>")
+    contract_refs = charter_info.get("contract_refs") or []
+    if contract_refs:
+        ref_items = "".join(
+            f"<li><code>{html.escape(str(ref), quote=True)}</code></li>"
+            for ref in contract_refs
+        )
+        parts.append(
+            f"<p><strong>Verified base-SHA contract refs:</strong></p><ul>{ref_items}</ul>"
+        )
+    parts.append("</div>")
+    return "".join(parts)
+
+
 def format_pr_comment(
     case: CaseRecord,
     round_rec: RoundRecord | None = None,
@@ -1294,7 +1368,13 @@ def format_pr_comment(
             f"(`execution_mode={_inline_code_text(target_round.execution_mode)}`)"
         )
 
-    if target_round.status in {"skipped", "degraded", "failed"} or target_round.status_reason:
+    charter_info = _extract_charter_gate_info(target_round)
+    if charter_info is not None:
+        lines.append(
+            "- **Charter & Scope Gate:** Stopped before Stage 1/2/3 "
+            "(`charter_gate_stopped`) · **Recommendation:** `Comment`"
+        )
+    elif target_round.status in {"skipped", "degraded", "failed"} or target_round.status_reason:
         reason = _collapse_single_line(
             target_round.status_reason or f"Round ended with status={status}", max_len=200
         )
@@ -1320,7 +1400,33 @@ def format_pr_comment(
         )
 
     # Up to 5 concise key-takeaway bullets from top verified findings.
-    if report is not None and report.verified_findings:
+    if charter_info is not None:
+        lines.extend(["", "### Charter & Scope Gate"])
+        if charter_info["summary_markdown"]:
+            lines.append(
+                _escape_markdown_html(
+                    _collapse_single_line(charter_info["summary_markdown"], max_len=280)
+                )
+            )
+        if charter_info["subsystems_touched"]:
+            subs = ", ".join(
+                f"`{_inline_code_text(s, max_len=60)}`"
+                for s in charter_info["subsystems_touched"][:8]
+            )
+            lines.append(f"- **Subsystems touched:** {subs}")
+        if charter_info["split_recommendations"]:
+            lines.append("- **Split recommendations:**")
+            for item in charter_info["split_recommendations"][:5]:
+                lines.append(
+                    f"  - {_escape_markdown_html(_collapse_single_line(item, max_len=160))}"
+                )
+        if charter_info["contract_refs"]:
+            refs = ", ".join(
+                f"`{_inline_code_text(ref, max_len=120)}`"
+                for ref in charter_info["contract_refs"][:8]
+            )
+            lines.append(f"- **Verified base-SHA contract refs:** {refs}")
+    elif report is not None and report.verified_findings:
         ordered_findings = sorted(
             report.verified_findings,
             key=lambda f: (
@@ -1393,8 +1499,42 @@ def _render_round_md_lines(
     )
     out.append("")
 
+    charter_info = _extract_charter_gate_info(rnd)
+    if charter_info is not None:
+        out.extend(
+            [
+                "> **Charter & Scope Gate (stopped early):** "
+                "Recommendation=`Comment` · Status=`"
+                + rnd.status
+                + "` (`charter_gate_stopped`)",
+                "",
+                "### Charter & Scope Gate",
+            ]
+        )
+        if charter_info["summary_markdown"]:
+            out.extend([_escape_markdown_html(charter_info["summary_markdown"]), ""])
+        if charter_info["subsystems_touched"]:
+            subs = ", ".join(
+                f"`{_inline_code_text(s, max_len=80)}`"
+                for s in charter_info["subsystems_touched"]
+            )
+            out.append(f"- **Subsystems touched:** {subs}")
+        if charter_info["split_recommendations"]:
+            out.append("- **Split recommendations:**")
+            for item in charter_info["split_recommendations"]:
+                out.append(
+                    f"  - {_escape_markdown_html(_collapse_single_line(item, max_len=240))}"
+                )
+        if charter_info["contract_refs"]:
+            refs = ", ".join(
+                f"`{_inline_code_text(ref, max_len=160)}`"
+                for ref in charter_info["contract_refs"]
+            )
+            out.append(f"- **Verified base-SHA contract refs:** {refs}")
+        out.append("")
+
     if report is not None:
-        if report.summary_markdown.strip():
+        if report.summary_markdown.strip() and charter_info is None:
             out.extend([report.summary_markdown.strip(), ""])
         out.append("### Verified Findings")
         if not report.verified_findings:
@@ -1638,15 +1778,30 @@ def render_case_bundle(
                     "</div>"
                 )
 
+            charter_info = _extract_charter_gate_info(rnd)
+            charter_banner_html = (
+                _render_charter_gate_banner_html(charter_info)
+                if charter_info is not None
+                else ""
+            )
+
             banner_html = ""
             custody_failure = (not is_host_delegated) and custody_val is False
-            if rnd.status in {"degraded", "failed", "skipped"} or rnd.status_reason or custody_failure:
+            if (
+                rnd.status in {"degraded", "failed", "skipped"}
+                or (rnd.status_reason and charter_info is None)
+                or custody_failure
+            ):
                 banner_cls = (
                     "bad"
                     if (rnd.status == "failed" or custody_failure)
                     else ("warn" if rnd.status == "degraded" else "info")
                 )
-                reason_msg = rnd.status_reason or f"Round status: {rnd.status}"
+                reason_msg = (
+                    "Sandbox custody verification failed."
+                    if (custody_failure and charter_info is not None)
+                    else (rnd.status_reason or f"Round status: {rnd.status}")
+                )
                 banner_html = (
                     f'<div class="banner {banner_cls}">'
                     f"<strong>Round {html.escape(rnd.status.upper(), quote=True)}:</strong> "
@@ -1682,7 +1837,7 @@ def render_case_bundle(
             if report is not None:
                 summary_block = (
                     f'<div class="card">{markdown_to_html(report.summary_markdown)}</div>'
-                    if report.summary_markdown.strip()
+                    if report.summary_markdown.strip() and charter_info is None
                     else ""
                 )
                 verified_cards = (
@@ -1739,7 +1894,7 @@ def render_case_bundle(
                 f'Mode <code>{html.escape(rnd.execution_mode, quote=True)}</code> · '
                 f'Delta <code>{html.escape(rnd.delta_mode, quote=True)}</code> · '
                 f"{html.escape(rnd.created_at, quote=True)}</p>"
-                f"{host_banner_html}{banner_html}{warnings_html}{counts_html}{findings_html}{dropped_html}{stages_table}"
+                f"{host_banner_html}{charter_banner_html}{banner_html}{warnings_html}{counts_html}{findings_html}{dropped_html}{stages_table}"
                 f"</div>"
             )
 

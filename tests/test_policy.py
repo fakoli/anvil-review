@@ -8,6 +8,7 @@ import subprocess
 import pytest
 
 from anvil_review.policy import (
+    CharterGateConfig,
     ContractDocRule,
     MAX_CONTRACT_FILE_BYTES,
     MAX_CONTRACT_TOTAL_BYTES,
@@ -789,3 +790,108 @@ def test_truncated_policy_excerpt_not_duplicated_by_always_include(tmp_path: Pat
     assert policy.policy_excerpts["CONTRIBUTING.md"] == "C" * 20
     assert "CONTRIBUTING.md" not in policy.contract_excerpts
     assert policy.wrapped_policy_block.count("### CONTRIBUTING.md") == 1
+
+
+def test_charter_gate_config_parsing_validation_and_base_sha_isolation(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+
+    # 1. Default config when [charter_gate] is omitted
+    _commit_files(repo, {"README.md": "hello"}, "base no charter_gate")
+    default_policy = load_repo_policy(repo, "HEAD")
+    assert default_policy.charter_gate == CharterGateConfig(
+        enabled=False,
+        tiers=["light", "standard", "deep"],
+        max_subsystems=None,
+    )
+
+    # 2. Valid [charter_gate] with unknown subkey + deduplicated tiers
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[charter_gate]\n"
+                "enabled = true\n"
+                'tiers = ["deep", "standard", "deep"]\n'
+                "max_subsystems = 3\n"
+                "extra_flag = true\n"
+            )
+        },
+        "valid charter_gate",
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    valid_policy = load_repo_policy(repo, base_sha)
+    assert valid_policy.charter_gate == CharterGateConfig(
+        enabled=True,
+        tiers=["deep", "standard"],
+        max_subsystems=3,
+    )
+    assert any("charter_gate.extra_flag" in w for w in valid_policy.warnings)
+
+    # Head/worktree edits to [charter_gate] must be ignored when loading base_sha
+    _git(repo, "checkout", "-b", "feature/tamper-gate")
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[charter_gate]\n"
+                "enabled = false\n"
+                "max_subsystems = 99\n"
+            )
+        },
+        "attacker tamper",
+    )
+    still_base = load_repo_policy(repo, base_sha)
+    assert still_base.charter_gate.enabled is True
+    assert still_base.charter_gate.max_subsystems == 3
+
+    # 3. Malformed field types and partial invalid tiers entries
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[charter_gate]\n"
+                'enabled = "yes"\n'
+                'tiers = ["skip", "light", 123, "bogus"]\n'
+                "max_subsystems = true\n"
+            )
+        },
+        "bad field types",
+    )
+    partial_policy = load_repo_policy(repo, "HEAD")
+    assert partial_policy.charter_gate.enabled is False
+    assert partial_policy.charter_gate.tiers == ["light"]
+    assert partial_policy.charter_gate.max_subsystems is None
+    assert any("charter_gate.enabled" in w for w in partial_policy.warnings)
+    assert any("charter_gate.tiers[0]" in w for w in partial_policy.warnings)
+    assert any("charter_gate.tiers[2]" in w for w in partial_policy.warnings)
+    assert any("charter_gate.tiers[3]" in w for w in partial_policy.warnings)
+    assert any("charter_gate.max_subsystems" in w for w in partial_policy.warnings)
+
+    # 4. Empty/all-invalid tiers, zero max_subsystems, and non-table [charter_gate]
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[charter_gate]\n"
+                "enabled = true\n"
+                'tiers = ["skip", "auto"]\n'
+                "max_subsystems = 0\n"
+            )
+        },
+        "all invalid tiers and zero max_subsystems",
+    )
+    fallback_policy = load_repo_policy(repo, "HEAD")
+    assert fallback_policy.charter_gate.enabled is True
+    assert fallback_policy.charter_gate.tiers == ["light", "standard", "deep"]
+    assert fallback_policy.charter_gate.max_subsystems is None
+    assert any("contained no valid review tiers" in w for w in fallback_policy.warnings)
+    assert any("charter_gate.max_subsystems" in w for w in fallback_policy.warnings)
+
+    _commit_files(
+        repo,
+        {".anvil-review.toml": 'charter_gate = "not-a-table"\n'},
+        "non-table charter_gate",
+    )
+    non_table_policy = load_repo_policy(repo, "HEAD")
+    assert non_table_policy.charter_gate == CharterGateConfig()
+    assert any("charter_gate must be a table" in w for w in non_table_policy.warnings)

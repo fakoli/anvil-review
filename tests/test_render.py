@@ -9,7 +9,13 @@ import time
 import pytest
 
 from anvil_review.case_store import save_round_artifact
-from anvil_review.models import CaseRecord, ReviewSummary, RoundRecord, StageArtifact
+from anvil_review.models import (
+    CaseRecord,
+    ReviewSummary,
+    RoundRecord,
+    STAGE_ORDER,
+    StageArtifact,
+)
 from anvil_review.render import (
     format_pr_comment,
     markdown_to_html,
@@ -989,3 +995,94 @@ def test_render_verified_contract_ref_and_injection_escaping(tmp_path: Path) -> 
     assert "<script>" not in pr_comment
     assert "\n## Injected" not in pr_comment
     assert pr_comment.count("(contract:") == 2
+
+
+def test_render_charter_gate_stopped_banner_and_xss_escaping(tmp_path: Path) -> None:
+    assert STAGE_ORDER[0] == "charter_gate"
+    case_dir = tmp_path / "case-charter-stop"
+    rel_cg, _ = save_round_artifact(
+        case_dir,
+        1,
+        "charter_gate",
+        "### Stage 0.5 Charter & Scope Gate\n\n- Action: `stop`\n",
+    )
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-07T12:00:00+00:00",
+        base_sha="1111aaaa1111",
+        head_sha="2222bbbb2222",
+        prior_head_sha=None,
+        harness="claude",
+        stages={
+            "charter_gate": StageArtifact(
+                stage="charter_gate",
+                harness="claude",
+                model="claude-test",
+                exit_code=0,
+                duration_s=0.5,
+                report_relpath=rel_cg,
+            ),
+        },
+        summary=ReviewSummary(recommendation="Comment"),
+        status="completed",
+        status_reason="charter_gate_stopped",
+        verification_report={
+            "schema_version": "1.0",
+            "recommendation": "Comment",
+            "summary_markdown": "Out of scope <script>alert(1)</script> refactor.",
+            "verified_findings": [],
+            "inline_findings": [],
+            "suppressed_findings": [],
+            "resolved_findings": [],
+            "dropped_deterministic": [],
+            "dropped_judge": [],
+            "dropped_judge_count": 0,
+            "counts": {"blockers": 0, "should_fix": 0, "subtract": 0, "nits": 0, "dropped": 0},
+            "notes": ["Stage 0.5 charter_gate stopped review before Stage 1/2/3."],
+            "parse_mode": "charter_gate",
+            "charter_gate": {
+                "schema_version": "1.0",
+                "action": "stop",
+                "scope_aligned": False,
+                "bundled_unrelated_work": True,
+                "subsystems_touched": ["auth", "billing<x>"],
+                "summary_markdown": "Out of scope <script>alert(1)</script> refactor.",
+                "split_recommendations": [
+                    "Split `billing` changes into a separate PR <img src=x onerror=alert(1)>",
+                ],
+                "contract_refs": ["docs/CHARTER.md", "docs/AUTH_CONTRACT.md"],
+            },
+        },
+    )
+    outs = render_case_bundle(
+        case_dir,
+        CaseRecord("c-cg", "Charter Stop", "org/repo", "main", "2026-12-07T12:00:00+00:00", [rnd]),
+    )
+    case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
+    case_md = Path(outs["case_md"]).read_text(encoding="utf-8")
+    pr_comment = Path(outs["pr_comment_md"]).read_text(encoding="utf-8")
+
+    _assert_strict_csp_html(case_html)
+    assert "Charter &amp; Scope Gate" in case_html
+    assert "charter_gate_stopped" in case_html
+    assert "<code>Comment</code>" in case_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in case_html
+    assert "Split <code>billing</code> changes into a separate PR" in case_html
+    assert "<code>docs/CHARTER.md</code>" in case_html
+    assert "<code>docs/AUTH_CONTRACT.md</code>" in case_html
+    assert "billing&lt;x&gt;" in case_html
+
+    assert "Charter & Scope Gate" in case_md
+    assert "charter_gate_stopped" in case_md
+    assert "Split `billing` changes into a separate PR" in case_md
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in case_md
+    assert "<img " not in case_md
+    assert "`docs/CHARTER.md`" in case_md
+
+    assert "Charter & Scope Gate" in pr_comment
+    assert "charter_gate_stopped" in pr_comment
+    assert "**Verdict:** `Comment`" in pr_comment
+    assert "`docs/CHARTER.md`" in pr_comment
+    assert "Split `billing` changes into a separate PR" in pr_comment
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in pr_comment
+    assert "<img " not in pr_comment
