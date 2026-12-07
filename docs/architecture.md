@@ -127,63 +127,14 @@ Stage 4 (`src/anvil_review/verify.py`) is a zero-LLM deterministic gate consisti
    - Selects up to `max_inline_comments` (default `5`) `inline_eligible` findings with `severity in {"blocker", "should_fix"}`, sorted by `(-SEVERITY_RANK[severity], path, line_start, line_end, finding_id)`.
    - Upgrades recommendation to `"Changes Requested"` if `blockers > 0`; downgrades `"Changes Requested"` to `"Comment"` if `blockers == 0` and `should_fix == 0` and claims were dropped or suppressed.
 
-## 4. Trusted-Base Policy Schema (`.anvil-review.toml`)
+## 4. Trusted-Base Policy & Operator-Only Model Pinning
 
-`src/anvil_review/policy.py` loads repository configuration and policy prose **exclusively from `base_ref_or_sha`** via `git ls-tree` and `git show <base_sha>:<relpath>` (skipping symlinks and non-regular blobs). PR branches cannot inject ignore rules, suppressions, or prompt overrides.
+Two trust rules keep a pull request from influencing its own review:
 
-### Supported `.anvil-review.toml` Keys
+- **Repository policy comes from the base commit.** `src/anvil_review/policy.py` reads `.anvil-review.toml`, workflow filenames, and bounded `AGENTS.md` / `CONTRIBUTING.md` excerpts exclusively from `base_sha` via `git ls-tree` and `git show`. PR branches cannot inject ignore rules, suppressions, or prompt overrides. Policy prose reaches reviewers only inside `<untrusted_repo_policy source="base_sha" ...>` delimiters.
+- **Models are pinned by the operator.** Harness, model, and effort bindings come only from CLI flags and operator environment variables, never from repository files. Non-`mock` stages fail closed (exit `2`) unless every stage resolves an explicit model or `--allow-default-model` is set.
 
-| Key | Type | Default | Constraints & Behavior |
-| --- | --- | --- | --- |
-| `ignore_paths` | `list[str]` | `[]` | Non-empty glob patterns (`*`, `**`). Excluded from `active_files` unless the file is high-risk. |
-| `max_inline_comments` | `int` | `5` | Non-negative integer capping selected inline PR comments per round. |
-| `tier_thresholds.light_max_lines` | `int` | `150` | Non-negative integer; max changed lines (`added + deleted`) for `auto` -> `light`. |
-| `tier_thresholds.light_max_files` | `int` | `3` | Non-negative integer; max `active_files` count for `auto` -> `light`. |
-| `tier_thresholds.deep_min_lines` | `int` | `1000` | Non-negative integer; min changed lines for `auto` -> `deep`. |
-| `tier_thresholds.deep_min_files` | `int` | `15` | Non-negative integer; min `active_files` count for `auto` -> `deep`. |
-| `suppressions` | `list[table]` | `[]` | Array of `[[suppressions]]` tables; invalid entries emit warnings and are skipped. |
-
-Threshold invariant: `light_max_lines <= deep_min_lines` and `light_max_files <= deep_min_files`; violations fall back to defaults with a `policy_config_invalid_field` warning.
-
-Each `[[suppressions]]` table accepts:
-- `path_glob` (`str`, optional)
-- `category` (`str`, optional, case-insensitive exact match)
-- `severity` (`str`, optional, case-insensitive exact match)
-- `title_pattern` (`str`, optional, valid Python regex matched via `re.search` and guarded by `_is_safe_title_regex` at evaluation)
-- `reason` (`str`, optional, default `""`)
-
-At least one of `path_glob`, `category`, `severity`, or `title_pattern` is required per rule.
-
-### Explicit Operator-Only Model & Effort Pinning
-
-Model, harness, and reasoning-effort bindings come exclusively from operator CLI flags or operator environment variables—**never** from `.anvil-review.toml` or any repository file—to prevent untrusted branches from downgrading reviewer capability or redirecting inference requests:
-
-- **Precedence per stage `(stage, resolved_harness)`:**
-  1. `--stage-model STAGE=MODEL` (`stage_models[stage]`)
-  2. `--harness-model HARNESS=MODEL` (`harness_models[resolved_harness]` or `ANVIL_REVIEW_MODEL_<HARNESS>`)
-  3. `--model MODEL` (or `ANVIL_REVIEW_MODEL`) **only** when `resolved_harness == --harness` (the default model never leaks across mixed harnesses selected via `--stage-harness`).
-- **Effort precedence:** `--stage-effort STAGE=EFFORT` -> `--effort EFFORT` -> harness default.
-- **Fail-closed default:** Non-`mock` stages (`explorer`, Stage 2 specialists, Stage 3 `verifier_judge`) reject execution with exit code `2` if no explicit model resolves, unless `--allow-default-model` is explicitly set (`skip` tiers require zero LLM calls and do not trigger the check).
-- **Asymmetric allocation & verification independence:** Consistent with two-stage verification systems (ByteDance BitsAI-CR, Anthropic Code Review, SWR-Bench), operators can pin high-recall models/efforts on Stage 2 specialists and a strong adversarial model (or different vendor harness via `--stage-harness verifier_judge=... --harness-model ...`) on Stage 3 `verifier_judge`, while capturing runtime-reported `resolved_model` telemetry in `round.json` and Case File HTML/Markdown tables.
-- **Input hygiene:** Model and effort tokens reject empty strings, leading `-` (CLI flag injection), whitespace, and control characters.
-
-| Operator Env Variable | Fallback Target | Precedence |
-| --- | --- | --- |
-| `ANVIL_REVIEW_MODEL` | Default `--model` | Overridden by `--model` |
-| `ANVIL_REVIEW_MODEL_CLAUDE` | `--harness-model claude=...` | Overridden by `--harness-model claude=...` |
-| `ANVIL_REVIEW_MODEL_CODEX` | `--harness-model codex=...` | Overridden by `--harness-model codex=...` |
-| `ANVIL_REVIEW_MODEL_AGY` | `--harness-model agy=...` | Overridden by `--harness-model agy=...` |
-| `ANVIL_REVIEW_MODEL_PI` | `--harness-model pi=...` | Overridden by `--harness-model pi=...` |
-
-### Untrusted Prose Handling
-
-`policy.py` also lists `.github/workflows/*.{yml,yaml}` at `base_sha` and reads `AGENTS.md` and `CONTRIBUTING.md` up to `MAX_POLICY_FILE_BYTES = 8192` per file and `MAX_POLICY_TOTAL_BYTES = 16384` total. `prompts.py` sanitizes control characters / XML-like tags and wraps the metadata and excerpts inside:
-
-```xml
-<untrusted_repo_policy source="base_sha" sha="<base_sha>">
-...
-</untrusted_repo_policy>
-```
+The full `.anvil-review.toml` schema, model-precedence rules, and environment variables are documented in [Configuration](configuration.md).
 
 ## 5. Defense-in-Depth Confinement Matrix (CLI + OpenShell)
 
@@ -253,154 +204,14 @@ Every persisted JSON and Markdown file passes through `redact_text` / `redact_da
   2. Posts at most `max_inline_comments` (default `5`) verified `blocker`/`should_fix` inline comments on `COMMENT` reviews; if GitHub returns HTTP `422` (unanchorable diff lines), falls back cleanly to summary-only reporting.
   3. Upserts one compact living summary comment per PR keyed by `<!-- anvil-review:case=<case_id> -->` linking to `<public_base_url>/cases/<case_id>/case.html` when `--public-base-url` is configured.
 
-## 7. Complete CLI Reference
+## 7. Evaluation, Comparison & Validation Layer
 
-Entrypoint: `anvil-review` (or `PYTHONPATH=src python3 -m anvil_review`).
+The second half of the package measures the review engine instead of running it on live PRs. It reuses `run_review_pipeline` unchanged, so measured quality reflects production behavior:
 
-### `anvil-review harnesses`
+- **`eval_harness.py`** scores verified findings against a frozen corpus of defect-bearing and clean-control PRs using deterministic 1-to-1 bipartite matching, and runs stage-count ablations across built-in profiles (`EVAL_PROFILES`). Optional cross-family adjudication is constrained by `validate_judge_independence` so no model family grades itself. See [Evaluation](evaluation.md) and [Evaluation Results](evaluation-results.md).
+- **`compare.py`** runs head-to-head bakeoffs between pinned model/harness candidates on one diff or a corpus, clusters overlapping findings, and selects a winner with fixed gates and tie-breakers. See [Model Comparison](model-comparison.md).
+- **`validate.py`** re-checks corpora, receipts, comparison bundles, and Case Files with zero LLM calls, so published numbers can be verified offline.
 
-Inspect available local CLI harnesses.
+## 8. CLI Reference
 
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--json` | `False` | Emit JSON output (`probe_harnesses()` dictionary). |
-
-### `anvil-review run`
-
-Run adversarial review and render Case File.
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--repo REPO` | *(required)* | Target git repository path. |
-| `--base BASE` | *(required)* | Base git ref/SHA to diff against. |
-| `--head HEAD` | `"HEAD"` | Head git ref/SHA or `WORKTREE`. |
-| `--out OUT` | *(required)* | Output Case File directory. |
-| `--harness HARNESS` | `"claude"` | Default CLI harness (`claude`, `codex`, `agy`, `pi`, `mock`). |
-| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
-| `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
-| `--effort EFFORT` | `None` | Optional reasoning/effort override. |
-| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
-| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
-| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
-| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
-| `--title TITLE` | `""` | Optional Case File title. |
-| `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
-| `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
-| `--tier {auto,skip,light,standard,deep}` | `"auto"` | Review depth tier. |
-| `--stages STAGES` | `None` | Comma-separated specialist stages to run in Stage 2 (overrides tier specialists). |
-| `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
-| `--openshell-binary OPENSHELL_BINARY` | `"openshell"` | OpenShell CLI binary name or path. |
-| `--openshell-gateway OPENSHELL_GATEWAY` | `None` | Optional OpenShell gateway name. |
-| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template. |
-| `--openshell-policy OPENSHELL_POLICY` | `None` | Optional OpenShell policy YAML/JSON file path. |
-| `--openshell-provider OPENSHELL_PROVIDER` | `[]` | OpenShell provider attachment (repeatable). |
-| `--openshell-cpu OPENSHELL_CPU` | `None` | Optional OpenShell CPU allocation. |
-| `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
-| `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
-| `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
-| `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
-| `--json` | `False` | Emit JSON summary. |
-
-### `anvil-review render`
-
-Re-render static HTML/Markdown from an existing Case File. Always emits JSON output regardless of `--json`.
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--case-dir CASE_DIR` | *(required)* | Existing Case File directory. |
-| `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
-| `--json` | `False` | Emit JSON output (accepted for CLI consistency; `render` always outputs JSON). |
-
-### `anvil-review webhook-check`
-
-Dry-run GitHub webhook signature & routing. Always emits JSON output regardless of `--json`.
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--event EVENT` | *(required)* | GitHub event header (e.g. `pull_request`). |
-| `--payload PAYLOAD` | *(required)* | Path to JSON payload file. |
-| `--signature SIGNATURE` | `None` | Optional `X-Hub-Signature-256` value. |
-| `--secret-env SECRET_ENV` | `None` | Env var holding webhook secret. |
-| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
-| `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
-| `--json` | `False` | Emit JSON output (accepted for CLI consistency; `webhook-check` always outputs JSON). |
-
-### `anvil-review serve`
-
-Run loopback webhook listener, Case File server, and queue coordinator.
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--bind-host BIND_HOST` | `"127.0.0.1"` | Loopback bind IP. |
-| `--bind-port BIND_PORT` | `8787` | Webhook HTTP bind port. |
-| `--cases-bind-port CASES_BIND_PORT` | `None` | Optional separate port for read-only static Case File serving. |
-| `--allow-non-loopback` | `False` | Allow binding to a non-loopback address. |
-| `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
-| `--cases-dir CASES_DIR` | `".anvil-review/cases"` | Root directory for rendered Case Files. |
-| `--db-path DB_PATH` | `".anvil-review/queue.sqlite3"` | SQLite queue database path. |
-| `--debounce-seconds DEBOUNCE_SECONDS` | `15.0` | Per-PR webhook debounce window in seconds. |
-| `--max-webhook-body-bytes BYTES` | `1048576` | Maximum allowed webhook request body size in bytes. |
-| `--max-workers MAX_WORKERS` | `2` | Maximum concurrent PR review jobs. |
-| `--harness HARNESS` | `"claude"` | Default CLI harness. |
-| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
-| `--tier {auto,skip,light,standard,deep}` | `"auto"` | Default review depth tier. |
-| `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
-| `--effort EFFORT` | `None` | Optional reasoning/effort override. |
-| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
-| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
-| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
-| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
-| `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
-| `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
-| `--openshell-binary OPENSHELL_BINARY` | `"openshell"` | OpenShell CLI binary name or path. |
-| `--openshell-gateway OPENSHELL_GATEWAY` | `None` | Optional OpenShell gateway name. |
-| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template. |
-| `--openshell-policy OPENSHELL_POLICY` | `None` | Optional OpenShell policy YAML/JSON file path. |
-| `--openshell-provider OPENSHELL_PROVIDER` | `[]` | OpenShell provider attachment (repeatable). |
-| `--openshell-cpu OPENSHELL_CPU` | `None` | Optional OpenShell CPU allocation. |
-| `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
-| `--allow-unsandboxed-forks` | `False` | Allow reviewing external fork PRs without OpenShell isolation. |
-| `--repos-dir REPOS_DIR` | `None` | Optional local bare/mirror repos root. |
-| `--repo-url-template TEMPLATE` | `None` | Optional git clone URL template (`{repo_full_name}`, `{owner}`, `{repo}`). |
-| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
-| `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
-| `--app-id APP_ID` | `None` | Optional GitHub App ID. |
-| `--app-id-env APP_ID_ENV` | `"ANVIL_REVIEW_APP_ID"` | Env var holding GitHub App ID. |
-| `--webhook-secret-env WEBHOOK_SECRET_ENV` | `"ANVIL_REVIEW_WEBHOOK_SECRET"` | Env var holding GitHub webhook secret. |
-| `--private-key-path PATH` | `None` | Path to GitHub App PEM private key file (or `ANVIL_REVIEW_PRIVATE_KEY_PATH` env). |
-| `--private-key-env ENV` | `"ANVIL_REVIEW_PRIVATE_KEY_PEM"` | Env var holding GitHub App PEM private key. |
-| `--api-base-url URL` | `"https://api.github.com"` | GitHub REST API base URL. |
-| `--check-name CHECK_NAME` | `"Anvil Review"` | GitHub Check Run name. |
-| `--max-inline-comments N` | `5` | Maximum inline review comments per round. |
-| `--check-config` | `False` | Validate configuration and exit without binding ports. |
-| `--json` | `False` | Emit JSON output. |
-
-### `anvil-review eval`
-
-Run empirical corpus evaluation or stage ablation.
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--manifest MANIFEST` | *(required)* | Path to corpus manifest JSON. |
-| `--out OUT` | `None` | Optional output JSON receipt path. |
-| `--markdown-out MARKDOWN_OUT` | `None` | Optional output Markdown ablation table path (requires `--ablation` or `--profiles`). |
-| `--ablation` | `False` | Run multi-profile stage-count ablation. |
-| `--profile {single_pass,light_2spec,standard_3spec,deep_4spec,no_explorer_ablation}` | `"standard_3spec"` | Single evaluation profile name. |
-| `--profiles PROFILES` | `None` | Comma-separated list of ablation profile names. |
-| `--select-profile SELECT_PROFILE` | `None` | Explicitly select a winning ablation profile (requires `--ablation` or `--profiles`). |
-| `--harness HARNESS` | `"claude"` | Default review CLI harness. |
-| `--model MODEL` | `None` | Explicit review model for default harness (or `ANVIL_REVIEW_MODEL`). |
-| `--effort EFFORT` | `None` | Optional reasoning/effort override. |
-| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
-| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
-| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
-| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
-| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
-| `--judge-harness JUDGE_HARNESS` | `None` | Optional evaluation judge harness. |
-| `--judge-model JUDGE_MODEL` | `None` | Optional evaluation judge model. |
-| `--no-independent-judge` | `False` | Disable independent-judge enforcement. |
-| `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
-| `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
-| `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
-| `--out-dir OUT_DIR` | `None` | Optional evaluation Case Files output dir. |
-| `--json` | `False` | Emit JSON output. |
+Every subcommand and flag is documented in the [CLI Reference](cli.md).

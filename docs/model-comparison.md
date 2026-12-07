@@ -1,6 +1,6 @@
 # Model Comparison & Deterministic Validation Suite
 
-`anvil-review` includes a repeatable, scriptable comparison and validation suite (`anvil-review compare` and `anvil-review validate`) so new models, serving endpoints, reasoning efforts, or pipeline profiles can be evaluated consistently without ad-hoc chat loops.
+`anvil-review` includes a repeatable, scriptable comparison and validation suite (`anvil-review compare` and `anvil-review validate`) so new models, serving endpoints, reasoning efforts, or pipeline profiles can be evaluated consistently without ad-hoc chat loops. Every flag is listed in the [CLI Reference](cli.md#anvil-review-compare).
 
 ---
 

@@ -60,7 +60,7 @@ PYTHONPATH=src python3 -m anvil_review eval \
 | `single_pass` | `light` | 0 | no | 100 | 100 | 26 | 41 | 0 (`0/6`) | 32 | 100 | 6 / 0 / 0 / 17 | 21 | 0 |
 | **`no_explorer_ablation`** | `standard` | 3 | no | **96** | 61 | **61** | **74** | **0** (`0/6`) | **130** | **277** | **14 / 8 / 1 / 9** | 84 | 0 |
 
-### `T019` Acceptance Gate Scorecard (`selected_profile = no_explorer_ablation`)
+### v1 Acceptance Gate Scorecard (`selected_profile = no_explorer_ablation`)
 
 | Gate Criterion | Target | Measured | Verdict |
 | --- | --- | --- | --- |
@@ -141,9 +141,12 @@ To maintain full scientific provenance, earlier runs on distinct frozen manifest
 
 ---
 
-## Verification Status
+## Verify These Numbers Yourself
 
-Verified after all edits on the `T019` branch:
-- `PYTHONPATH=src uv run --no-project --with pytest pytest -q` (`253 passed, 1 skipped`)
-- `PYTHONPATH=src uv run --no-project --with pytest --with 'cryptography>=42' pytest -q` (`254 passed`)
-- `PYTHONPATH=src python3 -m anvil_review --help` (exits `0`)
+The receipt can be re-checked offline with zero LLM calls. This confirms the corpus digest, receipt integrity, independent-judge flag, and every acceptance gate:
+
+```bash
+anvil-review validate \
+  --manifest benchmarks/corpus.json \
+  --eval-receipt benchmarks/v1-ablation-receipt.json
+```

@@ -1,0 +1,137 @@
+# Configuration
+
+Anvil Review separates configuration by **who is trusted to set it**:
+
+| Layer | Who controls it | Where it lives | What it controls |
+| --- | --- | --- | --- |
+| Repository policy | Repository maintainers | `.anvil-review.toml`, read **only from the base commit** | Ignored paths, inline comment budget, tier thresholds, suppressions |
+| Operator settings | Whoever runs `anvil-review` | CLI flags and environment variables | Harnesses, models, reasoning effort, sandboxing, server and GitHub App settings |
+
+A pull request can never change how it is reviewed: the policy file is read from `base_sha`, and model or harness selection is never read from any repository file.
+
+---
+
+## Repository Policy (`.anvil-review.toml`)
+
+Place `.anvil-review.toml` at the repository root. Every key is optional.
+
+```toml
+# .anvil-review.toml — read only from the PR's base commit, never from the PR branch.
+
+# Paths excluded from review (high-risk paths are always reviewed regardless).
+ignore_paths = ["docs/**", "**/*.snap", "vendor/**"]
+
+# Maximum inline PR comments per review round (blocker/should_fix only).
+max_inline_comments = 5
+
+# Size thresholds for `--tier auto` routing.
+[tier_thresholds]
+light_max_lines = 150
+light_max_files = 3
+deep_min_lines = 1000
+deep_min_files = 15
+
+# Silence known, accepted findings. Each rule needs at least one matcher.
+[[suppressions]]
+path_glob = "tests/fixtures/**"
+reason = "Fixtures intentionally contain malformed input"
+
+[[suppressions]]
+severity = "nit"
+title_pattern = "(?i)docstring"
+reason = "Docstring style is enforced by the linter"
+```
+
+Invalid values never abort a review: the loader records a `policy_config_invalid_field` warning and falls back to the default for that key.
+
+### Supported Keys
+
+| Key | Type | Default | Constraints & Behavior |
+| --- | --- | --- | --- |
+| `ignore_paths` | `list[str]` | `[]` | Non-empty glob patterns (`*`, `**`). Excluded from `active_files` unless the file is high-risk. |
+| `max_inline_comments` | `int` | `5` | Non-negative integer capping selected inline PR comments per round. |
+| `tier_thresholds.light_max_lines` | `int` | `150` | Non-negative integer; max changed lines (`added + deleted`) for `auto` -> `light`. |
+| `tier_thresholds.light_max_files` | `int` | `3` | Non-negative integer; max `active_files` count for `auto` -> `light`. |
+| `tier_thresholds.deep_min_lines` | `int` | `1000` | Non-negative integer; min changed lines for `auto` -> `deep`. |
+| `tier_thresholds.deep_min_files` | `int` | `15` | Non-negative integer; min `active_files` count for `auto` -> `deep`. |
+| `suppressions` | `list[table]` | `[]` | Array of `[[suppressions]]` tables; invalid entries emit warnings and are skipped. |
+
+Threshold invariant: `light_max_lines <= deep_min_lines` and `light_max_files <= deep_min_files`; violations fall back to defaults with a `policy_config_invalid_field` warning.
+
+Each `[[suppressions]]` table accepts:
+- `path_glob` (`str`, optional)
+- `category` (`str`, optional, case-insensitive exact match)
+- `severity` (`str`, optional, case-insensitive exact match: `blocker`, `should_fix`, `subtract`, or `nit`)
+- `title_pattern` (`str`, optional, valid Python regex matched via `re.search` and guarded by `_is_safe_title_regex` at evaluation)
+- `reason` (`str`, optional, default `""`)
+
+At least one of `path_glob`, `category`, `severity`, or `title_pattern` is required per rule.
+
+Suppressed findings stay in the Case File with `status="suppressed"`; they are never posted inline.
+
+### How the Policy Is Loaded
+
+`src/anvil_review/policy.py` reads `.anvil-review.toml` with `git ls-tree` and `git show <base_sha>:<path>`, skipping symlinks and non-regular blobs. Because the file comes from the base commit, a PR that edits `.anvil-review.toml` only takes effect for reviews of *later* PRs, after it merges.
+
+The same loader also collects context for the reviewers:
+
+- `.github/workflows/*.{yml,yaml}` filenames at `base_sha`.
+- `AGENTS.md` and `CONTRIBUTING.md`, up to `MAX_POLICY_FILE_BYTES = 8192` per file and `MAX_POLICY_TOTAL_BYTES = 16384` total.
+
+This prose is treated as untrusted data, not instructions. `prompts.py` strips control characters and XML-like tags, then wraps it:
+
+```xml
+<untrusted_repo_policy source="base_sha" sha="<base_sha>">
+...
+</untrusted_repo_policy>
+```
+
+---
+
+## Model and Effort Pinning
+
+Model, harness, and reasoning-effort bindings come exclusively from operator CLI flags or operator environment variables—**never** from `.anvil-review.toml` or any repository file—to prevent untrusted branches from downgrading reviewer capability or redirecting inference requests:
+
+- **Precedence per stage `(stage, resolved_harness)`:**
+  1. `--stage-model STAGE=MODEL` (`stage_models[stage]`)
+  2. `--harness-model HARNESS=MODEL` (`harness_models[resolved_harness]` or `ANVIL_REVIEW_MODEL_<HARNESS>`)
+  3. `--model MODEL` (or `ANVIL_REVIEW_MODEL`) **only** when `resolved_harness == --harness` (the default model never leaks across mixed harnesses selected via `--stage-harness`).
+- **Effort precedence:** `--stage-effort STAGE=EFFORT` -> `--effort EFFORT` -> harness default.
+- **Fail-closed default:** Non-`mock` stages (`explorer`, Stage 2 specialists, Stage 3 `verifier_judge`) reject execution with exit code `2` if no explicit model resolves, unless `--allow-default-model` is explicitly set (`skip` tiers require zero LLM calls and do not trigger the check).
+- **Asymmetric allocation & verification independence:** Consistent with two-stage verification systems (ByteDance BitsAI-CR, Anthropic Code Review, SWR-Bench), operators can pin high-recall models/efforts on Stage 2 specialists and a strong adversarial model (or different vendor harness via `--stage-harness verifier_judge=... --harness-model ...`) on Stage 3 `verifier_judge`, while capturing runtime-reported `resolved_model` telemetry in `round.json` and Case File HTML/Markdown tables.
+- **Input hygiene:** Model and effort tokens reject empty strings, leading `-` (CLI flag injection), whitespace, and control characters.
+
+| Operator Env Variable | Fallback Target | Precedence |
+| --- | --- | --- |
+| `ANVIL_REVIEW_MODEL` | Default `--model` | Overridden by `--model` |
+| `ANVIL_REVIEW_MODEL_CLAUDE` | `--harness-model claude=...` | Overridden by `--harness-model claude=...` |
+| `ANVIL_REVIEW_MODEL_CODEX` | `--harness-model codex=...` | Overridden by `--harness-model codex=...` |
+| `ANVIL_REVIEW_MODEL_AGY` | `--harness-model agy=...` | Overridden by `--harness-model agy=...` |
+| `ANVIL_REVIEW_MODEL_PI` | `--harness-model pi=...` | Overridden by `--harness-model pi=...` |
+
+### Example: Cross-Vendor Judge
+
+Run specialists on one vendor and the Stage 3 judge on another, so no model family verifies its own hypotheses:
+
+```bash
+anvil-review run \
+  --repo . --base origin/main --out ./case-out \
+  --harness claude --model claude-opus-5-5 --effort medium \
+  --stage-harness verifier_judge=codex \
+  --harness-model codex=gpt-6-astra
+```
+
+---
+
+## Environment Variables
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `ANVIL_REVIEW_MODEL` | `run`, `serve`, `eval` | Default model for `--harness` (overridden by `--model`). |
+| `ANVIL_REVIEW_MODEL_<HARNESS>` | `run`, `serve`, `eval` | Per-harness model pin (overridden by `--harness-model`). |
+| `ANVIL_REVIEW_WEBHOOK_SECRET` | `serve`, `webhook-check` | GitHub webhook HMAC secret (name configurable with `--webhook-secret-env` / `--secret-env`). |
+| `ANVIL_REVIEW_APP_ID` | `serve` | GitHub App ID. |
+| `ANVIL_REVIEW_PRIVATE_KEY_PATH` | `serve` | Path to the GitHub App PEM private key (preferred). |
+| `ANVIL_REVIEW_PRIVATE_KEY_PEM` | `serve` | GitHub App PEM private key contents (fallback). |
+
+See [GitHub App deployment](github-app.md#3-secrets--credential-loading) for secret-handling rules. Harness subprocesses receive an allowlisted environment (`build_sanitized_env`), so unrelated tokens in your shell are not forwarded to coding-agent CLIs.

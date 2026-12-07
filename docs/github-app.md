@@ -8,11 +8,13 @@ This runbook covers deploying `anvil-review serve` behind **Cloudflare Tunnel** 
 
 ## 1. Installation
 
-The core `anvil-review` package is 100% stdlib-only Python (`>=3.12`). GitHub App `RS256` JWT signing (`cryptography>=42`) is isolated behind the optional `[github]` extra:
+The core `anvil-review` package is 100% stdlib-only Python (`>=3.12`). GitHub App `RS256` JWT signing (`cryptography>=42`) is isolated behind the optional `[github]` extra, which `serve` needs to publish to GitHub:
 
 ```bash
-pip install "anvil-review[github]"
+pip install "anvil-review[github] @ git+https://github.com/fakoli/anvil-review.git"
 ```
+
+The host also needs `git`, at least one authenticated coding-agent CLI (`claude`, `codex`, `agy`, or `pi`), and, for fork isolation, the `openshell` CLI. See the [README](../README.md#installation) for details.
 
 Verify the CLI entrypoint and inspect available local harnesses:
 
@@ -240,9 +242,9 @@ network_policies:
 
 Attach your configured inference credential provider via `--openshell-provider <provider-name>` rather than opening broad outbound network access or passing raw API keys into sandbox environment variables.
 
----
+### Model Pinning
 
-- `--stage-harness STAGE=HARNESS`, `--harness-model HARNESS=MODEL`, `--stage-model STAGE=MODEL`, and `--stage-effort STAGE=EFFORT` (plus operator environment fallbacks `ANVIL_REVIEW_MODEL` and `ANVIL_REVIEW_MODEL_{CLAUDE,CODEX,AGY,PI}`) keep model/effort allocation strictly operator-owned. Non-`mock` `serve` startups fail closed with exit code `2` unless an explicit model is configured for every active harness/stage or `--allow-default-model` is passed.
+`--stage-harness STAGE=HARNESS`, `--harness-model HARNESS=MODEL`, `--stage-model STAGE=MODEL`, and `--stage-effort STAGE=EFFORT` (plus operator environment fallbacks `ANVIL_REVIEW_MODEL` and `ANVIL_REVIEW_MODEL_{CLAUDE,CODEX,AGY,PI}`) keep model/effort allocation strictly operator-owned. Non-`mock` `serve` startups fail closed with exit code `2` unless an explicit model is configured for every active harness/stage or `--allow-default-model` is passed. See [Configuration](configuration.md#model-and-effort-pinning).
 
 ---
 

@@ -1,0 +1,291 @@
+# CLI Reference
+
+This is the canonical reference for every `anvil-review` subcommand and flag. For task-oriented walkthroughs, see the [README quick start](../README.md#quick-start), [Model Comparison](model-comparison.md), [Evaluation](evaluation.md), and [GitHub App deployment](github-app.md) guides.
+
+Entrypoint: `anvil-review` (installed console script) or `PYTHONPATH=src python3 -m anvil_review` from a source checkout.
+
+| Subcommand | Purpose |
+| --- | --- |
+| [`harnesses`](#anvil-review-harnesses) | Probe installed coding-agent CLIs (`claude`, `codex`, `agy`, `pi`, `mock`): versions, JSON-schema support, and confinement modes. |
+| [`run`](#anvil-review-run) | Run one tiered adversarial review round against a git diff and render a Case File. |
+| [`render`](#anvil-review-render) | Re-render static HTML/Markdown from an existing Case File. |
+| [`webhook-check`](#anvil-review-webhook-check) | Dry-run GitHub webhook signature verification and event routing against a saved payload. |
+| [`serve`](#anvil-review-serve) | Run the loopback webhook listener, Case File server, review queue, and GitHub publisher. |
+| [`eval`](#anvil-review-eval) | Score review quality against a frozen PR corpus, or run a stage-count ablation. |
+| [`compare`](#anvil-review-compare) | Run a head-to-head bakeoff between pinned model/harness candidates on one diff or a corpus. |
+| [`validate`](#anvil-review-validate) | Run zero-LLM deterministic checks on corpora, receipts, comparisons, and Case Files. |
+
+## Exit Codes
+
+All subcommands share one exit-code contract:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `1` | Execution or gate failure: a failed review round, a failed webhook check, an eval receipt with `status == "failed"`, a failed `compare --strict` gate, a failed `validate` check, or a runtime error (git, sandbox, harness, GitHub API). |
+| `2` | Invalid arguments or configuration, including a missing explicit model pin (see [Model pinning](configuration.md#model-and-effort-pinning)). |
+
+Errors are printed to stderr as a redacted JSON envelope: `{"ok": false, "error": "..."}`.
+
+## Repeatable `KEY=VALUE` Flags
+
+Flags such as `--stage-harness`, `--harness-model`, `--stage-model`, and `--stage-effort` take `KEY=VALUE` pairs and may be passed more than once:
+
+```bash
+anvil-review run ... \
+  --harness claude --model claude-opus-5-5 \
+  --stage-harness verifier_judge=codex \
+  --harness-model codex=gpt-6-astra \
+  --stage-effort verifier_judge=high
+```
+
+Stage names are `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), and `verifier_judge`. See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
+
+---
+
+### `anvil-review harnesses`
+
+Inspect available local CLI harnesses.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--json` | `False` | Emit JSON output (`probe_harnesses()` dictionary). |
+
+### `anvil-review run`
+
+Run adversarial review and render Case File.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo REPO` | *(required)* | Target git repository path. |
+| `--base BASE` | *(required)* | Base git ref/SHA to diff against. |
+| `--head HEAD` | `"HEAD"` | Head git ref/SHA or `WORKTREE`. |
+| `--out OUT` | *(required)* | Output Case File directory. |
+| `--harness HARNESS` | `"claude"` | Default CLI harness (`claude`, `codex`, `agy`, `pi`, `mock`). |
+| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
+| `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
+| `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
+| `--title TITLE` | `""` | Optional Case File title. |
+| `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
+| `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
+| `--tier {auto,skip,light,standard,deep}` | `"auto"` | Review depth tier. |
+| `--stages STAGES` | `None` | Comma-separated specialist stages to run in Stage 2 (overrides tier specialists). |
+| `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
+| `--openshell-binary OPENSHELL_BINARY` | `"openshell"` | OpenShell CLI binary name or path. |
+| `--openshell-gateway OPENSHELL_GATEWAY` | `None` | Optional OpenShell gateway name. |
+| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template. |
+| `--openshell-policy OPENSHELL_POLICY` | `None` | Optional OpenShell policy YAML/JSON file path. |
+| `--openshell-provider OPENSHELL_PROVIDER` | `[]` | OpenShell provider attachment (repeatable). |
+| `--openshell-cpu OPENSHELL_CPU` | `None` | Optional OpenShell CPU allocation. |
+| `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
+| `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
+| `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
+| `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
+| `--json` | `False` | Emit JSON summary. |
+
+### `anvil-review render`
+
+Re-render static HTML/Markdown from an existing Case File. Always emits JSON output regardless of `--json`.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--case-dir CASE_DIR` | *(required)* | Existing Case File directory. |
+| `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
+| `--json` | `False` | Emit JSON output (accepted for CLI consistency; `render` always outputs JSON). |
+
+### `anvil-review webhook-check`
+
+Dry-run GitHub webhook signature & routing. Always emits JSON output regardless of `--json`.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--event EVENT` | *(required)* | GitHub event header (e.g. `pull_request`). |
+| `--payload PAYLOAD` | *(required)* | Path to JSON payload file. |
+| `--signature SIGNATURE` | `None` | Optional `X-Hub-Signature-256` value. |
+| `--secret-env SECRET_ENV` | `None` | Env var holding webhook secret. |
+| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
+| `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
+| `--json` | `False` | Emit JSON output (accepted for CLI consistency; `webhook-check` always outputs JSON). |
+
+### `anvil-review serve`
+
+Run loopback webhook listener, Case File server, and queue coordinator.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--bind-host BIND_HOST` | `"127.0.0.1"` | Loopback bind IP. |
+| `--bind-port BIND_PORT` | `8787` | Webhook HTTP bind port. |
+| `--cases-bind-port CASES_BIND_PORT` | `None` | Optional separate port for read-only static Case File serving. |
+| `--allow-non-loopback` | `False` | Allow binding to a non-loopback address. |
+| `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
+| `--cases-dir CASES_DIR` | `".anvil-review/cases"` | Root directory for rendered Case Files. |
+| `--db-path DB_PATH` | `".anvil-review/queue.sqlite3"` | SQLite queue database path. |
+| `--debounce-seconds DEBOUNCE_SECONDS` | `15.0` | Per-PR webhook debounce window in seconds. |
+| `--max-webhook-body-bytes BYTES` | `1048576` | Maximum allowed webhook request body size in bytes. |
+| `--max-workers MAX_WORKERS` | `2` | Maximum concurrent PR review jobs. |
+| `--harness HARNESS` | `"claude"` | Default CLI harness. |
+| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
+| `--tier {auto,skip,light,standard,deep}` | `"auto"` | Default review depth tier. |
+| `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
+| `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
+| `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
+| `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
+| `--openshell-binary OPENSHELL_BINARY` | `"openshell"` | OpenShell CLI binary name or path. |
+| `--openshell-gateway OPENSHELL_GATEWAY` | `None` | Optional OpenShell gateway name. |
+| `--openshell-template OPENSHELL_TEMPLATE` | `None` | Optional OpenShell sandbox template. |
+| `--openshell-policy OPENSHELL_POLICY` | `None` | Optional OpenShell policy YAML/JSON file path. |
+| `--openshell-provider OPENSHELL_PROVIDER` | `[]` | OpenShell provider attachment (repeatable). |
+| `--openshell-cpu OPENSHELL_CPU` | `None` | Optional OpenShell CPU allocation. |
+| `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
+| `--allow-unsandboxed-forks` | `False` | Allow reviewing external fork PRs without OpenShell isolation. |
+| `--repos-dir REPOS_DIR` | `None` | Optional local bare/mirror repos root. |
+| `--repo-url-template TEMPLATE` | `None` | Optional git clone URL template (`{repo_full_name}`, `{owner}`, `{repo}`). |
+| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
+| `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
+| `--app-id APP_ID` | `None` | Optional GitHub App ID. |
+| `--app-id-env APP_ID_ENV` | `"ANVIL_REVIEW_APP_ID"` | Env var holding GitHub App ID. |
+| `--webhook-secret-env WEBHOOK_SECRET_ENV` | `"ANVIL_REVIEW_WEBHOOK_SECRET"` | Env var holding GitHub webhook secret. |
+| `--private-key-path PATH` | `None` | Path to GitHub App PEM private key file (or `ANVIL_REVIEW_PRIVATE_KEY_PATH` env). |
+| `--private-key-env ENV` | `"ANVIL_REVIEW_PRIVATE_KEY_PEM"` | Env var holding GitHub App PEM private key. |
+| `--api-base-url URL` | `"https://api.github.com"` | GitHub REST API base URL. |
+| `--check-name CHECK_NAME` | `"Anvil Review"` | GitHub Check Run name. |
+| `--max-inline-comments N` | `5` | Maximum inline review comments per round. |
+| `--check-config` | `False` | Validate configuration and exit without binding ports. |
+| `--json` | `False` | Emit JSON output. |
+
+### `anvil-review eval`
+
+Run empirical corpus evaluation or stage ablation. See the [Evaluation guide](evaluation.md) for corpus format, metrics, and receipt structure.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--manifest MANIFEST` | *(required)* | Path to corpus manifest JSON. |
+| `--out OUT` | `None` | Optional output JSON receipt path. |
+| `--markdown-out MARKDOWN_OUT` | `None` | Optional output Markdown ablation table path (requires `--ablation` or `--profiles`). |
+| `--ablation` | `False` | Run multi-profile stage-count ablation across all built-in profiles. |
+| `--profile {single_pass,light_2spec,standard_3spec,deep_4spec,no_explorer_ablation}` | `"standard_3spec"` | Single evaluation profile name. |
+| `--profiles PROFILES` | `None` | Comma-separated list of ablation profile names (implies ablation mode). |
+| `--select-profile SELECT_PROFILE` | `None` | Explicitly select a winning ablation profile (requires `--ablation` or `--profiles`). |
+| `--harness HARNESS` | `"claude"` | Default review CLI harness. |
+| `--model MODEL` | `None` | Explicit review model for default harness (or `ANVIL_REVIEW_MODEL`). |
+| `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
+| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
+| `--judge-harness JUDGE_HARNESS` | `None` | Optional evaluation judge harness. |
+| `--judge-model JUDGE_MODEL` | `None` | Optional evaluation judge model (requires `--judge-harness`). |
+| `--judge-effort JUDGE_EFFORT` | `None` | Optional evaluation judge reasoning/effort level. |
+| `--adjudicate-unmatched` | `False` | Use an independent cross-family judge to adjudicate unmatched `blocker`/`should_fix` findings on defect PRs. Clean controls are never adjudicated. |
+| `--no-independent-judge` | `False` | Disable independent-judge enforcement (recorded as `"independent_judge": false` in the receipt; debugging only). |
+| `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
+| `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
+| `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
+| `--out-dir OUT_DIR` | `None` | Optional directory to retain per-profile/per-case Case Files. |
+| `--json` | `False` | Emit full receipt JSON to stdout. |
+
+### `anvil-review compare`
+
+Run a side-by-side bakeoff on either a single PR diff (`--repo` + `--base`) or a frozen corpus (`--manifest`). Writes `comparison.json`, `comparison.md`, `comparison.html`, and one Case File per candidate. See [Model Comparison](model-comparison.md) for workflows and promotion rules.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo REPO` | `None` | Target git repository for single-diff comparison. |
+| `--base BASE` | `None` | Base git ref/SHA (required with `--repo`). |
+| `--head HEAD` | `"HEAD"` | Head git ref/SHA or `WORKTREE` (with `--repo`). |
+| `--manifest MANIFEST` | `None` | Frozen corpus manifest JSON for corpus comparison. |
+| `--matrix MATRIX` | `None` | TOML/JSON candidate matrix (see [`benchmarks/model-matrix.example.toml`](../benchmarks/model-matrix.example.toml)). |
+| `--candidate SPEC` | `[]` | Repeatable candidate spec: `name=...,harness=...,model=...,effort=...,max_workers=...,timeout=...`. |
+| `--baseline BASELINE` | `None` | Candidate name to compute deltas against. |
+| `--baseline-receipt PATH` | `None` | Measured eval receipt to load as a frozen baseline instead of re-running it (`--manifest` mode only; corpus digests must match). |
+| `--baseline-profile PROFILE` | `None` | Profile name inside `--baseline-receipt`. |
+| `--title TITLE` | `""` | Comparison report title. |
+| `--out-dir OUT_DIR` | `None` | Output directory for candidate Case Files and `comparison.{json,md,html}`. |
+| `--out OUT` | `None` | Optional comparison receipt JSON path. |
+| `--markdown-out PATH` | `None` | Optional Markdown report path. |
+| `--html-out PATH` | `None` | Optional HTML report path. |
+| `--line-tolerance N` | `5` (diff) / `3` (corpus) | Line distance tolerance for matching findings. |
+| `--adjudicate`, `--adjudicate-unmatched` | `False` | Run cross-family judge adjudication. |
+| `--judge-harness HARNESS` | `None` | Cross-family judge CLI harness. |
+| `--judge-model MODEL` | `None` | Cross-family judge model. |
+| `--judge-effort EFFORT` | `None` | Cross-family judge reasoning/effort. |
+| `--allow-default-model` | `False` | Allow unpinned candidates to use CLI default models. |
+| `--no-independent-judge` | `False` | Disable independent-judge enforcement. |
+| `--no-language-hints` | `False` | Disable language hint overlays (diff mode). |
+| `--min-precision N` | `75` | Corpus gate: minimum precision %. |
+| `--min-recall N` | `50` | Corpus gate: minimum recall %. |
+| `--max-clean-fpr N` | `10` | Corpus gate: maximum clean-PR false-positive rate %. |
+| `--max-p50-latency N` | `360` | Corpus gate: maximum p50 latency in seconds. |
+| `--max-failed-cases N` | `0` | Corpus gate: maximum failed cases. |
+| `--allow-degraded` | `False` | Do not fail the comparison gate on degraded runs. |
+| `--strict` | `False` | Exit `1` if the comparison gate does not pass. |
+| `--json` | `False` | Emit JSON output. |
+
+### `anvil-review validate`
+
+Zero-LLM deterministic validation. Pass one or more targets; exits `0` only when every check passes.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--manifest MANIFEST` | `None` | Corpus manifest JSON to validate. |
+| `--eval-receipt PATH` | `None` | Evaluation/ablation receipt JSON to validate. |
+| `--comparison-receipt PATH` | `None` | Model comparison receipt JSON to validate. |
+| `--case-dir CASE_DIR` | `None` | Rendered Case File directory to validate. |
+| `--check-repos` | `False` | Resolve local corpus refs and verify zero `fix_sha` leakage. |
+| `--profile PROFILE` | `None` | Specific ablation profile to validate in an eval receipt. |
+| `--candidate CANDIDATE` | `None` | Specific candidate to validate in a comparison receipt. |
+| `--min-defect-prs N` | `15` | Minimum defect PRs in the corpus manifest. |
+| `--min-clean-prs N` | `5` | Minimum clean-control PRs in the corpus manifest. |
+| `--min-precision N` | `75` | Minimum precision % gate. |
+| `--min-recall N` | `50` | Minimum recall % gate. |
+| `--max-clean-fpr N` | `10` | Maximum clean-PR false-positive rate % gate. |
+| `--max-p50-latency N` | `360` | Maximum p50 latency (seconds) gate. |
+| `--max-failed-cases N` | `0` | Maximum failed cases in an eval receipt. |
+| `--max-adjudication-errors N` | `0` | Maximum adjudication errors in an eval receipt. |
+| `--allow-simulated` | `False` | Allow mock/simulated eval receipts. |
+| `--allow-non-independent` | `False` | Allow receipts recorded without independent judging. |
+| `--allow-degraded` | `False` | Allow degraded rounds in Case Files and comparisons. |
+| `--require-winner` | `False` | Require a selected winner in a corpus comparison. |
+| `--skip-redaction-check` | `False` | Skip the secret-redaction scan on Case Files. |
+| `--out OUT` | `None` | Optional output validation report JSON path. |
+| `--json` | `False` | Emit JSON output. |
+
+---
+
+## Examples
+
+```bash
+# Re-render a Case File with public links (for example after moving it behind a web server)
+anvil-review render --case-dir ./case-out --public-base-url https://reviews.example.test
+
+# Dry-run webhook signature verification and routing for a saved payload
+anvil-review webhook-check \
+  --event pull_request \
+  --payload event.json \
+  --secret-env ANVIL_REVIEW_WEBHOOK_SECRET
+
+# Validate GitHub App server configuration without binding ports or writing files
+ANVIL_REVIEW_WEBHOOK_SECRET=replace-me \
+  anvil-review serve --check-config --db-path :memory: --harness mock --json
+
+# Run a review inside a disposable NVIDIA OpenShell sandbox
+anvil-review run \
+  --repo /path/to/repo --base origin/main --head HEAD \
+  --harness codex --model gpt-6-astra \
+  --sandbox-backend openshell \
+  --out ./case-out
+
+# Re-verify the committed benchmark receipt offline (zero LLM calls)
+anvil-review validate \
+  --manifest benchmarks/corpus.json \
+  --eval-receipt benchmarks/v1-ablation-receipt.json
+```
