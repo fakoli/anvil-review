@@ -130,7 +130,7 @@ Stage 4 (`src/anvil_review/verify.py`) is a zero-LLM deterministic gate consisti
    - For `side == "RIGHT"`, inspects the blob at `head_sha` (or safely resolves regular non-symlink files inside `repo_path` for `WORKTREE`).
    - For `side == "LEFT"`, inspects `merge_base_sha or base_sha` (resolving `old_path` for `R`/`C` renames/copies).
    - Drops findings pointing to missing paths (`missing_path_at_head` / `missing_path_at_base`), symlinks/non-regular entries (`non_regular_file`), binary files (`binary_file`), empty files (`empty_file`), or out-of-bounds lines (`line_end > blob.line_count` -> `line_out_of_bounds`).
-4. **Diff-hunk inline grounding (`_is_inline_eligible`):**
+4. **Diff-hunk inline grounding (`_is_inline_eligible_span` via `_check_claim_repo_grounding`):**
    - Checks whether `[line_start, line_end]` falls inside parsed unified diff hunks (`right_lines` / `left_lines` or commentable line sets) to set `finding.inline_eligible`. Findings on existing repository lines outside diff hunks remain verified case findings with `inline_eligible = False`.
 5. **Shift-resilient fingerprinting & deduplication (`compute_finding_fingerprint`, `compute_dropped_fingerprint`, `_deduplicate_findings`):**
    - Computes `SHA-256[:32]` over `(norm_path, side, norm_category, norm_title, norm_evidence)` with line-number references normalized out, and `compute_dropped_fingerprint` (`SHA-256[:32]` over normalized `(path, title)`) for every `DroppedFinding`.

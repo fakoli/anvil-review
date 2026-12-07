@@ -1422,7 +1422,7 @@ def run_review_pipeline(
                                 stage3_prefilter_summary = prefilter_report
                             has_dropped_actionable = any(
                                 d.severity in {"blocker", "should_fix"}
-                                and d.reason != "near_duplicate"
+                                and not d.reason.startswith("near_duplicate")
                                 for d in prefilter_report.dropped_claims
                             )
                             clean_pr_fast_path = (
