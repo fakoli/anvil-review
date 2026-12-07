@@ -80,6 +80,54 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (repo_full_name, pr_number)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS pr_index (
+        repo_full_name TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        title TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repo_full_name, pr_number)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pr_index_repo_state
+        ON pr_index (repo_full_name, state)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pr_files (
+        repo_full_name TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY (repo_full_name, pr_number, path)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pr_files_repo_path
+        ON pr_files (repo_full_name, path)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS issue_index (
+        repo_full_name TEXT NOT NULL,
+        item_number INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repo_full_name, kind, item_number)
+    )
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING fts5(
+        repo_full_name UNINDEXED,
+        kind UNINDEXED,
+        item_number UNINDEXED,
+        title,
+        summary
+    )
+    """,
 )
 
 

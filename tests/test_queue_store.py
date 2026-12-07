@@ -625,3 +625,69 @@ def test_fail_interrupted_jobs_transitions_only_running_and_allows_redelivery(
         assert redelivery.job_id != r1.job_id
         assert redelivery.status == "queued"
         assert sup_redeliv == []
+
+
+def test_repo_index_tables_initialized_and_migrated_on_legacy_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v22.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE webhook_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                event_name TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            );
+            CREATE TABLE review_jobs (
+                job_id TEXT PRIMARY KEY,
+                repo_full_name TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL,
+                base_ref TEXT NOT NULL,
+                action_reason TEXT NOT NULL,
+                requester TEXT,
+                is_fork INTEGER NOT NULL DEFAULT 0,
+                tier_override TEXT,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                debounce_until REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                error TEXT,
+                check_run_id INTEGER,
+                cleanup_pending INTEGER NOT NULL DEFAULT 0,
+                cleanup_attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE pr_state (
+                repo_full_name TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                case_id TEXT NOT NULL,
+                living_comment_id INTEGER,
+                last_head_sha TEXT,
+                PRIMARY KEY (repo_full_name, pr_number)
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with QueueStore(db_path) as store:
+        tables = {
+            row[0]
+            for row in store._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table';"
+            ).fetchall()
+        }
+        assert {"pr_index", "pr_files", "issue_index", "issue_fts"}.issubset(tables)
+        # Verify FTS5 virtual table is operational after migration
+        with store._write_tx() as tx:
+            tx.execute(
+                "INSERT INTO issue_fts (repo_full_name, kind, item_number, title, summary) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("org/repo", "issue", 1, "Auth token check", "Migrated FTS5 works"),
+            )
+        hits = store._conn.execute(
+            'SELECT item_number FROM issue_fts WHERE issue_fts MATCH \'"Migrated"\''
+        ).fetchall()
+        assert [int(r[0]) for r in hits] == [1]

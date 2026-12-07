@@ -73,7 +73,9 @@ from .prompts import (
     infer_language_hints,
     serialize_json_schema,
 )
+from .redact import redact_text
 from .render import render_case_bundle
+from .repo_index import build_repo_activity_summary, sanitize_and_bound_repo_activity
 from .sandbox import (
     OpenShellExecutor,
     SandboxConfig,
@@ -1796,6 +1798,7 @@ def run_review_pipeline(
     strict_specialists: bool = False,
     host_dir: str | Path | None = None,
     trust: str = "trusted",
+    repo_activity: str | None = None,
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
     normalized_tier = tier.strip().lower()
@@ -1959,6 +1962,29 @@ def run_review_pipeline(
             notes.append(f"Stage 0 context pack failed; degraded to empty ({type(exc).__name__})")
         finally:
             context_pack_s = round(time.monotonic() - t_ctx, 3)
+
+    effective_repo_activity: str | None = None
+    if resolved_tier != "skip" and not _is_cancelled(cancel_event):
+        if repo_activity is not None:
+            normalized_activity = sanitize_and_bound_repo_activity(repo_activity)
+            effective_repo_activity = normalized_activity or None
+        else:
+            try:
+                computed_activity = build_repo_activity_summary(
+                    repo_index=None,
+                    repo_full_name=None,
+                    active_files=active_files,
+                    repo_path=repo_path,
+                    base_sha=diff_ctx.base_sha,
+                )
+            except Exception as exc:
+                notes.append(
+                    f"Stage 0 repo activity collection failed; degraded to empty ({type(exc).__name__})"
+                )
+                computed_activity = ""
+            effective_repo_activity = computed_activity or None
+    if effective_repo_activity:
+        diff_summary["repo_activity"] = redact_text(effective_repo_activity)
 
     stage_artifacts: dict[str, StageArtifact] = {}
     used_harnesses: dict[str, str] = {}
@@ -2183,6 +2209,11 @@ def run_review_pipeline(
                 ),
                 prefilter_summary=prefilter_summary,
                 clean_pr_fast_path=clean_pr_fast_path,
+                repo_activity=(
+                    effective_repo_activity
+                    if stage in {"charter_gate", "explorer"}
+                    else None
+                ),
             )
             eff_schema: dict[str, Any] | None = schema
             # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.

@@ -1013,3 +1013,94 @@ def collect_diff_context(
         truncated_files=truncated_files,
         delta_mode=delta_mode,
     )
+
+
+def collect_changed_file_paths(
+    repo: str | Path,
+    base: str,
+    head: str = "HEAD",
+) -> tuple[str, list[str]]:
+    """Return ``(base_sha, changed_files)`` for ``merge_base(base, head)..head``."""
+    _validate_git_ref(base, allow_worktree=False)
+    _validate_git_ref(head, allow_worktree=True)
+    repo_path = Path(repo).resolve()
+    base_sha = resolve_ref(repo_path, base, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
+    if head == "WORKTREE":
+        merge_base_sha = _compute_merge_base(
+            repo_path, base_sha, "HEAD", timeout_s=_DEFAULT_GIT_TIMEOUT_S
+        )
+        diff_args = [merge_base_sha]
+    else:
+        head_sha = resolve_ref(repo_path, head, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
+        merge_base_sha = _compute_merge_base(
+            repo_path, base_sha, head_sha, timeout_s=_DEFAULT_GIT_TIMEOUT_S
+        )
+        diff_args = [f"{merge_base_sha}..{head_sha}"]
+
+    names_proc = _git_run(
+        repo_path,
+        ["--literal-pathspecs", "diff", "--name-only", "-M", "-z", "--end-of-options", *diff_args, "--"],
+        timeout_s=_DEFAULT_GIT_TIMEOUT_S,
+    )
+    if names_proc.returncode == 0:
+        changed_files = [item for item in names_proc.stdout.split("\0") if item]
+    else:
+        names_raw = _git(
+            repo_path,
+            ["--literal-pathspecs", "diff", "--name-only", "-M", "--end-of-options", *diff_args, "--"],
+            timeout_s=_DEFAULT_GIT_TIMEOUT_S,
+        )
+        changed_files = [line for line in names_raw.splitlines() if line.strip()]
+    return base_sha, changed_files
+
+
+def collect_touched_file_commits(
+    repo: str | Path,
+    base_sha: str,
+    active_files: Sequence[str],
+    *,
+    max_commits: int = 5,
+) -> list[str]:
+    """Return up to ``max_commits`` ``--oneline`` commits at ``base_sha`` touching ``active_files``.
+
+    Validates ``base_sha`` and filters ``active_files`` with :func:`is_safe_repo_relpath`.
+    Returns ``[]`` gracefully when no safe paths remain, no matching commits exist, or
+    ``repo`` / ``base_sha`` is not in a valid git state.
+    """
+    _validate_git_ref(base_sha, allow_worktree=False)
+    if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits <= 0:
+        return []
+
+    safe_files = list(
+        dict.fromkeys(p for p in active_files if isinstance(p, str) and is_safe_repo_relpath(p))
+    )
+    if not safe_files:
+        return []
+
+    repo_path = Path(repo).resolve()
+    if not repo_path.is_dir():
+        return []
+
+    try:
+        proc = _git_run(
+            repo_path,
+            [
+                "--literal-pathspecs",
+                "log",
+                "-n",
+                str(max_commits),
+                "--oneline",
+                "--no-decorate",
+                "--end-of-options",
+                base_sha,
+                "--",
+                *safe_files,
+            ],
+            timeout_s=_DEFAULT_GIT_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]

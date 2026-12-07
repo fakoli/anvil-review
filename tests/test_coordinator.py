@@ -1883,3 +1883,141 @@ def test_coordinator_recover_interrupted_resilience_and_no_requeue(
             coord.stop(cancel_in_flight=True)
     finally:
         store.close()
+
+
+def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "demo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "test@example.test")
+    _git(repo_dir, "config", "user.name", "Test User")
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "initial app commit")
+
+    _git(repo_dir, "checkout", "-b", "feat/pr-10")
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "pr 10 change")
+    pr10_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+    _git(repo_dir, "checkout", "main")
+    _git(repo_dir, "checkout", "-b", "feat/pr-11")
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 2\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "pr 11 change")
+    pr11_sha = _git(repo_dir, "rev-parse", "HEAD")
+    _git(repo_dir, "checkout", "main")
+
+    seen_prompts: list[tuple[str, str]] = []
+    judge_json = (
+        '{"schema_version":"1.0","recommendation":"Approve","summary_markdown":"Looks good.",'
+        '"findings":[],"dropped_findings":[]}'
+    )
+
+    def _responder(sys_prompt: str, prompt: str) -> str:
+        seen_prompts.append((sys_prompt, prompt))
+        if "Verification Judge" in sys_prompt:
+            return judge_json
+        if "Codebase Explorer" in sys_prompt:
+            return "1. `app.py:1` reviewed.\n"
+        return (
+            "No issues found.\n\n"
+            "CANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+        )
+
+    harness = MockHarness(responder=_responder)
+
+    def _runner(**kwargs: Any) -> dict[str, object]:
+        kwargs["harness_instances"] = {"claude": harness, "mock": harness}
+        return run_review_pipeline(**kwargs)
+
+    store = QueueStore(tmp_path / "queue.db")
+    try:
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="mock",
+                tier="deep",
+            ),
+            review_runner=_runner,
+        )
+
+        # Run PR #10 first; passively indexes PR #10 and app.py.
+        coord.enqueue_pr_event(
+            "org/demo",
+            10,
+            pr10_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 10 auth fix", "state": "open"}},
+        )
+        res10 = coord.run_once()
+        assert res10 is not None and res10["status"] == "completed"
+        row10 = store._conn.execute(
+            "SELECT state, title, head_sha FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 10),
+        ).fetchone()
+        assert row10 is not None and tuple(row10) == ("open", "PR 10 auth fix", pr10_sha)
+        files10 = [
+            r[0]
+            for r in store._conn.execute(
+                "SELECT path FROM pr_files WHERE repo_full_name = ? AND pr_number = ?",
+                ("org/demo", 10),
+            ).fetchall()
+        ]
+        assert files10 == ["app.py"]
+
+        # Run PR #11 touching app.py -> sees open PR #10 overlap in explorer & Case File metadata only.
+        seen_prompts.clear()
+        coord.enqueue_pr_event(
+            "org/demo",
+            11,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 11 add offset", "state": "open"}},
+        )
+        res11 = coord.run_once()
+        assert res11 is not None and res11["status"] == "completed"
+        pipe_res11 = res11["result"]
+        activity_meta = pipe_res11["diff_summary"].get("repo_activity", "")
+        assert "Open PR #10 modifies overlapping files [app.py] (merge-order coordination hazard)." in activity_meta
+        assert "initial app commit" in activity_meta
+
+        explorer_prompts = [p for s, p in seen_prompts if "Codebase Explorer" in s]
+        blind_prompts = [
+            p for s, p in seen_prompts if "Codebase Explorer" not in s
+        ]
+        assert len(explorer_prompts) == 1
+        assert "<untrusted_repo_activity>" in explorer_prompts[0]
+        assert "Open PR #10 modifies overlapping files [app.py]" in explorer_prompts[0]
+        assert len(blind_prompts) >= 4  # 4 deep specialists + 1 verifier_judge
+        for bp in blind_prompts:
+            assert "<untrusted_repo_activity>" not in bp
+            assert "Open PR #10" not in bp
+
+        # Closing/merging PR #10 removes it from future overlap notices.
+        coord.repo_index.upsert_pr(
+            "org/demo",
+            10,
+            state="merged",
+            title="PR 10 auth fix",
+            head_sha=pr10_sha,
+            files=["app.py"],
+        )
+        seen_prompts.clear()
+        coord.enqueue_pr_event(
+            "org/demo",
+            12,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 12 after merge", "state": "open"}},
+        )
+        res12 = coord.run_once()
+        assert res12 is not None and res12["status"] == "completed"
+        assert "Open PR #10" not in res12["result"]["diff_summary"].get("repo_activity", "")
+    finally:
+        store.close()
