@@ -8,11 +8,13 @@ This runbook covers deploying `anvil-review serve` behind **Cloudflare Tunnel** 
 
 ## 1. Installation
 
-The core `anvil-review` package is 100% stdlib-only Python (`>=3.12`). GitHub App `RS256` JWT signing (`cryptography>=42`) is isolated behind the optional `[github]` extra:
+The core `anvil-review` package is 100% stdlib-only Python (`>=3.12`). GitHub App `RS256` JWT signing (`cryptography>=42`) is isolated behind the optional `[github]` extra, which `serve` needs to publish to GitHub:
 
 ```bash
-pip install "anvil-review[github]"
+pip install "anvil-review[github] @ git+https://github.com/fakoli/anvil-review.git"
 ```
+
+The host also needs `git`, at least one authenticated coding-agent CLI (`claude`, `codex`, `agy`, or `pi`), and, for fork isolation, the `openshell` CLI. See the [README](../README.md#installation) for details.
 
 Verify the CLI entrypoint and inspect available local harnesses:
 
@@ -67,6 +69,7 @@ Set the GitHub App **Webhook URL** to `https://review.example.test/webhook` and 
   - Constant-time `hmac.compare_digest` verification of `X-Hub-Signature-256` (`sha256=<hex>`) over raw body bytes.
   - Atomic delivery idempotency via `X-GitHub-Delivery` stored in SQLite (`webhook_deliveries` table); duplicate deliveries return `200 OK` with `{"ok": true, "duplicate": true, ...}`.
   - Bounded request body reading capped at **1 MiB** (`1048576` bytes by default, configurable via `--max-webhook-body-bytes`), supporting `Content-Length` and `Transfer-Encoding: chunked` while rejecting conflicting framing headers.
+  - Requests rejected before their body is read (`413`, framing `400`, unknown paths) get a bounded lingering close: the server half-closes and discards up to 16 MiB or 2 s of the remaining upload, so clients receive the error response instead of a TCP reset.
 
 Validate configuration without binding ports or printing secret values (note that `--check-config` initializes the SQLite schema at `--db-path` inside `build_serve_runtime`; pass `--db-path :memory:` for a pure dry check without creating local files):
 
@@ -240,9 +243,9 @@ network_policies:
 
 Attach your configured inference credential provider via `--openshell-provider <provider-name>` rather than opening broad outbound network access or passing raw API keys into sandbox environment variables.
 
----
+### Model Pinning
 
-- `--stage-harness STAGE=HARNESS`, `--harness-model HARNESS=MODEL`, `--stage-model STAGE=MODEL`, and `--stage-effort STAGE=EFFORT` (plus operator environment fallbacks `ANVIL_REVIEW_MODEL` and `ANVIL_REVIEW_MODEL_{CLAUDE,CODEX,AGY,PI}`) keep model/effort allocation strictly operator-owned. Non-`mock` `serve` startups fail closed with exit code `2` unless an explicit model is configured for every active harness/stage or `--allow-default-model` is passed.
+`--stage-harness STAGE=HARNESS`, `--harness-model HARNESS=MODEL`, `--stage-model STAGE=MODEL`, and `--stage-effort STAGE=EFFORT` (plus operator environment fallbacks `ANVIL_REVIEW_MODEL` and `ANVIL_REVIEW_MODEL_{CLAUDE,CODEX,AGY,PI}`) keep model/effort allocation strictly operator-owned. Non-`mock` `serve` startups fail closed with exit code `2` unless an explicit model is configured for every active harness/stage or `--allow-default-model` is passed. See [Configuration](configuration.md#model-and-effort-pinning).
 
 ---
 

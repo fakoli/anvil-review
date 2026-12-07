@@ -368,6 +368,35 @@ def test_extract_pr_metadata_fork_detection_and_validation() -> None:
     assert route_github_event("ping", {"zen": "keep calm"}).action == "ignore"
 
 
+def test_oversized_body_client_receives_413_not_connection_reset(tmp_path: Path) -> None:
+    # A body far larger than loopback socket buffers forces the client to still be
+    # uploading when the server rejects it. Closing without draining would RST the
+    # connection and the client would see EPIPE/ECONNRESET instead of the 413.
+    store = QueueStore(tmp_path / "queue.db")
+    cfg = GitHubAppConfig(app_id="1", webhook_secret="sec123", bind_port=0)
+    srv = create_webhook_server(cfg, queue_store=store)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        oversized = b"{" + b" " * (8 * DEFAULT_MAX_WEBHOOK_BODY_BYTES) + b"}"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_address[1]}/webhook",
+            data=oversized,
+            method="POST",
+            headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": "sha256=00"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=10)
+        try:
+            assert exc_info.value.code == 413
+        finally:
+            exc_info.value.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        store.close()
+
+
 def test_webhook_limits_malformed_json_idempotency_and_async_enqueue(
     tmp_path: Path,
 ) -> None:

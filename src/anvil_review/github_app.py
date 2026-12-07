@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import socket
 import sys
+import time
 from typing import Any, NamedTuple
 import urllib.parse
 
@@ -31,6 +32,9 @@ _READ_CHUNK_BYTES = 65_536
 _MAX_CHUNK_LINE_BYTES = 8_192
 _MAX_TRAILER_LINES = 64
 _REQUEST_TIMEOUT_S = 30.0
+# ponytail: bounded lingering close; a client still uploading past these caps sees a reset.
+_LINGER_MAX_BYTES = 16 * 1_048_576
+_LINGER_MAX_SECONDS = 2.0
 
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -983,6 +987,7 @@ def _build_http_handler(
             close_conn: bool = False,
             head_only: bool = False,
             extra_headers: Mapping[str, str] | None = None,
+            discard_unread_body: bool = False,
         ) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status_code)
@@ -1001,6 +1006,29 @@ def _build_http_handler(
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
+            if discard_unread_body:
+                self._linger_discard_unread_body()
+
+        def _linger_discard_unread_body(self) -> None:
+            # Closing a socket with unread request bytes makes the kernel send RST,
+            # so a client still uploading would get EPIPE/ECONNRESET instead of the
+            # response. Half-close, then discard input (bounded) until the peer stops.
+            try:
+                self.wfile.flush()
+                self.request.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + _LINGER_MAX_SECONDS
+                drained = 0
+                while drained < _LINGER_MAX_BYTES:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.request.settimeout(remaining)
+                    chunk = self.request.recv(_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except OSError:
+                pass
 
         def send_error(
             self,
@@ -1150,6 +1178,7 @@ def _build_http_handler(
                         int(HTTPStatus.BAD_REQUEST),
                         {"ok": False, "error": str(exc)},
                         close_conn=True,
+                        discard_unread_body=True,
                     )
                     return
 
@@ -1158,6 +1187,7 @@ def _build_http_handler(
                         int(HTTPStatus.NOT_FOUND),
                         {"ok": False, "error": "Not found"},
                         close_conn=True,
+                        discard_unread_body=True,
                     )
                     return
 
@@ -1168,6 +1198,7 @@ def _build_http_handler(
                         int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
                         {"ok": False, "error": str(exc)},
                         close_conn=True,
+                        discard_unread_body=True,
                     )
                     return
                 except _BadRequestError as exc:
@@ -1175,6 +1206,7 @@ def _build_http_handler(
                         int(HTTPStatus.BAD_REQUEST),
                         {"ok": False, "error": str(exc)},
                         close_conn=True,
+                        discard_unread_body=True,
                     )
                     return
 

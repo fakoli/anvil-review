@@ -2,7 +2,7 @@
 
 `anvil-review eval` measures adversarial review precision, recall, F1, clean-control false-positive rate (FPR), latency (`p50`/`p95`), and LLM call overhead against a frozen PR corpus, and runs multi-profile stage-count ablations to select the simplest topology that clears v1 acceptance targets.
 
-> For head-to-head model bakeoffs and automated promotion gates built on top of `eval`, see [Model Comparison & Deterministic Validation Suite](model-comparison.md) and the [CLI & Python API Reference](api-reference.md).
+> For head-to-head model bakeoffs and automated promotion gates built on top of `eval`, see [Model Comparison & Deterministic Validation Suite](model-comparison.md) and the [CLI Reference](cli.md).
 
 ---
 
@@ -79,7 +79,9 @@ The corpus loader (`load_corpus_manifest` / `CorpusManifest.from_dict`) parses a
 
 > **Scored severities:** By default (`DEFAULT_SCORED_SEVERITIES`), `eval` scores only verified `blocker` and `should_fix` findings against `expected_defects` and clean-control FPR. `subtract` and `nit` findings are tracked in Case Files without penalizing precision or clean-control FPR.
 
-### Example Corpus Manifest (`benchmarks/corpus.json`)
+### Example Corpus Manifest
+
+The snippet below is a minimal synthetic example. The real frozen benchmark corpus lives at [`benchmarks/corpus.json`](../benchmarks/corpus.json).
 
 ```json
 {
@@ -151,39 +153,23 @@ It selects the **first (simplest) topology** meeting all v1 targets (`precision_
 
 ---
 
-## 4. `anvil-review eval` CLI Reference
+## 4. Running `anvil-review eval`
 
 ```bash
 anvil-review eval --manifest <PATH> [OPTIONS]
 ```
 
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--manifest` | *(required)* | Path to corpus manifest JSON |
-| `--out` | `None` | Write atomic evaluation or ablation receipt JSON to this path |
-| `--markdown-out` | `None` | Write Markdown ablation comparison table (requires `--ablation` or `--profiles`) |
-| `--ablation` | `false` | Run multi-profile stage-count ablation across `EVAL_PROFILES` |
-| `--profile` | `standard_3spec` | Single evaluation profile (`single_pass`, `light_2spec`, `standard_3spec`, `deep_4spec`, `no_explorer_ablation`) |
-| `--profiles` | `None` | Comma-separated subset of ablation profiles (implies ablation mode) |
-| `--select-profile` | `None` | Explicitly choose the winning profile from evaluated ablation profiles (requires `--ablation` or `--profiles`) |
-| `--harness` | `claude` | Default review CLI harness (`claude`, `codex`, `agy`, `pi`, `mock`) |
-| `--model` | `None` | Explicit review model for default harness (or `ANVIL_REVIEW_MODEL`) |
-| `--effort` | `None` | Optional reasoning/effort override |
-| `--harness-model` | `[]` | Repeatable `HARNESS=MODEL` pin (or `ANVIL_REVIEW_MODEL_<HARNESS>`) |
-| `--stage-model` | `[]` | Repeatable `STAGE=MODEL` pin (e.g., separate Stage 3 judge model) |
-| `--stage-effort` | `[]` | Repeatable `STAGE=EFFORT` override |
-| `--allow-default-model` | `false` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned |
-| `--stage-harness` | `[]` | Repeatable `STAGE=HARNESS` override |
-| `--judge-harness` | `None` | Optional evaluation judge harness |
-| `--judge-model` | `None` | Optional evaluation judge model |
-| `--judge-effort` | `None` | Optional evaluation judge reasoning/effort level |
-| `--adjudicate-unmatched` | `false` | Use an independent cross-family judge harness to adjudicate unmatched defect-PR findings |
-| `--no-independent-judge` | `false` | Disable independent-judge enforcement (recorded in receipt) |
-| `--sandbox-backend` | `local` | Execution isolation backend (`local` or `openshell`) |
-| `--timeout` | `300` | Per-stage timeout in seconds |
-| `--max-workers` | `4` | Max parallel Stage 2 specialists |
-| `--out-dir` | `None` | Optional directory to retain per-profile/per-case Case Files |
-| `--json` | `false` | Emit full receipt JSON to stdout |
+The most common modes:
+
+| Goal | Flags |
+| --- | --- |
+| Score one profile | `--profile standard_3spec` (default) |
+| Full stage-count ablation | `--ablation` |
+| Ablate a subset of profiles | `--profiles single_pass,no_explorer_ablation` |
+| Cross-family adjudication of unmatched findings | `--adjudicate-unmatched --judge-harness <h> --judge-model <m>` |
+| Offline plumbing check (no LLM calls) | `--harness mock` (receipt `status` is always `"mock"`) |
+
+Every flag, with defaults, is listed in the [CLI Reference](cli.md#anvil-review-eval).
 
 ---
 
@@ -237,11 +223,11 @@ Receipt `status` values produced by `eval_harness.py`:
 - `"mock"`: offline `mock` harness or `review_runner` execution (`eval_harness.py` rejects `status="measured"` whenever a mock harness is present).
 - `"failed"`: live `"measured"` run where every evaluated case failed (CLI exits `1`).
 
-> **Pre-corpus holdout:** Before a genuine non-synthetic corpus is supplied, benchmark artifacts remain held out in a pre-corpus state (`pending_corpus` checklist status, not an `eval_harness.py` JSON `status` value); never commit fabricated `"measured"` receipts.
+> **Receipt integrity:** Only commit receipts produced by real harness runs against a real corpus. Never commit fabricated or hand-edited `"measured"` receipts; `anvil-review validate --eval-receipt` rejects `"mock"` receipts unless `--allow-simulated` is passed.
 
 ---
 
-## 6. Non-Self Evaluation Discipline & Benchmark Holdout
+## 6. Non-Self Evaluation Discipline & Benchmark Integrity
 
 1. **Independent Judge Enforcement (`validate_judge_independence`):**
    - When `independent_judge=True` (default) and an evaluation LLM scorer is configured (`--judge-harness`, `--judge-model`, or `uses_llm_judge=True`), `anvil-review eval` rejects any configuration where `judge_harness` equals `--harness`, any `--stage-harness` entry (including Stage 3 `verifier_judge`), or any loaded harness instance name, or where `--judge-model` equals `--model`, any `--harness-model`, or any resolved stage model in `--stage-model` (following strict precedence `stage_models` -> `harness_models` -> `model` only when stage harness equals `--harness`).
@@ -250,7 +236,7 @@ Receipt `status` values produced by `eval_harness.py`:
    - **Fail-closed explicit model pinning:** Non-`mock` `eval` runs fail fast with `EvalConfigError` (exit `2`) unless every active stage resolves an explicit model (via `--model`, `--harness-model`, `--stage-model`, or `ANVIL_REVIEW_MODEL*`) or `--allow-default-model` is passed. Runtime-reported models (for example from Claude JSON `modelUsage`, Codex `model:` headers, or Agy NDJSON events) are captured in `selected_profile.resolved_stage_models` and per-round `stage_models`.
 2. **Never Fabricate or Leak Benchmark Data:**
    - Do not invent placeholder precision/recall/latency numbers or run live evaluations against private operator repositories and commit those details publicly.
-   - Hold out benchmark receipt files until a genuine non-synthetic PR corpus is supplied at `benchmarks/corpus.json`, then run:
+   - The committed corpus ([`benchmarks/corpus.json`](../benchmarks/corpus.json)) and measured receipt ([`benchmarks/v1-ablation-receipt.json`](../benchmarks/v1-ablation-receipt.json)) are documented in [Evaluation Results](evaluation-results.md). To produce a new receipt, run:
 
 ```bash
 anvil-review eval \
