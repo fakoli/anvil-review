@@ -95,9 +95,10 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
   - `_resolve_prior_round_context` inspects the latest `completed` or `degraded` round in `case.json` to retrieve `prior_head_sha`, a validated non-error `explorer.md` dossier, and prior `verified_findings`.
   - If `prior_head_sha` is an ancestor of `head_sha`, `_collect_delta_detail` sets `delta_mode = "direct"` and supplies `prior_head_sha..head_sha` to Stage 1 Explorer.
   - If the PR was rebased, amended, or force-pushed (`merge-base --is-ancestor` fails or commit is missing), `_collect_delta_detail` sets `delta_mode = "rebased_fallback"`, attaches `git range-diff` output when available, and instructs Explorer to re-verify against the full merge-base diff.
-- **Blind separation of duties (`prompts.py`):**
+- **Blind separation of duties & canonical shared prefix (`context_pack.py`, `prompts.py`):**
+  - Stage 0 (`context_pack.build_context_pack`) pre-stages bounded snapshots of small modified files (`<= 250` lines, `<= 24 KB` total), `collect_function_context_diff` (`git diff -W`, `<= 16 KB`) for skipped large files without altering inline `-U3` hunk parsing, stdlib `ast` / regex symbol caller lookups via `git grep` (`<= 20` matches / `<= 12 KB`), and sibling test filenames, wrapped in dynamic-fence `<untrusted_repo_context>` delimiters.
   - Only Stage 1 (`explorer`) sees the PR `title` and `commit_log`.
-  - Stage 2 specialists and Stage 3 (`verifier_judge`) receive strictly blind context (`base_ref`, `head_ref`, `diff_stat`, optional `explorer_dossier`, `diff_text`, language hints, and untrusted-delimited base policy). `pr_body` is accepted for caller compatibility and intentionally ignored by `build_stage_prompt`.
+  - Stage 2 specialists and Stage 3 (`verifier_judge`) share a canonical immutable prefix (`build_blind_shared_prefix`: blind target metadata, `diff_stat`, budget notice, language hints, sorted `Trusted-Base Repository Policy`, optional `Stage 0 Context Pack`, and `Full Diff Against Base`) placed strictly ahead of any `Stage 1 Explorer Dossier` and sorted `specialist_reports`, while `serialize_json_schema` emits canonical `sort_keys=True` schemas. `pr_body` is accepted for caller compatibility and intentionally ignored by `build_stage_prompt`.
 
 ## 3. Stage 3 Judge Schema & Stage 4 Deterministic Verification Gate
 

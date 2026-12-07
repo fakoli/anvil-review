@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 import re
@@ -9,6 +10,7 @@ import subprocess
 
 
 MAX_DIFF_CHARS = 120_000
+MAX_FUNCTION_CONTEXT_CHARS = 16_384
 
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
@@ -550,6 +552,91 @@ def _truncate_lines(text: str, max_chars: int, label: str) -> str:
     body = "\n".join(kept)
     notice = f"[{label} truncated after {max_chars} chars]"
     return f"{body}\n\n{notice}" if body else notice
+
+
+def _is_safe_git_pathspec(path: str) -> bool:
+    if not path or not isinstance(path, str):
+        return False
+    if path.startswith("/") or path.startswith("-") or "\\" in path:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+    parts = PurePosixPath(path).parts
+    if not parts:
+        return False
+    return not any(part in {"", ".", ".."} or part.lower() == ".git" for part in parts)
+
+
+def _trim_utf8_bytes_by_line(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    kept: list[str] = []
+    used = 0
+    for line in text.splitlines():
+        encoded_line = line.encode("utf-8")
+        add_len = len(encoded_line) + (1 if kept else 0)
+        if used + add_len > max_bytes:
+            break
+        kept.append(line)
+        used += add_len
+    return "\n".join(kept)
+
+
+def collect_function_context_diff(
+    repo: str | Path,
+    base_ref: str,
+    head_ref: str = "HEAD",
+    *,
+    paths: Sequence[str] | None = None,
+    max_chars: int = MAX_FUNCTION_CONTEXT_CHARS,
+) -> str:
+    """Collect a bounded ``git diff -W`` function-context patch without mutating caller diffs."""
+    if max_chars <= 0:
+        return ""
+    _validate_git_ref(base_ref, allow_worktree=False)
+    _validate_git_ref(head_ref, allow_worktree=True)
+
+    pathspecs: list[str] | None = None
+    if paths is not None:
+        valid_paths = sorted({p for p in paths if _is_safe_git_pathspec(p)})
+        if not valid_paths:
+            return ""
+        pathspecs = valid_paths
+
+    repo_path = Path(repo).resolve()
+    base_sha = resolve_ref(repo_path, base_ref)
+    if head_ref == "WORKTREE":
+        merge_base_sha = _compute_merge_base(repo_path, base_sha, "HEAD")
+        diff_args = [merge_base_sha]
+    else:
+        head_sha = resolve_ref(repo_path, head_ref)
+        merge_base_sha = _compute_merge_base(repo_path, base_sha, head_sha)
+        diff_args = [f"{merge_base_sha}..{head_sha}"]
+
+    cmd = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "-M",
+        "-W",
+        "-U3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--end-of-options",
+        *diff_args,
+        "--",
+    ]
+    if pathspecs is not None:
+        cmd.extend(pathspecs)
+    raw_diff = _git(repo_path, cmd)
+    if not raw_diff.strip():
+        return ""
+    parsed = parse_unified_diff(raw_diff)
+    budgeted, _, _ = _budget_diff_text(parsed, max_chars=max_chars)
+    return _trim_utf8_bytes_by_line(budgeted, max_chars)
 
 
 def _collect_delta_detail(

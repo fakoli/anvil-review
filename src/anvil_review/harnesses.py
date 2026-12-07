@@ -194,7 +194,7 @@ def _normalize_json_schema(json_schema: dict[str, Any] | str | None) -> str | No
     if json_schema is None:
         return None
     if isinstance(json_schema, dict):
-        return json.dumps(json_schema, separators=(",", ":"))
+        return json.dumps(json_schema, sort_keys=True, separators=(",", ":"))
     if isinstance(json_schema, str):
         stripped = json_schema.strip()
         return stripped or None
@@ -212,7 +212,9 @@ def _normalize_claude_json_schema(json_schema: dict[str, Any] | str | None) -> s
         return schema_str
     if isinstance(parsed, dict) and "$schema" in parsed:
         sanitized = {k: v for k, v in parsed.items() if k != "$schema"}
-        return json.dumps(sanitized, separators=(",", ":"))
+        return json.dumps(sanitized, sort_keys=True, separators=(",", ":"))
+    if isinstance(parsed, dict):
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
     return schema_str
 
 

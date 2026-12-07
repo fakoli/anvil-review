@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
-from fnmatch import fnmatchcase
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -20,6 +19,7 @@ from .case_store import (
     save_round_record,
     utc_now_iso,
 )
+from .context_pack import ContextPack, build_context_pack
 from .git_context import (
     DiffContext,
     FileDiff,
@@ -47,12 +47,13 @@ from .models import (
     StageArtifact,
     StageTelemetry,
 )
-from .policy import RepoPolicy, load_repo_policy
+from .policy import RepoPolicy, glob_match, load_repo_policy
 from .prompts import (
     JUDGE_VERDICT_SCHEMA,
     TIER_SPECIALISTS,
     build_stage_prompt,
     infer_language_hints,
+    serialize_json_schema,
 )
 from .render import render_case_bundle
 from .sandbox import (
@@ -192,30 +193,7 @@ def _is_cancelled(cancel_event: Any) -> bool:
 
 
 def _glob_match(pattern: str, relpath: str) -> bool:
-    norm_pat = pattern.replace("\\", "/").lstrip("/")
-    norm_path = relpath.replace("\\", "/").lstrip("/")
-    if not norm_pat or not norm_path:
-        return False
-    pat_parts = [p for p in norm_pat.split("/") if p]
-    path_parts = [p for p in norm_path.split("/") if p]
-    if not pat_parts or not path_parts:
-        return False
-    if len(pat_parts) == 1 and "**" not in pat_parts[0]:
-        return fnmatchcase(path_parts[-1], pat_parts[0])
-    n = len(path_parts)
-    dp = [False] * (n + 1)
-    dp[0] = True
-    for pat in pat_parts:
-        if pat == "**":
-            for j in range(1, n + 1):
-                dp[j] = dp[j] or dp[j - 1]
-        else:
-            next_dp = [False] * (n + 1)
-            for j in range(1, n + 1):
-                if dp[j - 1] and fnmatchcase(path_parts[j - 1], pat):
-                    next_dp[j] = True
-            dp = next_dp
-    return dp[n]
+    return glob_match(pattern, relpath)
 
 
 def _path_matches_any_glob(relpath: str, patterns: Sequence[str]) -> bool:
@@ -656,7 +634,7 @@ def _summary_from_verification_report(report: VerificationReport) -> ReviewSumma
 
 
 def _append_schema_instructions(user_prompt: str, schema: dict[str, Any]) -> str:
-    schema_str = json.dumps(schema, separators=(",", ":"))
+    schema_str = serialize_json_schema(schema)
     return (
         f"{user_prompt}\n\n"
         "Return ONLY a single ```json fenced code block whose JSON object conforms "
@@ -1035,11 +1013,25 @@ def run_review_pipeline(
         else diff_ctx
     )
 
+    context_pack: ContextPack | None = None
+    context_pack_md: str | None = None
+    notes: list[str] = []
+    if resolved_tier != "skip":
+        t_ctx = time.monotonic()
+        context_pack = build_context_pack(
+            repo_path,
+            prompt_diff_ctx,
+            active_files=hint_paths,
+            repo_policy=repo_policy,
+        )
+        context_pack_s = round(time.monotonic() - t_ctx, 3)
+        context_pack_md = context_pack.to_markdown() or None
+        notes.extend(context_pack.warnings)
+
     stage_artifacts: dict[str, StageArtifact] = {}
     used_harnesses: dict[str, str] = {}
     stage_receipts: dict[str, dict[str, Any]] = {}
     receipts_lock = threading.Lock()
-    notes: list[str] = []
     verification_report: VerificationReport | None = None
     verification_report_dict: dict[str, Any] | None = None
     summary = ReviewSummary(recommendation="Comment")
@@ -1132,6 +1124,7 @@ def run_review_pipeline(
                     title=case.title,
                     repo_policy=repo_policy,
                     include_language_hints=include_language_hints,
+                    context_pack=context_pack_md,
                     pr_body=pr_body,
                 )
                 exp_cmd_exec = _maybe_stage_executor(
@@ -1249,6 +1242,7 @@ def run_review_pipeline(
                                 title=case.title,
                                 repo_policy=repo_policy,
                                 include_language_hints=include_language_hints,
+                                context_pack=context_pack_md,
                                 pr_body=pr_body,
                             )
                             s_cmd_exec = _maybe_stage_executor(
@@ -1393,6 +1387,7 @@ def run_review_pipeline(
                         title=case.title,
                         repo_policy=repo_policy,
                         include_language_hints=include_language_hints,
+                        context_pack=context_pack_md,
                         pr_body=pr_body,
                     )
                     # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.

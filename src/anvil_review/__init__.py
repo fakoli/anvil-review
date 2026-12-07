@@ -22,11 +22,20 @@ from .validate import (
     validate_corpus_manifest,
     validate_eval_receipt,
 )
+from .context_pack import (
+    ContextPack,
+    build_context_pack,
+    format_context_pack_markdown,
+)
 from .models import StageTelemetry
 from .profile import (
     format_profile_text,
     profile_case_dir,
     profile_eval_receipt,
+)
+from .prompts import (
+    build_blind_shared_prefix,
+    serialize_json_schema,
 )
 
 __all__ = [
@@ -34,9 +43,13 @@ __all__ = [
     "CandidateSpec",
     "CompareConfigError",
     "ComparisonThresholds",
+    "ContextPack",
     "StageTelemetry",
+    "build_blind_shared_prefix",
+    "build_context_pack",
     "build_finding_overlap_matrix",
     "combine_validation_reports",
+    "format_context_pack_markdown",
     "format_profile_text",
     "load_baseline_receipt_row",
     "load_candidate_matrix",
@@ -48,6 +61,7 @@ __all__ = [
     "run_corpus_comparison",
     "run_diff_comparison",
     "select_comparison_winner",
+    "serialize_json_schema",
     "validate_case_dir",
     "validate_comparison_receipt",
     "validate_corpus_manifest",

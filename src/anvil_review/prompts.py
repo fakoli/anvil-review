@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import json
 from pathlib import PurePosixPath
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .git_context import DiffContext
 from .policy import RepoPolicy
+
+if TYPE_CHECKING:
+    from .context_pack import ContextPack
+
+
+def serialize_json_schema(schema: Mapping[str, Any]) -> str:
+    """Serialize a JSON schema deterministically with sorted keys and compact separators."""
+    return json.dumps(schema, sort_keys=True, separators=(",", ":"))
 
 
 LIGHT_SPECIALISTS: tuple[str, ...] = (
@@ -458,7 +467,7 @@ def _format_repo_policy_section(repo_policy: RepoPolicy | None) -> str:
     elif repo_policy.policy_excerpts:
         excerpt_blocks = [
             f"### {_sanitize_policy_inline(path)}\n{_neutralize_policy_prose(content)}"
-            for path, content in repo_policy.policy_excerpts.items()
+            for path, content in sorted(repo_policy.policy_excerpts.items())
         ]
         inner_sections.append("\n\n".join(excerpt_blocks))
 
@@ -479,6 +488,55 @@ def _format_repo_policy_section(repo_policy: RepoPolicy | None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_context_pack_section(context_pack: ContextPack | str | None) -> str:
+    if context_pack is None:
+        return ""
+    text = (
+        context_pack.strip("\n")
+        if isinstance(context_pack, str)
+        else context_pack.to_markdown().strip("\n")
+    )
+    return f"{text}\n" if text else ""
+
+
+def build_blind_shared_prefix(
+    diff_ctx: DiffContext,
+    *,
+    round_number: int = 1,
+    repo_policy: RepoPolicy | None = None,
+    include_language_hints: bool = True,
+    context_pack: ContextPack | str | None = None,
+) -> str:
+    """Build the immutable shared user prompt prefix shared by Stage 2 specialists and Stage 3 judge."""
+    budget_notice = _format_diff_budget_notice(diff_ctx)
+    language_hints = _format_language_hints_section(
+        diff_ctx.changed_files,
+        include_language_hints=include_language_hints,
+    )
+    policy_section = _format_repo_policy_section(repo_policy)
+    context_section = _format_context_pack_section(context_pack)
+    blind_header = (
+        f"# Review Target (Blind Diff Context)\n"
+        f"- Round: {round_number}\n"
+        f"- Base: `{diff_ctx.base_ref}` ({diff_ctx.base_sha})\n"
+        f"- Head: `{diff_ctx.head_ref}` ({diff_ctx.head_sha})\n"
+        f"- Changed files ({len(diff_ctx.changed_files)}): "
+        f"{', '.join(diff_ctx.changed_files) or '(none)'}\n\n"
+        f"## Diff Stat\n```\n{diff_ctx.diff_stat or '(empty)'}\n```\n"
+    )
+    parts = [blind_header]
+    if budget_notice:
+        parts.append(budget_notice)
+    if language_hints:
+        parts.append(language_hints)
+    if policy_section:
+        parts.append(policy_section)
+    if context_section:
+        parts.append(context_section)
+    parts.append(f"## Full Diff Against Base\n```diff\n{diff_ctx.diff_text}\n```\n")
+    return "\n".join(parts)
+
+
 def build_stage_prompt(
     stage: str,
     diff_ctx: DiffContext,
@@ -490,6 +548,7 @@ def build_stage_prompt(
     title: str = "",
     repo_policy: RepoPolicy | None = None,
     include_language_hints: bool = True,
+    context_pack: ContextPack | str | None = None,
     pr_body: str | None = None,
 ) -> tuple[str, str]:
     """Build ``(system_prompt, user_prompt)`` for one pipeline stage.
@@ -502,14 +561,14 @@ def build_stage_prompt(
         raise ValueError(f"Unknown review stage: {stage!r}")
     sys_prompt = _SYSTEM_PROMPTS[stage]
 
-    budget_notice = _format_diff_budget_notice(diff_ctx)
-    language_hints = _format_language_hints_section(
-        diff_ctx.changed_files,
-        include_language_hints=include_language_hints,
-    )
-    policy_section = _format_repo_policy_section(repo_policy)
-
     if stage == "explorer":
+        budget_notice = _format_diff_budget_notice(diff_ctx)
+        language_hints = _format_language_hints_section(
+            diff_ctx.changed_files,
+            include_language_hints=include_language_hints,
+        )
+        policy_section = _format_repo_policy_section(repo_policy)
+        context_section = _format_context_pack_section(context_pack)
         header = (
             f"# Review Target\n"
             f"- Title: {title or '(untitled change)'}\n"
@@ -558,31 +617,25 @@ def build_stage_prompt(
                 "Read the full diff and inspect every modified function and callee directly "
                 "in the repository to produce the factual Case File dossier.\n"
             )
+        if context_section:
+            parts.append(context_section)
         parts.append(f"## Full Diff Against Base\n```diff\n{diff_ctx.diff_text}\n```\n")
         return sys_prompt, "\n".join(parts)
 
-    # Stage 2 specialists and Stage 3 judge receive strictly blind diff/metadata
-    # without PR title, PR body prose, or commit rationale.
-    blind_header = (
-        f"# Review Target (Blind Diff Context)\n"
-        f"- Round: {round_number}\n"
-        f"- Base: `{diff_ctx.base_ref}` ({diff_ctx.base_sha})\n"
-        f"- Head: `{diff_ctx.head_ref}` ({diff_ctx.head_sha})\n"
-        f"- Changed files ({len(diff_ctx.changed_files)}): "
-        f"{', '.join(diff_ctx.changed_files) or '(none)'}\n\n"
-        f"## Diff Stat\n```\n{diff_ctx.diff_stat or '(empty)'}\n```\n"
+    # Stage 2 specialists and Stage 3 judge share an immutable canonical prefix
+    # before any per-run explorer dossier or sorted specialist reports.
+    shared_prefix = build_blind_shared_prefix(
+        diff_ctx,
+        round_number=round_number,
+        repo_policy=repo_policy,
+        include_language_hints=include_language_hints,
+        context_pack=context_pack,
     )
-    parts = [blind_header]
-    if budget_notice:
-        parts.append(budget_notice)
-    if language_hints:
-        parts.append(language_hints)
-    if policy_section:
-        parts.append(policy_section)
+    parts = [shared_prefix]
     if explorer_dossier:
         parts.append(f"## Stage 1 Explorer Dossier\n{explorer_dossier}\n")
     if stage == "verifier_judge":
-        for spec_name, body in (specialist_reports or {}).items():
-            parts.append(f"## Specialist Report: {spec_name}\n{body}\n")
-    parts.append(f"## Full Diff Against Base\n```diff\n{diff_ctx.diff_text}\n```\n")
+        reports = specialist_reports or {}
+        for spec_name in sorted(reports):
+            parts.append(f"## Specialist Report: {spec_name}\n{reports[spec_name]}\n")
     return sys_prompt, "\n".join(parts)

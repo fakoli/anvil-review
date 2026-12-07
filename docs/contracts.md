@@ -35,14 +35,17 @@ This document specifies the formal engineering, security, verification, serving,
 
 ## 3. Blind Separation-of-Duties & Trusted-Base Policy Contract
 
-- **Files:** [`src/anvil_review/git_context.py`](../src/anvil_review/git_context.py), [`src/anvil_review/policy.py`](../src/anvil_review/policy.py), [`src/anvil_review/prompts.py`](../src/anvil_review/prompts.py)
+- **Files:** [`src/anvil_review/git_context.py`](../src/anvil_review/git_context.py), [`src/anvil_review/context_pack.py`](../src/anvil_review/context_pack.py), [`src/anvil_review/policy.py`](../src/anvil_review/policy.py), [`src/anvil_review/prompts.py`](../src/anvil_review/prompts.py)
 - **Merge-base diffing & Round 2+ delta fallback:**
-  - Always diffs `merge_base(base, head)...head` (read-only) so unrelated `base` advances never pollute the PR diff.
+  - Always diffs `merge_base(base, head)...head` (read-only) so unrelated `base` advances never pollute the PR diff, keeping `collect_diff_context` `-U3` hunk boundaries exact for Stage 4 `inline_eligible` verification while `collect_function_context_diff` (`-W`, `MAX_FUNCTION_CONTEXT_CHARS = 16_384`) serves Stage 0 large-file context independently.
   - Enforces `MAX_DIFF_CHARS = 120_000` along hunk boundaries without cutting mid-hunk, prioritizing source files ahead of lockfiles and generated outputs and surfacing skipped paths in a `Diff Budget Notice`.
   - On Round 2+, checks `merge-base --is-ancestor prior_head head`; on rebases/amendments/force-pushes, falls back to `rebased_fallback` with `git range-diff` instead of crashing.
+- **Bounded Stage 0 Context Pack (`context_pack.py`):**
+  - Pre-stages modified small files (`MAX_SNAPSHOT_LINES = 250`, `MAX_SNAPSHOT_TOTAL_BYTES = 24_576`), `git diff -W` large-file context (`MAX_FUNCTION_CONTEXT_BYTES = 16_384`), stdlib `ast`/regex modified-symbol `git grep` callers (`MAX_GREP_MATCHES = 20`, `MAX_GREP_BYTES = 12_288`), and sibling test files without following symlinks, escaping `repo`, reading binaries/huge blobs (`> 256 KB`), or crashing on synthetic non-git repos.
+  - Neutralizes breakout tags (`<untrusted_repo_context>`, `<untrusted_repo_policy>`) and control characters, fences snippets dynamically (`max(3, max_backticks + 1)`), and wraps the pack inside `<untrusted_repo_context source="stage0" head="...">...</untrusted_repo_context>`.
 - **Trusted `base_sha`-only policy reads:** `load_trusted_base_policy` reads `.anvil-review.toml`, `.github/workflows/*.{yml,yaml}`, `AGENTS.md`, and `CONTRIBUTING.md` **exclusively from `base_sha`** via `git ls-tree` and `git show`, skipping symlinks and non-regular blobs and capping prose excerpts (`MAX_POLICY_FILE_BYTES = 8192`, `MAX_POLICY_TOTAL_BYTES = 16384`). Untrusted PR head commits cannot inject ignore rules, suppressions, or review instructions.
-- **Delimited untrusted data:** Repo policy prose and workflow filenames are stripped of control characters/tag injections and wrapped inside `<untrusted_repo_policy source="base_sha" sha="...">...</untrusted_repo_policy>`.
-- **Blind critic & judge prompts:** Stage 2 specialists and Stage 3 `verifier_judge` receive zero PR prose (`pr_body` is ignored by `build_stage_prompt`) and zero PR title / commit-log rationale, defending against framing-bias injection ([arXiv:2603.18740](research-and-references.md)).
+- **Delimited untrusted data:** Repo policy prose and workflow filenames are stripped of control characters/tag injections and wrapped inside `<untrusted_repo_policy source="base_sha" sha="...">...</untrusted_repo_policy>`, with sorted `policy_excerpts` keys.
+- **Blind critic, canonical prefix & deterministic serialization:** Stage 2 specialists and Stage 3 `verifier_judge` share an identical leading `build_blind_shared_prefix` block (ahead of any `explorer_dossier` and canonically `sorted(...)` `specialist_reports`), `serialize_json_schema` produces `sort_keys=True` compact JSON schemas, and both stages receive zero PR prose (`pr_body` is ignored by `build_stage_prompt`) and zero PR title / commit-log rationale, defending against framing-bias injection ([arXiv:2603.18740](research-and-references.md)).
 
 ---
 

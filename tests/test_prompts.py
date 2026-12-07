@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
+from anvil_review.context_pack import ContextPack, FileSnapshot
 from anvil_review.git_context import DiffContext
+from anvil_review.harnesses import _normalize_claude_json_schema, _normalize_json_schema
 from anvil_review.policy import RepoPolicy
 from anvil_review.prompts import (
     _SYSTEM_PROMPTS,
@@ -13,8 +17,10 @@ from anvil_review.prompts import (
     LIGHT_SPECIALISTS,
     STANDARD_SPECIALISTS,
     TIER_SPECIALISTS,
+    build_blind_shared_prefix,
     build_stage_prompt,
     infer_language_hints,
+    serialize_json_schema,
 )
 
 
@@ -415,3 +421,101 @@ def test_judge_severity_calibration_and_branch_dominance_prompts() -> None:
 
     for stage in ("correctness_invariants", "code_correctness"):
         assert "branch-dominance / masked assertions" in _SYSTEM_PROMPTS[stage]
+
+
+def test_canonical_shared_prefix_sorted_reports_and_schema_serialization() -> None:
+    diff_ctx = _make_diff_ctx(
+        changed_files=["src/app.py"],
+        commit_log="secret commit rationale should stay explorer-only",
+    )
+    policy_a = RepoPolicy(
+        base_sha="a" * 40,
+        policy_excerpts={"z_file.md": "Rule Z", "a_file.md": "Rule A"},
+    )
+    policy_b = RepoPolicy(
+        base_sha="a" * 40,
+        policy_excerpts={"a_file.md": "Rule A", "z_file.md": "Rule Z"},
+    )
+    ctx_pack = ContextPack(
+        head_ref="2" * 40,
+        file_snapshots=[FileSnapshot(path="src/app.py", line_count=1, byte_size=5, content="x = 1")],
+        snapshot_bytes=5,
+    )
+
+    shared_a = build_blind_shared_prefix(
+        diff_ctx, repo_policy=policy_a, context_pack=ctx_pack
+    )
+    shared_b = build_blind_shared_prefix(
+        diff_ctx, repo_policy=policy_b, context_pack=ctx_pack
+    )
+    assert hashlib.sha256(shared_a.encode("utf-8")).hexdigest() == hashlib.sha256(
+        shared_b.encode("utf-8")
+    ).hexdigest()
+    assert "Rule A" in shared_a and "Rule Z" in shared_a
+    assert shared_a.index("### a_file.md") < shared_a.index("### z_file.md")
+
+    dossier = "1. `src/app.py:1` checked."
+    spec_prompts = []
+    for spec in DEEP_SPECIALISTS:
+        _, s_user = build_stage_prompt(
+            spec,
+            diff_ctx,
+            explorer_dossier=dossier,
+            title="Secret PR Title",
+            repo_policy=policy_a,
+            context_pack=ctx_pack,
+            pr_body="Secret PR Body",
+        )
+        assert s_user.startswith(shared_a)
+        assert "Secret PR Title" not in s_user
+        assert "Secret PR Body" not in s_user
+        assert "secret commit rationale" not in s_user
+        spec_prompts.append(s_user)
+    assert len({hashlib.sha256(p.encode("utf-8")).hexdigest() for p in spec_prompts}) == 1
+
+    reports_order_1 = {
+        "subtraction": "No bloat.",
+        "value_charter": "Looks aligned.",
+        "contracts_hygiene": "Clean boundaries.",
+        "correctness_invariants": "Verified bounds.",
+    }
+    reports_order_2 = {
+        "correctness_invariants": "Verified bounds.",
+        "contracts_hygiene": "Clean boundaries.",
+        "value_charter": "Looks aligned.",
+        "subtraction": "No bloat.",
+    }
+    _, judge_1 = build_stage_prompt(
+        "verifier_judge",
+        diff_ctx,
+        explorer_dossier=dossier,
+        specialist_reports=reports_order_1,
+        title="Secret PR Title",
+        repo_policy=policy_a,
+        context_pack=ctx_pack,
+        pr_body="Secret PR Body",
+    )
+    _, judge_2 = build_stage_prompt(
+        "verifier_judge",
+        diff_ctx,
+        explorer_dossier=dossier,
+        specialist_reports=reports_order_2,
+        title="Secret PR Title",
+        repo_policy=policy_b,
+        context_pack=ctx_pack,
+        pr_body="Secret PR Body",
+    )
+    assert judge_1.startswith(spec_prompts[0])
+    assert hashlib.sha256(judge_1.encode("utf-8")).hexdigest() == hashlib.sha256(
+        judge_2.encode("utf-8")
+    ).hexdigest()
+    assert judge_1.index("## Full Diff Against Base") < judge_1.index("## Stage 1 Explorer Dossier")
+    assert judge_1.index("## Stage 1 Explorer Dossier") < judge_1.index(
+        "## Specialist Report: contracts_hygiene"
+    )
+
+    schema_1 = {"$schema": "https://example.test/s", "b": {"z": 1, "a": 2}, "a": "first"}
+    schema_2 = {"a": "first", "b": {"a": 2, "z": 1}, "$schema": "https://example.test/s"}
+    assert serialize_json_schema(schema_1) == serialize_json_schema(schema_2)
+    assert _normalize_json_schema(schema_1) == _normalize_json_schema(schema_2)
+    assert _normalize_claude_json_schema(schema_1) == _normalize_claude_json_schema(schema_2)
