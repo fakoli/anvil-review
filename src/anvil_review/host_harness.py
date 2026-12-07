@@ -185,10 +185,45 @@ def _validate_nonempty_path_arg(value: str | Path, *, flag_name: str) -> Path:
 _HOST_SUBDIRS = ("tasks", "answers", "cache")
 
 
-def _is_owned_host_layout(host_path: Path) -> bool:
-    """Return True if ``host_path`` has ``session.json`` or only empty owned subdirs."""
-    if (host_path / "session.json").is_file():
-        return True
+def _is_owned_session_marker(
+    host_path: Path,
+    *,
+    repo_path: Path,
+    out_path: Path,
+) -> bool:
+    """Return True if ``host_path/session.json`` is a regular file owned by ``repo_path``/``out_path``."""
+    session_file = host_path / "session.json"
+    if session_file.is_symlink() or not session_file.is_file():
+        return False
+    try:
+        payload = _read_json_object(session_file, label="session.json")
+    except (HostProtocolError, OSError):
+        return False
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        return False
+    binding = payload.get("binding")
+    if not isinstance(binding, dict):
+        return False
+    return (
+        binding.get("repo") == str(repo_path)
+        and binding.get("out_dir") == str(out_path)
+    )
+
+
+def _is_owned_host_layout(
+    host_path: Path,
+    *,
+    repo_path: Path,
+    out_path: Path,
+) -> bool:
+    """Return True if ``host_path`` has an owned ``session.json`` or only empty owned subdirs."""
+    session_file = host_path / "session.json"
+    if session_file.is_symlink() or session_file.exists():
+        return _is_owned_session_marker(
+            host_path,
+            repo_path=repo_path,
+            out_path=out_path,
+        )
     allowed = set(_HOST_SUBDIRS)
     for entry in host_path.iterdir():
         if entry.is_symlink() or not entry.is_dir() or entry.name not in allowed:
@@ -290,34 +325,34 @@ def cleanup_host_dir(
         action_desc="delete",
     )
 
-    if raw_host.is_symlink():
-        if host_path.is_dir() and (host_path / "session.json").is_file():
-            try:
-                _remove_owned_host_artifacts(host_path)
-            except OSError as exc:
-                raise HostProtocolError(
-                    f"Failed to clean host symlink target {host_path}: {exc}"
-                ) from exc
-        try:
-            raw_host.unlink()
-        except OSError as exc:
-            raise HostProtocolError(f"Failed to unlink host symlink {raw_host}: {exc}") from exc
-        return True
-
-    if not host_path.exists():
-        return False
-    if not host_path.is_dir():
-        raise HostProtocolError(
-            f"Refusing to delete non-directory --host-dir without session.json: {host_path}"
-        )
     try:
-        if not _is_owned_host_layout(host_path):
+        if raw_host.is_symlink():
+            if host_path.is_dir() and _is_owned_host_layout(
+                host_path,
+                repo_path=repo_path,
+                out_path=out_path,
+            ):
+                _remove_owned_host_artifacts(host_path)
+            raw_host.unlink()
+            return True
+
+        if not host_path.exists():
+            return False
+        if not host_path.is_dir():
             raise HostProtocolError(
-                f"Refusing to delete non-empty directory without session.json: {host_path}"
+                f"Refusing to delete non-directory --host-dir without session.json: {host_path}"
+            )
+        if not _is_owned_host_layout(
+            host_path,
+            repo_path=repo_path,
+            out_path=out_path,
+        ):
+            raise HostProtocolError(
+                f"Refusing to delete non-empty directory without valid session.json: {host_path}"
             )
         _remove_owned_host_artifacts(host_path)
     except OSError as exc:
-        raise HostProtocolError(f"Failed to delete host directory {host_path}: {exc}") from exc
+        raise HostProtocolError(f"Failed to delete host directory {raw_host}: {exc}") from exc
     return True
 
 
@@ -790,7 +825,7 @@ class HostSession:
             out_dir=self.out_path,
             host_dir=host_dir,
         )
-        self._raw_host_dir: Path = Path(host_dir)
+        self._raw_host_dir: Path = Path(host_dir).absolute()
         self.binding: HostSessionBinding = binding.normalized()
         if self.binding.repo != str(self.repo_path) or self.binding.out_dir != str(self.out_path):
             raise HostProtocolError(
@@ -819,15 +854,14 @@ class HostSession:
 
     def _ensure_layout(self) -> None:
         try:
-            if self.host_dir.exists():
-                if not self.host_dir.is_dir():
-                    raise HostProtocolError(
-                        f"--host-dir must be a directory, not an existing file: {self.host_dir}"
-                    )
-                if not _is_owned_host_layout(self.host_dir):
-                    raise HostProtocolError(
-                        f"Refusing to initialize non-empty --host-dir with unrelated files: {self.host_dir}"
-                    )
+            if self.host_dir.exists() and not _is_owned_host_layout(
+                self.host_dir,
+                repo_path=self.repo_path,
+                out_path=self.out_path,
+            ):
+                raise HostProtocolError(
+                    f"Refusing to initialize non-empty --host-dir with unrelated files: {self.host_dir}"
+                )
         except OSError as exc:
             raise HostProtocolError(
                 f"Failed to inspect host session directory {self.host_dir}: {exc}"
@@ -1342,6 +1376,17 @@ class HostSession:
         """Delete ``<host-dir>`` cleanly under session lock."""
         with self._lock:
             self._initialized = False
+            try:
+                current_resolved = self._raw_host_dir.resolve()
+            except OSError as exc:
+                raise HostProtocolError(
+                    f"Failed to resolve host directory {self._raw_host_dir}: {exc}"
+                ) from exc
+            if current_resolved != self.host_dir:
+                raise HostProtocolError(
+                    f"Refusing to delete host directory: {self._raw_host_dir} now resolves to "
+                    f"{current_resolved} instead of {self.host_dir}"
+                )
             return cleanup_host_dir(
                 self._raw_host_dir,
                 repo=self.repo_path,

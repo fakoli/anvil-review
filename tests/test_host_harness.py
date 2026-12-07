@@ -193,13 +193,47 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
 
     owned_target = tmp_path / "owned-target"
     owned_target.mkdir()
-    (owned_target / "session.json").write_text("{}", encoding="utf-8")
+    (owned_target / "session.json").write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "binding": {
+                    "repo": str(repo.resolve()),
+                    "out_dir": str(out_dir.resolve()),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     (owned_target / "tasks").mkdir()
     sym_owned = tmp_path / "sym-owned"
     sym_owned.symlink_to(owned_target)
     assert cleanup_host_dir(sym_owned, repo=repo, out_dir=out_dir) is True
     assert not sym_owned.is_symlink()
     assert not owned_target.exists()
+
+    # Foreign session.json marker with unrelated cache/ survives both initialize() and cleanup().
+    foreign_session = tmp_path / "foreign-session"
+    (foreign_session / "cache").mkdir(parents=True)
+    (foreign_session / "session.json").write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "binding": {"repo": "/some/other/repo", "out_dir": "/some/other/out"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    foreign_cache_file = foreign_session / "cache" / "other-tool.bin"
+    foreign_cache_file.write_text("precious", encoding="utf-8")
+    with pytest.raises(HostProtocolError, match="session.json"):
+        cleanup_host_dir(foreign_session, repo=repo, out_dir=out_dir)
+    assert foreign_cache_file.is_file()
+    sym_foreign_session = tmp_path / "sym-foreign-session"
+    sym_foreign_session.symlink_to(foreign_session)
+    assert cleanup_host_dir(sym_foreign_session, repo=repo, out_dir=out_dir) is True
+    assert not sym_foreign_session.is_symlink()
+    assert foreign_cache_file.is_file()
 
     # Unmarked directory containing a populated cache/ subdir is refused both directly and via symlink.
     unmarked_cache = tmp_path / "unmarked-cache"
@@ -796,3 +830,43 @@ def test_cleanup_removes_host_dir_and_preserves_case_out_dir(tmp_path: Path) -> 
     assert sym_session.cleanup() is True
     assert not sym_link.is_symlink()
     assert not sym_target.exists()
+
+    # Terminal failure in initialize() through a symlink also removes empty skeleton dirs & unlinks link.
+    sym_fail_target = tmp_path / "sym-fail-target"
+    sym_fail_target.mkdir()
+    sym_fail_link = tmp_path / "sym-fail-link"
+    sym_fail_link.symlink_to(sym_fail_target)
+    sym_fail_session = HostSession(
+        host_dir=sym_fail_link,
+        repo=non_git_repo,
+        out_dir=out_dir,
+        binding=_make_binding(non_git_repo, out_dir, base_sha, head_sha),
+    )
+    with pytest.raises(HostProtocolError):
+        sym_fail_session.initialize()
+    assert (sym_fail_target / "tasks").is_dir()
+    assert sym_fail_session.cleanup() is True
+    assert not sym_fail_link.is_symlink()
+    assert not sym_fail_target.exists()
+
+    # If a host-dir symlink is repointed before cleanup(), fail closed without touching the new target.
+    repoint_a = tmp_path / "repoint-a"
+    repoint_b = tmp_path / "repoint-b"
+    repoint_a.mkdir()
+    repoint_b.mkdir()
+    b_marker = repoint_b / "keep.txt"
+    b_marker.write_text("stay", encoding="utf-8")
+    repoint_link = tmp_path / "repoint-link"
+    repoint_link.symlink_to(repoint_a)
+    repoint_session = HostSession(
+        host_dir=repoint_link,
+        repo=repo,
+        out_dir=out_dir,
+        binding=binding,
+    )
+    repoint_session.initialize()
+    repoint_link.unlink()
+    repoint_link.symlink_to(repoint_b)
+    with pytest.raises(HostProtocolError, match="now resolves to"):
+        repoint_session.cleanup()
+    assert b_marker.is_file()
