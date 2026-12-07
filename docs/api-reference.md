@@ -5,7 +5,7 @@ This document specifies the public Python APIs and versioned artifact schemas of
 The package has two pillars:
 
 1. **Adversarial Review Engine & GitHub Publisher** (`harnesses`, `run`, `render`, `webhook-check`, `serve`)
-2. **Evaluation, Model Comparison & Validation Suite** (`eval`, `compare`, `validate`)
+2. **Evaluation, Model Comparison, Profiling & Validation Suite** (`eval`, `compare`, `validate`, `profile`)
 
 Zero third-party runtime dependencies are required for any API below except `RS256` GitHub App JWT signing (`cryptography>=42` under the `[github]` extra).
 
@@ -14,7 +14,7 @@ Zero third-party runtime dependencies are required for any API below except `RS2
 ## 1. Public Python API (`anvil_review`)
 
 ### Pillar 1 — Review Engine
-- `anvil_review.pipeline.run_review_pipeline(*, repo, base_ref, head_ref="HEAD", out_dir, harness_name="claude", model=None, effort=None, harness_models=None, stage_harnesses=None, stage_models=None, stage_efforts=None, allow_default_model=False, tier="auto", specialists=None, run_explorer=None, timeout_s=300, max_workers=4, sandbox_backend="local", ...) -> dict[str, object]` (records `StageTelemetry` per stage plus `"timings"` / `RoundRecord` Stage 0/4 fields `diff_collect_s`, `policy_load_s`, `context_pack_s`, `verify_s`, `render_s`)
+- `anvil_review.pipeline.run_review_pipeline(*, repo, base_ref, head_ref="HEAD", out_dir, harness_name="claude", model=None, effort=None, harness_models=None, stage_harnesses=None, stage_models=None, stage_efforts=None, allow_default_model=False, tier="auto", specialists=None, run_explorer=None, timeout_s=300, max_workers=4, sandbox_backend="local", ...) -> dict[str, object]` (records `StageTelemetry` per stage plus `"timings"` / `RoundRecord` Stage 0/4 fields `diff_collect_s`, `policy_load_s`, `context_pack_s` [reserved optional for Stage 0 context packing], `verify_s`, `render_s`; token/turn/TTFT fields populate when a stage runs in JSON/stream mode such as `claude` schema'd stages, `agy` `stream-json`, or `codex` JSONL, while plain-text stages record duration, prompt/output chars, and sandbox timings)
 - `anvil_review.models.StageTelemetry(prompt_chars=0, output_chars=0, ttft_s=None, turn_count=None, tool_call_count=None, input_tokens=None, cached_input_tokens=None, output_tokens=None, sandbox_setup_s=None, sandbox_teardown_s=None)` (`to_dict()`, `from_dict()`)
 - `anvil_review.profile`: `profile_case_dir(case_dir, *, round_number=None) -> dict[str, Any]`, `profile_eval_receipt(receipt_path, *, profile_name=None, top_n=5) -> dict[str, Any]`, `format_profile_text(report) -> str`
 - `anvil_review.verify.verify_judge_verdict(...) -> tuple[VerificationReport, list[Finding]]`

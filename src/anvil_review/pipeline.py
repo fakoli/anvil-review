@@ -555,6 +555,8 @@ def _make_stage_command_executor(
                     "custody_verified": False,
                     "teardown_status": "failed",
                     "staged_archive_sha256": None,
+                    "sandbox_setup_s": getattr(exc, "sandbox_setup_s", None),
+                    "sandbox_teardown_s": getattr(exc, "sandbox_teardown_s", None),
                     "error": str(exc),
                 }
             raise
@@ -1013,9 +1015,9 @@ def run_review_pipeline(
     if repo_policy is None:
         t_policy = time.monotonic()
         repo_policy = load_repo_policy(repo_path, diff_ctx.base_sha)
-        policy_load_s = round(time.monotonic() - t_policy, 3)
+        policy_load_s: float | None = round(time.monotonic() - t_policy, 3)
     else:
-        policy_load_s = 0.0
+        policy_load_s = None
     context_pack_s: float | None = None
     verify_s: float | None = None
     policy_warnings = list(repo_policy.warnings)

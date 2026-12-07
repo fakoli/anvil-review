@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+import os
+import stat
 from typing import Any
 
 import pytest
@@ -17,8 +19,9 @@ from anvil_review import (
 )
 from anvil_review.cli import main
 from anvil_review.harnesses import HarnessResult, ReviewHarness
-from anvil_review.models import CaseRecord, RoundRecord, StageArtifact
+from anvil_review.models import CaseRecord, ReviewSummary, RoundRecord, StageArtifact
 from anvil_review.pipeline import run_review_pipeline
+from anvil_review.sandbox import SandboxConfig, SandboxError, SandboxExecutor, SandboxReceipt
 
 
 def _init_repo(tmp_path: Path) -> tuple[Path, str]:
@@ -63,10 +66,14 @@ def test_stage_telemetry_and_legacy_round_backwards_compatibility() -> None:
         {
             "prompt_chars": True,
             "output_chars": -5,
-            "ttft_s": float("nan"),
-            "turn_count": False,
-            "input_tokens": "not-an-int",
+            "ttft_s": -1.2,
+            "turn_count": -3,
+            "tool_call_count": -2,
+            "input_tokens": -10,
+            "cached_input_tokens": -4,
+            "output_tokens": -7,
             "sandbox_setup_s": float("inf"),
+            "sandbox_teardown_s": -0.5,
         }
     )
     assert bad_tel is not None
@@ -74,9 +81,25 @@ def test_stage_telemetry_and_legacy_round_backwards_compatibility() -> None:
     assert bad_tel.output_chars == 0
     assert bad_tel.ttft_s is None
     assert bad_tel.turn_count is None
+    assert bad_tel.tool_call_count is None
     assert bad_tel.input_tokens is None
+    assert bad_tel.cached_input_tokens is None
+    assert bad_tel.output_tokens is None
     assert bad_tel.sandbox_setup_s is None
+    assert bad_tel.sandbox_teardown_s is None
     assert StageTelemetry.from_dict(None) is None
+
+    nan_art = StageArtifact.from_dict(
+        {
+            "stage": "explorer",
+            "harness": "claude",
+            "model": "m",
+            "exit_code": 0,
+            "duration_s": float("nan"),
+            "report_relpath": "rounds/round-01/explorer.md",
+        }
+    )
+    assert nan_art.duration_s == 0.0
 
     # Legacy round.json / case.json without telemetry or Stage 0/4 timing fields loads cleanly
     legacy_case = CaseRecord.from_dict(
@@ -334,3 +357,259 @@ def test_profile_eval_receipt_and_cli_errors(tmp_path: Path, capsys: pytest.Capt
     capsys.readouterr()
     with pytest.raises(ValueError, match="not found"):
         profile_eval_receipt(receipt_path, profile_name="nonexistent")
+
+
+def test_profile_case_dir_lock_free_readonly_and_sandbox_timings(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha = _init_repo(tmp_path)
+    out_dir = tmp_path / "case-ro"
+
+    class _TimedExecutor(SandboxExecutor):
+        def __init__(self) -> None:
+            self.config = SandboxConfig(backend="local")
+
+        def execute(
+            self,
+            cmd: list[str],
+            *,
+            cwd: str | Path,
+            stdin_text: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_s: int = 300,
+            head_sha: str = "HEAD",
+            cancel_token: Any = None,
+        ) -> SandboxReceipt:
+            del cmd, cwd, stdin_text, env, timeout_s, head_sha, cancel_token
+            out = json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "recommendation": "Approve",
+                    "summary_markdown": "Clean.",
+                    "findings": [],
+                    "dropped_findings": [],
+                }
+            )
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name="sb-1",
+                exit_code=0,
+                stdout=out,
+                stderr="",
+                duration_s=1.0,
+                custody_verified=True,
+                teardown_status="deleted",
+                sandbox_setup_s=1.25,
+                sandbox_teardown_s=0.75,
+            )
+
+        def cancel(self) -> None:
+            return None
+
+    class _SimpleHarness(ReviewHarness):
+        name = "mock"
+
+        def build_command(self, **kwargs: Any) -> list[str]:
+            del kwargs
+            return ["simple"]
+
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=out_dir,
+        harness_name="mock",
+        model="mock-v1",
+        tier="light",
+        executor=_TimedExecutor(),
+        harness_instances={
+            "correctness_invariants": _SimpleHarness(),
+            "contracts_simplicity": _SimpleHarness(),
+            "verifier_judge": _SimpleHarness(),
+        },
+        max_workers=1,
+    )
+    assert res["status"] == "completed"
+    lock_file = out_dir / ".case.lock"
+    if lock_file.exists():
+        lock_file.unlink()
+
+    # Read-only case directory must succeed without creating .case.lock
+    os.chmod(out_dir, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP)
+    try:
+        prof = profile_case_dir(out_dir)
+    finally:
+        os.chmod(out_dir, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)
+    assert not lock_file.exists()
+    assert prof["tokens"]["total_sandbox_setup_s"] == pytest.approx(3.75)
+    assert prof["tokens"]["total_sandbox_teardown_s"] == pytest.approx(2.25)
+
+    # Missing case-dir must not create empty directory
+    missing_dir = tmp_path / "never-created"
+    with pytest.raises(FileNotFoundError):
+        profile_case_dir(missing_dir)
+    assert not missing_dir.exists()
+
+    # SandboxError carries setup/teardown timings into pipeline fallback receipt
+    err = SandboxError("boom", sandbox_setup_s=0.4, sandbox_teardown_s=0.2)
+    assert err.sandbox_setup_s == 0.4
+    assert err.sandbox_teardown_s == 0.2
+
+
+def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Mixed stages where one lacks input_tokens must not inflate cache_hit_rate_pct > 100%
+    case_dir = tmp_path / "case-mixed-tokens"
+    case_dir.mkdir()
+    case = CaseRecord(
+        schema_version="1.0",
+        case_id="c-mixed",
+        title="Mixed tokens",
+        repo="/tmp/example",
+        base_ref="main",
+        created_at="2026-12-07T00:00:00+00:00",
+        rounds=[
+            RoundRecord(
+                round_number=1,
+                created_at="2026-12-07T00:00:00+00:00",
+                base_sha="1" * 40,
+                head_sha="2" * 40,
+                prior_head_sha=None,
+                harness="claude",
+                merge_base_sha="1" * 40,
+                delta_mode="none",
+                status="completed",
+                tier="light",
+                summary=ReviewSummary(
+                    recommendation="Comment",
+                    verified=1,
+                    dropped_judge=1,
+                    dropped_deterministic=2,
+                    suppressed=3,
+                    dropped=3,
+                ),
+                stages={
+                    "correctness_invariants": StageArtifact(
+                        stage="correctness_invariants",
+                        harness="codex",
+                        model="m1",
+                        exit_code=0,
+                        duration_s=1.0,
+                        report_relpath="rounds/round-01/correctness_invariants.md",
+                        telemetry=StageTelemetry(
+                            input_tokens=None,
+                            cached_input_tokens=5000,
+                        ),
+                    ),
+                    "verifier_judge": StageArtifact(
+                        stage="verifier_judge",
+                        harness="claude",
+                        model="m2",
+                        exit_code=0,
+                        duration_s=2.0,
+                        report_relpath="rounds/round-01/verifier_judge.md",
+                        telemetry=StageTelemetry(
+                            input_tokens=1000,
+                            cached_input_tokens=800,
+                        ),
+                    ),
+                },
+            )
+        ],
+    )
+    (case_dir / "case.json").write_text(json.dumps(case.to_dict()), encoding="utf-8")
+    prof_case = profile_case_dir(case_dir)
+    assert prof_case["tokens"]["cache_hit_rate_pct"] == 80.0
+    assert prof_case["judge_efficiency"]["total_dropped"] == 3
+    assert prof_case["judge_efficiency"]["suppressed"] == 3
+
+    # 2. dropped_judge == 0 must NOT overwrite non-zero per-case dropped_deterministic / suppressed
+    per_case_receipt = tmp_path / "per-case.json"
+    per_case_receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "status": "measured",
+                "selected_profile": {
+                    "profile": "std",
+                    "dropped_by_stage": {"dropped_judge": 0, "dropped_deterministic": 99, "suppressed": 88},
+                },
+                "cases": [
+                    {
+                        "case_id": "c1",
+                        "is_clean_control": False,
+                        "status": "completed",
+                        "latency_s": 5.0,
+                        "stage_calls": 4,
+                        "predicted_count": 2,
+                        "dropped_by_stage": {
+                            "dropped_judge": 0,
+                            "dropped_deterministic": 4,
+                            "suppressed": 1,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_pc = profile_eval_receipt(per_case_receipt)
+    je_pc = rep_pc["profiles"]["std"]["judge_efficiency"]
+    assert je_pc["dropped_judge"] == 0
+    assert je_pc["dropped_deterministic"] == 4
+    assert je_pc["suppressed"] == 1
+    assert je_pc["total_dropped"] == 4
+
+    # 3. Summary-only receipt (cases: []) uses raw_fp / adjudicated_valid_extra and None for unknown stats
+    summary_only = tmp_path / "summary-only.json"
+    summary_only.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "status": "measured",
+                "selected_profile": {
+                    "profile": "summary_prof",
+                    "p50_latency_s": 42.6,
+                    "p95_latency_s": 89.2,
+                    "stage_call_count": 40,
+                    "avg_stage_calls_per_case": 4.0,
+                    "tp": 8,
+                    "adjudicated_valid_extra": 3,
+                    "fp": 1,
+                    "dropped_by_stage": {"dropped_judge": 6, "dropped_deterministic": 2, "suppressed": 1},
+                },
+                "cases": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_sum = profile_eval_receipt(summary_only)
+    ps = rep_sum["profiles"]["summary_prof"]
+    assert ps["p50_latency_s"] == 43
+    assert ps["p95_latency_s"] == 89
+    assert ps["mean_latency_s"] is None
+    assert ps["max_latency_s"] is None
+    assert ps["defect_p50_latency_s"] is None
+    assert ps["clean_p50_latency_s"] is None
+    assert ps["total_predicted"] == 12
+    assert ps["judge_efficiency"]["total_dropped"] == 8
+    assert "clean_p50=n/a" in format_profile_text(rep_sum)
+
+    # 4. Malformed eval-receipt values raise ValueError and map to exit 2 (not TypeError traceback)
+    bad_receipt = tmp_path / "bad-receipt.json"
+    bad_receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "cases": [{"case_id": "bad", "stage_calls": [1], "latency_s": 1.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="stage_calls"):
+        profile_eval_receipt(bad_receipt)
+    assert main(["profile", "--eval-receipt", str(bad_receipt), "--json"]) == 2
+    err_payload = json.loads(capsys.readouterr().err)
+    assert err_payload["ok"] is False

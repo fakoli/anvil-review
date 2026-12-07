@@ -99,6 +99,17 @@ _KV_STATUS_RE = re.compile(r"(?im)^(?:status|state|phase)\s*[:=]\s*([a-z_]+)\b")
 class SandboxError(RuntimeError):
     """Raised when sandbox configuration, preflight, staging, or teardown fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        sandbox_setup_s: float | None = None,
+        sandbox_teardown_s: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.sandbox_setup_s = sandbox_setup_s
+        self.sandbox_teardown_s = sandbox_teardown_s
+
 
 def _clean_sandbox_token(value: str | None, *, field_name: str) -> str | None:
     if value is None:
@@ -1061,6 +1072,7 @@ class OpenShellExecutor(SandboxExecutor):
         sandbox_setup_s: float | None = None
         sandbox_teardown_s: float | None = None
         setup_started = time.monotonic()
+        caught_error: SandboxError | None = None
 
         try:
             with tempfile.TemporaryDirectory(prefix="anvil-review-stage-") as stage_root:
@@ -1138,6 +1150,9 @@ class OpenShellExecutor(SandboxExecutor):
                             cancel_token=cancel_token,
                             cancel_event=run_cancel_event,
                         )
+        except SandboxError as exc:
+            caught_error = exc
+            raise
         finally:
             if sandbox_setup_s is None:
                 sandbox_setup_s = round(time.monotonic() - setup_started, 3)
@@ -1149,6 +1164,11 @@ class OpenShellExecutor(SandboxExecutor):
                     sandbox_name
                 )
                 sandbox_teardown_s = round(time.monotonic() - teardown_started, 3)
+            if caught_error is not None:
+                if caught_error.sandbox_setup_s is None:
+                    caught_error.sandbox_setup_s = sandbox_setup_s
+                if caught_error.sandbox_teardown_s is None:
+                    caught_error.sandbox_teardown_s = sandbox_teardown_s
 
         assert exec_outcome is not None
         return SandboxReceipt(

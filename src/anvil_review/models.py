@@ -75,6 +75,16 @@ def _opt_float_or_none(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _nonneg_int_or_none(value: Any) -> int | None:
+    parsed = _opt_int_or_none(value)
+    return parsed if parsed is not None and parsed >= 0 else None
+
+
+def _nonneg_float_or_none(value: Any) -> float | None:
+    parsed = _opt_float_or_none(value)
+    return parsed if parsed is not None and parsed >= 0.0 else None
+
+
 @dataclass(slots=True)
 class StageTelemetry:
     """Normalized execution and token-cache breakdown for one CLI stage."""
@@ -104,14 +114,14 @@ class StageTelemetry:
         return cls(
             prompt_chars=max(0, prompt_chars or 0),
             output_chars=max(0, output_chars or 0),
-            ttft_s=_opt_float_or_none(data.get("ttft_s")),
-            turn_count=_opt_int_or_none(data.get("turn_count")),
-            tool_call_count=_opt_int_or_none(data.get("tool_call_count")),
-            input_tokens=_opt_int_or_none(data.get("input_tokens")),
-            cached_input_tokens=_opt_int_or_none(data.get("cached_input_tokens")),
-            output_tokens=_opt_int_or_none(data.get("output_tokens")),
-            sandbox_setup_s=_opt_float_or_none(data.get("sandbox_setup_s")),
-            sandbox_teardown_s=_opt_float_or_none(data.get("sandbox_teardown_s")),
+            ttft_s=_nonneg_float_or_none(data.get("ttft_s")),
+            turn_count=_nonneg_int_or_none(data.get("turn_count")),
+            tool_call_count=_nonneg_int_or_none(data.get("tool_call_count")),
+            input_tokens=_nonneg_int_or_none(data.get("input_tokens")),
+            cached_input_tokens=_nonneg_int_or_none(data.get("cached_input_tokens")),
+            output_tokens=_nonneg_int_or_none(data.get("output_tokens")),
+            sandbox_setup_s=_nonneg_float_or_none(data.get("sandbox_setup_s")),
+            sandbox_teardown_s=_nonneg_float_or_none(data.get("sandbox_teardown_s")),
         )
 
 
@@ -152,12 +162,14 @@ class StageArtifact:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StageArtifact:
         """Reconstruct a StageArtifact from serialized JSON data."""
+        raw_dur = float(data["duration_s"])
+        duration_s = raw_dur if math.isfinite(raw_dur) and raw_dur >= 0.0 else 0.0
         return cls(
             stage=str(data["stage"]),
             harness=str(data["harness"]),
             model=str(data["model"]) if data.get("model") is not None else None,
             exit_code=int(data["exit_code"]),
-            duration_s=float(data["duration_s"]),
+            duration_s=duration_s,
             report_relpath=str(data["report_relpath"]),
             stderr=str(data.get("stderr", "")),
             resolved_model=(

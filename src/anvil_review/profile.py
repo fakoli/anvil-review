@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import math
 from pathlib import Path
 from typing import Any
 
-from .case_store import load_case
+from .case_store import read_case
 from .eval_harness import compute_latency_percentiles
 from .models import RoundRecord, SCHEMA_VERSION, STAGE_ORDER
 
@@ -32,6 +33,53 @@ def _sum_optional_floats(values: list[float | None]) -> float | None:
     return round(sum(present), 3) if present else None
 
 
+def _coerce_nonneg_int(
+    value: Any,
+    *,
+    field_name: str,
+    default: int = 0,
+) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"Expected non-negative integer for {field_name}, got {type(value).__name__}"
+        )
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(
+                f"Expected non-negative integer for {field_name}, got {value!r}"
+            )
+        val = int(value)
+    else:
+        val = value
+    if val < 0:
+        raise ValueError(
+            f"Expected non-negative integer for {field_name}, got {val!r}"
+        )
+    return val
+
+
+def _coerce_nonneg_float(
+    value: Any,
+    *,
+    field_name: str,
+    default: float | None = None,
+) -> float | None:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"Expected non-negative number for {field_name}, got {type(value).__name__}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(
+            f"Expected non-negative finite number for {field_name}, got {value!r}"
+        )
+    return fval
+
+
 def _compute_judge_efficiency(
     *,
     verified: int,
@@ -39,15 +87,19 @@ def _compute_judge_efficiency(
     dropped_deterministic: int,
     suppressed: int,
 ) -> dict[str, Any]:
-    denom = max(0, verified) + max(0, dropped_judge)
-    ratio = round(dropped_judge / denom, 4) if denom > 0 else 0.0
-    pct = round((100.0 * dropped_judge) / denom, 2) if denom > 0 else 0.0
+    ver = max(0, verified)
+    dj = max(0, dropped_judge)
+    dd = max(0, dropped_deterministic)
+    sup = max(0, suppressed)
+    denom = ver + dj
+    ratio = round(dj / denom, 4) if denom > 0 else 0.0
+    pct = round((100.0 * dj) / denom, 2) if denom > 0 else 0.0
     return {
-        "verified": verified,
-        "dropped_judge": dropped_judge,
-        "dropped_deterministic": dropped_deterministic,
-        "suppressed": suppressed,
-        "total_dropped": max(0, dropped_judge) + max(0, dropped_deterministic) + max(0, suppressed),
+        "verified": ver,
+        "dropped_judge": dj,
+        "dropped_deterministic": dd,
+        "suppressed": sup,
+        "total_dropped": dj + dd,
         "judge_drop_ratio": ratio,
         "judge_drop_pct": pct,
     }
@@ -72,7 +124,7 @@ def profile_case_dir(
 ) -> dict[str, Any]:
     """Compute critical-path waterfall, cache efficiency, and stage breakdown for a Case File."""
     case_path = Path(case_dir).resolve()
-    case = load_case(case_path)
+    case = read_case(case_path)
     if not case.rounds:
         raise ValueError(f"Case File contains no rounds: {case_path}")
     rnd = _select_round(case.rounds, round_number)
@@ -136,11 +188,20 @@ def profile_case_dir(
         [t.cached_input_tokens if t else None for t in telemetries]
     )
     total_output_tokens = _sum_optional_ints([t.output_tokens if t else None for t in telemetries])
+    paired_input = 0
+    paired_cached = 0
+    for t in telemetries:
+        if (
+            t is not None
+            and t.input_tokens is not None
+            and t.input_tokens > 0
+            and t.cached_input_tokens is not None
+        ):
+            paired_input += t.input_tokens
+            paired_cached += min(t.cached_input_tokens, t.input_tokens)
     cache_hit_rate_pct = (
-        round((100.0 * total_cached_tokens) / total_input_tokens, 2)
-        if total_input_tokens is not None
-        and total_input_tokens > 0
-        and total_cached_tokens is not None
+        round((100.0 * paired_cached) / paired_input, 2)
+        if paired_input > 0
         else None
     )
 
@@ -224,6 +285,10 @@ def _summarize_eval_profile(
     sel = payload.get("selected_profile")
     sel_map = sel if isinstance(sel, Mapping) else {}
     cases_raw = payload.get("cases")
+    if cases_raw is not None and not isinstance(cases_raw, list):
+        raise ValueError(
+            f"Expected list for {profile_name}.cases, got {type(cases_raw).__name__}"
+        )
     cases = [c for c in cases_raw if isinstance(c, Mapping)] if isinstance(cases_raw, list) else []
 
     all_latencies: list[float] = []
@@ -232,6 +297,7 @@ def _summarize_eval_profile(
     dropped_judge = 0
     dropped_det = 0
     suppressed = 0
+    saw_case_dropped_by_stage = False
     total_predicted = 0
     total_stage_calls = 0
     failed_cases = 0
@@ -240,7 +306,9 @@ def _summarize_eval_profile(
     clean_count = 0
     case_rows: list[dict[str, Any]] = []
 
-    for c in cases:
+    for idx, c in enumerate(cases):
+        case_id = str(c.get("case_id") or "")
+        case_label = f"{profile_name}.cases[{idx}]"
         is_clean = bool(c.get("is_clean_control", False))
         if is_clean:
             clean_count += 1
@@ -252,8 +320,11 @@ def _summarize_eval_profile(
         elif status == "failed":
             failed_cases += 1
 
-        lat = c.get("latency_s")
-        lat_f = float(lat) if isinstance(lat, (int, float)) and not isinstance(lat, bool) else None
+        lat_f = _coerce_nonneg_float(
+            c.get("latency_s"),
+            field_name=f"{case_label}.latency_s",
+            default=None,
+        )
         if status != "skipped" and lat_f is not None:
             all_latencies.append(lat_f)
             if is_clean:
@@ -261,13 +332,42 @@ def _summarize_eval_profile(
             else:
                 defect_latencies.append(lat_f)
 
-        st_calls = int(c.get("stage_calls") or 0)
-        pred = int(c.get("predicted_count") or 0)
+        st_calls = _coerce_nonneg_int(
+            c.get("stage_calls"),
+            field_name=f"{case_label}.stage_calls",
+            default=0,
+        )
+        pred = _coerce_nonneg_int(
+            c.get("predicted_count"),
+            field_name=f"{case_label}.predicted_count",
+            default=0,
+        )
         dbs = c.get("dropped_by_stage")
-        dbs_map = dbs if isinstance(dbs, Mapping) else {}
-        dj = int(dbs_map.get("dropped_judge") or 0)
-        dd = int(dbs_map.get("dropped_deterministic") or 0)
-        sup = int(dbs_map.get("suppressed") or 0)
+        if dbs is not None and not isinstance(dbs, Mapping):
+            raise ValueError(
+                f"Expected mapping for {case_label}.dropped_by_stage, got {type(dbs).__name__}"
+            )
+        if isinstance(dbs, Mapping):
+            saw_case_dropped_by_stage = True
+            dj = _coerce_nonneg_int(
+                dbs.get("dropped_judge"),
+                field_name=f"{case_label}.dropped_by_stage.dropped_judge",
+                default=0,
+            )
+            dd = _coerce_nonneg_int(
+                dbs.get("dropped_deterministic"),
+                field_name=f"{case_label}.dropped_by_stage.dropped_deterministic",
+                default=0,
+            )
+            sup = _coerce_nonneg_int(
+                dbs.get("suppressed"),
+                field_name=f"{case_label}.dropped_by_stage.suppressed",
+                default=0,
+            )
+        else:
+            dj = 0
+            dd = 0
+            sup = 0
 
         total_stage_calls += st_calls
         total_predicted += pred
@@ -278,7 +378,7 @@ def _summarize_eval_profile(
         if lat_f is not None:
             case_rows.append(
                 {
-                    "case_id": str(c.get("case_id") or ""),
+                    "case_id": case_id,
                     "latency_s": round(lat_f, 3),
                     "is_clean_control": is_clean,
                     "status": status,
@@ -288,36 +388,109 @@ def _summarize_eval_profile(
                 }
             )
 
+    sel_dbs = sel_map.get("dropped_by_stage")
+    if sel_dbs is not None and not isinstance(sel_dbs, Mapping):
+        raise ValueError(
+            f"Expected mapping for {profile_name}.selected_profile.dropped_by_stage, got {type(sel_dbs).__name__}"
+        )
+
+    defect_p50_s: int | None
+    clean_p50_s: int | None
+    mean_s: float | None
+    max_s: float | None
     if cases:
         p50_s, p95_s = compute_latency_percentiles(all_latencies)
         defect_p50_s, _ = compute_latency_percentiles(defect_latencies)
         clean_p50_s, _ = compute_latency_percentiles(clean_latencies)
         mean_s = round(sum(all_latencies) / len(all_latencies), 3) if all_latencies else 0.0
         max_s = round(max(all_latencies), 3) if all_latencies else 0.0
+        if not saw_case_dropped_by_stage and isinstance(sel_dbs, Mapping):
+            dropped_judge = _coerce_nonneg_int(
+                sel_dbs.get("dropped_judge"),
+                field_name=f"{profile_name}.selected_profile.dropped_by_stage.dropped_judge",
+                default=0,
+            )
+            dropped_det = _coerce_nonneg_int(
+                sel_dbs.get("dropped_deterministic"),
+                field_name=f"{profile_name}.selected_profile.dropped_by_stage.dropped_deterministic",
+                default=0,
+            )
+            suppressed = _coerce_nonneg_int(
+                sel_dbs.get("suppressed"),
+                field_name=f"{profile_name}.selected_profile.dropped_by_stage.suppressed",
+                default=0,
+            )
     else:
-        p50_s = int(sel_map.get("p50_latency_s") or 0)
-        p95_s = int(sel_map.get("p95_latency_s") or 0)
-        defect_p50_s = p50_s
-        clean_p50_s = p50_s
-        mean_s = float(p50_s)
-        max_s = float(p95_s)
-        total_stage_calls = int(sel_map.get("stage_call_count") or 0)
-        failed_cases = int(sel_map.get("failed_cases") or 0)
-        skipped_cases = int(sel_map.get("skipped_cases") or 0)
-        dbs = sel_map.get("dropped_by_stage")
-        dbs_map = dbs if isinstance(dbs, Mapping) else {}
-        dropped_judge = int(dbs_map.get("dropped_judge") or 0)
-        dropped_det = int(dbs_map.get("dropped_deterministic") or 0)
-        suppressed = int(dbs_map.get("suppressed") or 0)
-        total_predicted = int(sel_map.get("tp") or 0) + int(sel_map.get("fp") or 0)
-
-    sel_dbs = sel_map.get("dropped_by_stage")
-    if isinstance(sel_dbs, Mapping) and not cases:
-        dropped_judge = int(sel_dbs.get("dropped_judge") or dropped_judge)
-    elif isinstance(sel_dbs, Mapping) and dropped_judge == 0:
-        dropped_judge = int(sel_dbs.get("dropped_judge") or 0)
-        dropped_det = int(sel_dbs.get("dropped_deterministic") or 0)
-        suppressed = int(sel_dbs.get("suppressed") or 0)
+        p50_raw = _coerce_nonneg_float(
+            sel_map.get("p50_latency_s"),
+            field_name=f"{profile_name}.selected_profile.p50_latency_s",
+            default=0.0,
+        )
+        p95_raw = _coerce_nonneg_float(
+            sel_map.get("p95_latency_s"),
+            field_name=f"{profile_name}.selected_profile.p95_latency_s",
+            default=0.0,
+        )
+        p50_s = round(p50_raw or 0.0)
+        p95_s = round(p95_raw or 0.0)
+        defect_p50_s = None
+        clean_p50_s = None
+        mean_s = None
+        max_s = None
+        total_stage_calls = _coerce_nonneg_int(
+            sel_map.get("stage_call_count"),
+            field_name=f"{profile_name}.selected_profile.stage_call_count",
+            default=0,
+        )
+        failed_cases = _coerce_nonneg_int(
+            sel_map.get("failed_cases"),
+            field_name=f"{profile_name}.selected_profile.failed_cases",
+            default=0,
+        )
+        skipped_cases = _coerce_nonneg_int(
+            sel_map.get("skipped_cases"),
+            field_name=f"{profile_name}.selected_profile.skipped_cases",
+            default=0,
+        )
+        if isinstance(sel_dbs, Mapping):
+            dropped_judge = _coerce_nonneg_int(
+                sel_dbs.get("dropped_judge"),
+                field_name=f"{profile_name}.selected_profile.dropped_by_stage.dropped_judge",
+                default=0,
+            )
+            dropped_det = _coerce_nonneg_int(
+                sel_dbs.get("dropped_deterministic"),
+                field_name=f"{profile_name}.selected_profile.dropped_by_stage.dropped_deterministic",
+                default=0,
+            )
+            suppressed = _coerce_nonneg_int(
+                sel_dbs.get("suppressed"),
+                field_name=f"{profile_name}.selected_profile.dropped_by_stage.suppressed",
+                default=0,
+            )
+        tp_val = _coerce_nonneg_int(
+            sel_map.get("tp"),
+            field_name=f"{profile_name}.selected_profile.tp",
+            default=0,
+        )
+        if "raw_fp" in sel_map:
+            total_predicted = tp_val + _coerce_nonneg_int(
+                sel_map.get("raw_fp"),
+                field_name=f"{profile_name}.selected_profile.raw_fp",
+                default=0,
+            )
+        else:
+            adj_val = _coerce_nonneg_int(
+                sel_map.get("adjudicated_valid_extra"),
+                field_name=f"{profile_name}.selected_profile.adjudicated_valid_extra",
+                default=0,
+            )
+            fp_val = _coerce_nonneg_int(
+                sel_map.get("fp"),
+                field_name=f"{profile_name}.selected_profile.fp",
+                default=0,
+            )
+            total_predicted = tp_val + adj_val + fp_val
 
     slowest_cases = sorted(
         case_rows,
@@ -327,7 +500,14 @@ def _summarize_eval_profile(
     avg_stage_calls = (
         round(total_stage_calls / len(cases), 2)
         if cases
-        else float(sel_map.get("avg_stage_calls_per_case") or 0.0)
+        else (
+            _coerce_nonneg_float(
+                sel_map.get("avg_stage_calls_per_case"),
+                field_name=f"{profile_name}.selected_profile.avg_stage_calls_per_case",
+                default=0.0,
+            )
+            or 0.0
+        )
     )
 
     return {
@@ -454,9 +634,11 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
         profiles = report.get("profiles") or {}
         for pname, pdata in profiles.items():
             je = pdata.get("judge_efficiency") or {}
+            clean_p50 = pdata.get("clean_p50_latency_s")
+            clean_p50_text = f"{clean_p50}s" if clean_p50 is not None else "n/a"
             lines.append(
                 f"  [{pname}] cases={pdata.get('case_count')} p50={pdata.get('p50_latency_s')}s "
-                f"p95={pdata.get('p95_latency_s')}s clean_p50={pdata.get('clean_p50_latency_s')}s "
+                f"p95={pdata.get('p95_latency_s')}s clean_p50={clean_p50_text} "
                 f"calls={pdata.get('stage_call_count')} "
                 f"judge_drop={je.get('dropped_judge')} ({je.get('judge_drop_pct')}%)"
             )

@@ -225,6 +225,18 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def read_case(case_dir: str | Path) -> CaseRecord:
+    """Read an existing ``case.json`` without acquiring or creating ``.case.lock``."""
+    root = Path(case_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Case file not found: {root / 'case.json'}")
+    case_file = _resolve_contained_path(root, "case.json")
+    if not case_file.is_file():
+        raise FileNotFoundError(f"Case file not found: {case_file}")
+    data = _parse_versioned_json(case_file, label="case.json")
+    return CaseRecord.from_dict(data)
+
+
 def load_case(case_dir: str | Path) -> CaseRecord:
     """Load an existing ``case.json`` under advisory case lock."""
     root = Path(case_dir).resolve()

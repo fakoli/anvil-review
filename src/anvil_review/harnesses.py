@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import json
 import os
 from pathlib import Path
@@ -252,6 +252,34 @@ def _nonneg_float(value: Any) -> float | None:
     return None
 
 
+_CODEX_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+        "result",
+        "error",
+    }
+)
+
+_AGY_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "init",
+        "session",
+        "step_update",
+        "tool_use",
+        "tool_call",
+        "message",
+        "result",
+        "error",
+    }
+)
+
+
 def _extract_ttft_seconds(container: Mapping[str, Any]) -> float | None:
     for key in ("ttft_s",):
         sec = _nonneg_float(container.get(key))
@@ -418,6 +446,10 @@ class ReviewHarness(ABC):
         del stdout, stderr
         return None
 
+    def _uses_json_output(self, cmd: Sequence[str]) -> bool:
+        del cmd
+        return True
+
     def _extract_telemetry(
         self,
         raw_stdout: str,
@@ -425,8 +457,9 @@ class ReviewHarness(ABC):
         *,
         prompt_chars: int = 0,
         output_chars: int = 0,
+        json_output: bool = True,
     ) -> StageTelemetry:
-        del raw_stdout, stderr
+        del raw_stdout, stderr, json_output
         return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
 
     def _run_timeout(
@@ -575,6 +608,7 @@ class ReviewHarness(ABC):
             stderr,
             prompt_chars=prompt_chars,
             output_chars=len(extracted_stdout),
+            json_output=self._uses_json_output(cmd),
         )
         return HarnessResult(
             harness=self.name,
@@ -741,6 +775,12 @@ class ClaudeHarness(ReviewHarness):
             return raw_model.strip()
         return None
 
+    def _uses_json_output(self, cmd: Sequence[str]) -> bool:
+        for idx, token in enumerate(cmd):
+            if token == "--output-format" and idx + 1 < len(cmd):
+                return cmd[idx + 1] in {"json", "stream-json"}
+        return False
+
     def _extract_telemetry(
         self,
         raw_stdout: str,
@@ -748,42 +788,36 @@ class ClaudeHarness(ReviewHarness):
         *,
         prompt_chars: int = 0,
         output_chars: int = 0,
+        json_output: bool = True,
     ) -> StageTelemetry:
         del stderr
-        objs = _iter_json_objects(raw_stdout)
-        envelope: dict[str, Any] | None = None
-        stream_tool_calls = 0
-        for obj in objs:
-            if obj.get("type") == "assistant":
-                msg = obj.get("message")
-                if isinstance(msg, Mapping):
-                    content = msg.get("content")
-                    if isinstance(content, list):
-                        for block in content:
-                            if isinstance(block, Mapping) and block.get("type") == "tool_use":
-                                stream_tool_calls += 1
-            if (
-                obj.get("type") == "result"
-                or "structured_output" in obj
-                or "usage" in obj
-                or "modelUsage" in obj
-            ):
-                envelope = obj
-        if envelope is None:
+        if not json_output:
             return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+        text = raw_stdout.strip()
+        if not text.startswith("{"):
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+        if not isinstance(obj, dict) or not (
+            obj.get("type") == "result" or "structured_output" in obj
+        ):
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+        envelope = obj
 
         ttft_s = _extract_ttft_seconds(envelope)
         turn_count = _nonneg_int(envelope.get("num_turns"))
         inp: int | None = None
         cached: int | None = None
         out: int | None = None
-        tool_calls: int | None = stream_tool_calls if stream_tool_calls > 0 else None
+        tool_calls: int | None = None
 
         usage = envelope.get("usage")
         if isinstance(usage, Mapping):
             inp, cached, out = _extract_usage_tokens(usage)
             server_tool_use = usage.get("server_tool_use")
-            if tool_calls is None and isinstance(server_tool_use, Mapping):
+            if isinstance(server_tool_use, Mapping):
                 vals = [
                     v
                     for v in (_nonneg_int(val) for val in server_tool_use.values())
@@ -797,12 +831,14 @@ class ClaudeHarness(ReviewHarness):
             inp is None or cached is None or out is None
         ):
             mi, mc, mo = _sum_model_usage_tokens(model_usage)
-            if inp is None:
+            if inp is None or (cached is None and mc is not None and mi is not None):
                 inp = mi
             if cached is None:
                 cached = mc
             if out is None:
                 out = mo
+        if inp is not None and cached is not None and inp < cached:
+            inp = cached
 
         return StageTelemetry(
             prompt_chars=prompt_chars,
@@ -1003,8 +1039,9 @@ class CodexHarness(ReviewHarness):
         *,
         prompt_chars: int = 0,
         output_chars: int = 0,
+        json_output: bool = True,
     ) -> StageTelemetry:
-        del stderr
+        del stderr, json_output
         objs = _iter_json_objects(raw_stdout)
         turn_count = 0
         tool_calls = 0
@@ -1019,7 +1056,7 @@ class CodexHarness(ReviewHarness):
 
         for obj in objs:
             ev_type = obj.get("type")
-            if isinstance(ev_type, str):
+            if isinstance(ev_type, str) and ev_type in _CODEX_EVENT_TYPES:
                 saw_events = True
             if ttft_s is None:
                 ttft_s = _extract_ttft_seconds(obj)
@@ -1212,18 +1249,19 @@ class AgyHarness(ReviewHarness):
         *,
         prompt_chars: int = 0,
         output_chars: int = 0,
+        json_output: bool = True,
     ) -> StageTelemetry:
-        del stderr
+        del stderr, json_output
         objs = _iter_json_objects(raw_stdout)
         if not objs:
             return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
 
         tool_calls = 0
         saw_stream = False
-        last_result: dict[str, Any] | None = None
+        last_result_items: list[Mapping[str, Any]] = []
         for obj in objs:
             ev = obj.get("event") or obj.get("type")
-            if isinstance(ev, str):
+            if isinstance(ev, str) and ev in _AGY_EVENT_TYPES:
                 saw_stream = True
             if ev in {"tool_use", "tool_call"}:
                 tool_calls += 1
@@ -1241,20 +1279,22 @@ class AgyHarness(ReviewHarness):
                     tool_calls += 1
             if obj.get("event") == "result":
                 nested = obj.get("result")
-                last_result = dict(nested) if isinstance(nested, Mapping) else obj
+                last_result_items = [nested, obj] if isinstance(nested, Mapping) else [obj]
             elif obj.get("type") == "result":
-                last_result = obj
+                last_result_items = [obj]
 
         ttft_s: float | None = None
         turn_count: int | None = None
         inp: int | None = None
         cached: int | None = None
         out: int | None = None
-        if last_result is not None:
-            candidates: list[Mapping[str, Any]] = [last_result]
-            stats = last_result.get("stats")
-            if isinstance(stats, Mapping):
-                candidates.append(stats)
+        if last_result_items:
+            candidates: list[Mapping[str, Any]] = []
+            for base_item in last_result_items:
+                candidates.append(base_item)
+                stats = base_item.get("stats")
+                if isinstance(stats, Mapping):
+                    candidates.append(stats)
             for item in candidates:
                 if ttft_s is None:
                     ttft_s = _extract_ttft_seconds(item)
@@ -1276,12 +1316,14 @@ class AgyHarness(ReviewHarness):
                     inp is None or cached is None or out is None
                 ):
                     mi, mc, mo = _sum_model_usage_tokens(model_usage)
-                    if inp is None:
+                    if inp is None or (cached is None and mc is not None and mi is not None):
                         inp = mi
                     if cached is None:
                         cached = mc
                     if out is None:
                         out = mo
+            if inp is not None and cached is not None and inp < cached:
+                inp = cached
 
         return StageTelemetry(
             prompt_chars=prompt_chars,
