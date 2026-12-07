@@ -257,11 +257,13 @@ class RepoIndex:
         head_sha: str,
         files: Sequence[str] = (),
         updated_at: str | None = None,
+        preserve_existing_state: bool = False,
     ) -> None:
         """Insert or update PR metadata and transactionally replace its touched file map.
 
-        An existing ``closed`` or ``merged`` state is preserved across background review upserts;
-        lifecycle transitions back to ``open`` happen via :meth:`update_pr_state` at webhook intake.
+        When ``preserve_existing_state`` is True (used by background review jobs), an already
+        stored ``state`` is left untouched so only authoritative webhook-intake transitions
+        (:meth:`update_pr_state`) mutate PR lifecycle state.
         """
         repo = _validate_repo_full_name(repo_full_name)
         pr_num = _validate_pr_number(pr_number)
@@ -293,14 +295,14 @@ class RepoIndex:
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT (repo_full_name, pr_number) DO UPDATE SET
                     state = CASE
-                        WHEN pr_index.state IN ('closed', 'merged') THEN pr_index.state
+                        WHEN ? THEN pr_index.state
                         ELSE excluded.state
                     END,
                     title = excluded.title,
                     head_sha = excluded.head_sha,
                     updated_at = excluded.updated_at
                 """,
-                (repo, pr_num, norm_state, title, head_sha, ts),
+                (repo, pr_num, norm_state, title, head_sha, ts, 1 if preserve_existing_state else 0),
             )
             conn.execute(
                 "DELETE FROM pr_files WHERE repo_full_name = ? AND pr_number = ?",

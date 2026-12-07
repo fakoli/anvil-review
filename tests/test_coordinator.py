@@ -2095,6 +2095,24 @@ def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Pat
         ).fetchone()
         assert row16 is not None and row16[0] == "closed"
 
+        # Stale comment job (issue.state='closed') queued before PR #16 was reopened must NOT revert 'open' -> 'closed'.
+        coord.enqueue_pr_event(
+            "org/demo",
+            16,
+            pr10_sha,
+            base_ref="main",
+            action_reason="issue_comment.mention",
+            payload={"issue": {"number": 16, "state": "closed", "title": "Stale closed comment"}},
+        )
+        coord.repo_index.update_pr_state("org/demo", 16, state="open", title="PR 16 reopened")
+        res16_reopen = coord.run_once()
+        assert res16_reopen is not None and res16_reopen["status"] == "completed"
+        row16_after = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 16),
+        ).fetchone()
+        assert row16_after is not None and row16_after[0] == "open"
+
         # CoordinatorConfig(include_repo_activity=False) suppresses explorer activity while keeping pr_index upserts.
         coord_off = ReviewCoordinator(
             store,

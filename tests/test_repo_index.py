@@ -331,7 +331,7 @@ def test_upsert_pr_preserves_closed_or_merged_state_and_updates_via_update_pr_st
             head_sha="sha21",
             files=["a.py"],
         )
-        # Background open or closed upserts preserve existing merged state.
+        # Background upserts with preserve_existing_state=True preserve existing state (even open -> open or merged).
         idx.upsert_pr(
             "org/repo",
             21,
@@ -339,6 +339,7 @@ def test_upsert_pr_preserves_closed_or_merged_state_and_updates_via_update_pr_st
             title="Delayed open payload",
             head_sha="sha21",
             files=["a.py"],
+            preserve_existing_state=True,
         )
         idx.upsert_pr(
             "org/repo",
@@ -347,6 +348,7 @@ def test_upsert_pr_preserves_closed_or_merged_state_and_updates_via_update_pr_st
             title="Comment issue fallback",
             head_sha="sha21",
             files=["a.py"],
+            preserve_existing_state=True,
         )
         assert idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=22) == []
         row = store._conn.execute(
@@ -355,6 +357,15 @@ def test_upsert_pr_preserves_closed_or_merged_state_and_updates_via_update_pr_st
         ).fetchone()
         assert row is not None and row[0] == "merged"
 
-        # Webhook-intake update_pr_state transitions merged/closed -> open cleanly.
+        # Webhook-intake update_pr_state transitions merged/closed -> open cleanly, and stale comment keeps open.
         idx.update_pr_state("org/repo", 21, state="open", title="Reopened PR")
+        idx.upsert_pr(
+            "org/repo",
+            21,
+            state="closed",
+            title="Stale comment after reopen",
+            head_sha="sha21",
+            files=["a.py"],
+            preserve_existing_state=True,
+        )
         assert len(idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=22)) == 1

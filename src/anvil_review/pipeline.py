@@ -1981,6 +1981,7 @@ def run_review_pipeline(
                 title=case.title,
                 head_sha=diff_ctx.head_sha,
                 files=active_files,
+                preserve_existing_state=True,
             )
         except Exception as exc:
             notes.append(
