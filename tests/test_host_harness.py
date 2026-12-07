@@ -163,15 +163,15 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
 
     # --host-dir equal to, enclosing --out, or enclosing --repo is refused so cleanup
     # never deletes Case Files or the repository.
-    with pytest.raises(HostProtocolError, match="enclose --out"):
+    with pytest.raises(HostProtocolError, match="enclosing --out"):
         resolve_host_dir(repo=repo, out_dir=out_dir, host_dir=out_dir)
     nested_parent = tmp_path / "case-parent"
-    with pytest.raises(HostProtocolError, match="enclose --out"):
+    with pytest.raises(HostProtocolError, match="enclosing --out"):
         resolve_host_dir(repo=repo, out_dir=nested_parent / "out", host_dir=nested_parent)
     encl_parent = tmp_path / "encl"
     encl_repo = encl_parent / "repo"
     encl_repo.mkdir(parents=True)
-    with pytest.raises(HostProtocolError, match="enclose --repo"):
+    with pytest.raises(HostProtocolError, match="enclosing --repo"):
         resolve_host_dir(repo=encl_repo, out_dir=out_dir, host_dir=encl_parent)
     with pytest.raises(HostProtocolError, match="enclosing --repo"):
         cleanup_host_dir(encl_parent, repo=encl_repo, out_dir=out_dir)
@@ -190,6 +190,16 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
     assert cleanup_host_dir(sym_cleanup, repo=repo, out_dir=out_dir) is True
     assert not sym_cleanup.is_symlink()
     assert foreign_file.is_file()
+
+    owned_target = tmp_path / "owned-target"
+    owned_target.mkdir()
+    (owned_target / "session.json").write_text("{}", encoding="utf-8")
+    (owned_target / "tasks").mkdir()
+    sym_owned = tmp_path / "sym-owned"
+    sym_owned.symlink_to(owned_target)
+    assert cleanup_host_dir(sym_owned, repo=repo, out_dir=out_dir) is True
+    assert not sym_owned.is_symlink()
+    assert not owned_target.exists()
 
     # Empty / whitespace / NUL paths are refused.
     for bad in ("", "   ", "bad\x00path"):
@@ -313,18 +323,27 @@ def test_session_binding_mismatches_and_unsafe_stage_names(tmp_path: Path) -> No
     assert unchanged is True
 
     # Binding mismatches across target / round / plan fail closed with HostProtocolError.
+    efforts = {"correctness_invariants": "medium", "verifier_judge": "high"}
     bad_bindings = [
-        _make_binding(repo, out_dir, head_sha, head_sha),  # base_sha changed
-        _make_binding(repo, out_dir, base_sha, base_sha),  # head_sha changed
-        _make_binding(repo, out_dir, base_sha, head_sha, round_number=2),
-        _make_binding(repo, out_dir, base_sha, head_sha, tier="deep"),
-        _make_binding(repo, out_dir, base_sha, head_sha, planned_stages=("verifier_judge",)),
+        _make_binding(repo, out_dir, head_sha, head_sha, stage_efforts=efforts),  # base_sha changed
+        _make_binding(repo, out_dir, base_sha, base_sha, stage_efforts=efforts),  # head_sha changed
+        _make_binding(repo, out_dir, base_sha, head_sha, round_number=2, stage_efforts=efforts),
+        _make_binding(repo, out_dir, base_sha, head_sha, tier="deep", stage_efforts=efforts),
+        _make_binding(
+            repo,
+            out_dir,
+            base_sha,
+            head_sha,
+            planned_stages=("verifier_judge",),
+            stage_efforts={"verifier_judge": "high"},
+        ),
         _make_binding(
             repo,
             out_dir,
             base_sha,
             head_sha,
             stage_harnesses={"correctness_invariants": "claude", "verifier_judge": "host"},
+            stage_efforts=efforts,
         ),
         _make_binding(
             repo,
@@ -332,6 +351,14 @@ def test_session_binding_mismatches_and_unsafe_stage_names(tmp_path: Path) -> No
             base_sha,
             head_sha,
             stage_models={"correctness_invariants": "sonnet", "verifier_judge": "claude-opus-5-5"},
+            stage_efforts=efforts,
+        ),
+        _make_binding(
+            repo,
+            out_dir,
+            base_sha,
+            head_sha,
+            stage_efforts={"correctness_invariants": "low", "verifier_judge": "high"},
         ),
     ]
     for bad_binding in bad_bindings:
@@ -339,6 +366,48 @@ def test_session_binding_mismatches_and_unsafe_stage_names(tmp_path: Path) -> No
             HostSession(
                 host_dir=host_dir, repo=repo, out_dir=out_dir, binding=bad_binding
             ).initialize()
+
+    # Per-stage plan mismatches fail closed inside resolve_stage before creating task files.
+    for kwargs, match in (
+        (
+            {
+                "stage": "explorer",
+                "harness_name": "host",
+                "model": "claude-opus-5-5",
+                "effort": "medium",
+            },
+            "not in session planned_stages",
+        ),
+        (
+            {
+                "stage": "correctness_invariants",
+                "harness_name": "claude",
+                "model": "claude-opus-5-5",
+                "effort": "medium",
+            },
+            "Harness mismatch",
+        ),
+        (
+            {
+                "stage": "correctness_invariants",
+                "harness_name": "host",
+                "model": "sonnet",
+                "effort": "medium",
+            },
+            "Model mismatch",
+        ),
+        (
+            {
+                "stage": "verifier_judge",
+                "harness_name": "host",
+                "model": "claude-opus-5-5",
+                "effort": "medium",
+            },
+            "Effort mismatch",
+        ),
+    ):
+        with pytest.raises(HostProtocolError, match=match):
+            resumed.resolve_stage(system_prompt="s", user_prompt="u", **kwargs)
 
     # Corrupted session.json fails closed.
     (host_dir / "session.json").write_text("[]", encoding="utf-8")
@@ -670,3 +739,20 @@ def test_cleanup_removes_host_dir_and_preserves_case_out_dir(tmp_path: Path) -> 
     assert case_marker.is_file()
     assert session.cleanup() is False
     assert cleanup_host_dir(host_dir, repo=repo, out_dir=out_dir) is False
+
+    # Terminal failure in initialize() before session.json is written still cleans up cleanly.
+    non_git_repo = tmp_path / "not-a-git-repo"
+    non_git_repo.mkdir()
+    failing_host = resolve_host_dir(repo=non_git_repo, out_dir=out_dir, host_dir=tmp_path / "fail-host")
+    failing_session = HostSession(
+        host_dir=failing_host,
+        repo=non_git_repo,
+        out_dir=out_dir,
+        binding=_make_binding(non_git_repo, out_dir, base_sha, head_sha),
+    )
+    with pytest.raises(HostProtocolError):
+        failing_session.initialize()
+    assert (failing_host / "tasks").is_dir()
+    assert not (failing_host / "session.json").exists()
+    assert failing_session.cleanup() is True
+    assert not failing_host.exists()

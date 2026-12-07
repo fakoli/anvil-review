@@ -182,6 +182,17 @@ def _validate_nonempty_path_arg(value: str | Path, *, flag_name: str) -> Path:
         raise HostProtocolError(f"Failed to resolve {flag_name}: {exc}") from exc
 
 
+_HOST_SUBDIRS = ("tasks", "answers", "cache")
+
+
+def _is_owned_host_layout(host_path: Path) -> bool:
+    """Return True if ``host_path`` has a ``session.json`` marker or only owned subdirs."""
+    if (host_path / "session.json").is_file():
+        return True
+    allowed = set(_HOST_SUBDIRS)
+    return all(entry.name in allowed for entry in host_path.iterdir())
+
+
 def _assert_host_dir_disjoint(
     host_path: Path,
     *,
@@ -223,15 +234,28 @@ def resolve_host_dir(
     else:
         host_path = _validate_nonempty_path_arg(host_dir, flag_name="--host-dir")
 
-    if host_path == repo_path or host_path.is_relative_to(repo_path) or repo_path.is_relative_to(host_path):
-        raise HostProtocolError(
-            f"--host-dir ({host_path}) must be outside and must not enclose --repo ({repo_path})"
-        )
-    if host_path == out_path or out_path.is_relative_to(host_path):
-        raise HostProtocolError(
-            f"--host-dir ({host_path}) must not equal or enclose --out ({out_path})"
-        )
+    _assert_host_dir_disjoint(
+        host_path,
+        repo_path=repo_path,
+        out_path=out_path,
+        action_desc="use",
+    )
     return host_path
+
+
+def _remove_owned_host_artifacts(host_path: Path) -> None:
+    """Remove session.json and owned subdirs, then rmdir ``host_path`` if empty."""
+    session_file = host_path / "session.json"
+    if session_file.is_symlink() or session_file.is_file():
+        session_file.unlink()
+    for subdir in _HOST_SUBDIRS:
+        sub_path = host_path / subdir
+        if sub_path.is_symlink() or sub_path.is_file():
+            sub_path.unlink()
+        elif sub_path.is_dir():
+            shutil.rmtree(sub_path)
+    if not any(host_path.iterdir()):
+        host_path.rmdir()
 
 
 def cleanup_host_dir(
@@ -240,22 +264,14 @@ def cleanup_host_dir(
     repo: str | Path,
     out_dir: str | Path,
 ) -> bool:
-    """Delete ``<host-dir>`` session artifacts safely on completion or terminal failure."""
-    if isinstance(host_dir, str):
-        if not host_dir.strip() or "\x00" in host_dir:
-            raise HostProtocolError(f"Invalid path for --host-dir: {host_dir!r}")
-        raw_host = Path(host_dir)
-    elif isinstance(host_dir, Path):
-        raw_host_str = str(host_dir)
-        if not raw_host_str.strip() or "\x00" in raw_host_str:
-            raise HostProtocolError(f"Invalid path for --host-dir: {raw_host_str!r}")
-        raw_host = host_dir
-    else:
-        raise HostProtocolError(
-            f"--host-dir must be a path or string, got {type(host_dir).__name__}"
-        )
+    """Delete ``<host-dir>`` session artifacts safely on completion or terminal failure.
 
+    When passed an unresolved symlink, removes any owned session artifacts from
+    a session-marked target first (leaving unrelated target files untouched) and
+    then unlinks the symlink itself.
+    """
     host_path = _validate_nonempty_path_arg(host_dir, flag_name="--host-dir")
+    raw_host = Path(host_dir)
     repo_path = _validate_nonempty_path_arg(repo, flag_name="--repo")
     out_path = _validate_nonempty_path_arg(out_dir, flag_name="--out")
     _assert_host_dir_disjoint(
@@ -267,6 +283,8 @@ def cleanup_host_dir(
 
     if raw_host.is_symlink():
         try:
+            if host_path.is_dir() and _is_owned_host_layout(host_path):
+                _remove_owned_host_artifacts(host_path)
             raw_host.unlink()
         except OSError as exc:
             raise HostProtocolError(f"Failed to unlink host symlink {raw_host}: {exc}") from exc
@@ -278,23 +296,11 @@ def cleanup_host_dir(
         if host_path.is_file():
             host_path.unlink()
             return True
-        session_marker = host_path / "session.json"
-        if not session_marker.is_file() and any(host_path.iterdir()):
+        if not _is_owned_host_layout(host_path):
             raise HostProtocolError(
                 f"Refusing to delete non-empty directory without session.json: {host_path}"
             )
-        for name in ("session.json",):
-            entry = host_path / name
-            if entry.is_symlink() or entry.is_file():
-                entry.unlink()
-        for subdir in ("tasks", "answers", "cache"):
-            sub_path = host_path / subdir
-            if sub_path.is_symlink() or sub_path.is_file():
-                sub_path.unlink()
-            elif sub_path.is_dir():
-                shutil.rmtree(sub_path)
-        if not any(host_path.iterdir()):
-            host_path.rmdir()
+        _remove_owned_host_artifacts(host_path)
     except OSError as exc:
         raise HostProtocolError(f"Failed to delete host directory {host_path}: {exc}") from exc
     return True
@@ -796,13 +802,10 @@ class HostSession:
         return self.host_dir / "cache"
 
     def _ensure_layout(self) -> None:
-        if self.host_dir.exists() and not (self.host_dir / "session.json").is_file():
-            allowed = {"tasks", "answers", "cache"}
-            unexpected = [p.name for p in self.host_dir.iterdir() if p.name not in allowed]
-            if unexpected:
-                raise HostProtocolError(
-                    f"Refusing to initialize non-empty --host-dir with unrelated files: {self.host_dir}"
-                )
+        if self.host_dir.exists() and not _is_owned_host_layout(self.host_dir):
+            raise HostProtocolError(
+                f"Refusing to initialize non-empty --host-dir with unrelated files: {self.host_dir}"
+            )
         for path in (self.host_dir, self.tasks_dir, self.answers_dir, self.cache_dir):
             _ensure_not_symlink(path, label=path.name)
             try:
