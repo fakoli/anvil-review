@@ -31,6 +31,13 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
                                └──────────────────┬─────────────────┘
                                                   ▼
                                ┌────────────────────────────────────┐
+                               │ Stage 2.5: Deterministic Pre-Filter│
+                               │   • Parse CANDIDATE_CLAIMS_JSON    │
+                               │   • Bounds/suppression/±3-ln dedup │
+                               │   • Clean-PR fast-path routing     │
+                               └──────────────────┬─────────────────┘
+                                                  ▼
+                               ┌────────────────────────────────────┐
                                │ Stage 3: Skeptical Verifier Judge  │
                                │   • Re-opens every cited file:line │
                                │   • Emits JUDGE_VERDICT_SCHEMA JSON│
@@ -100,7 +107,13 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
   - Only Stage 1 (`explorer`) sees the PR `title` and `commit_log`.
   - Stage 2 specialists and Stage 3 (`verifier_judge`) share a canonical immutable prefix (`build_blind_shared_prefix`: blind target metadata, `diff_stat`, budget notice, language hints, sorted `Trusted-Base Repository Policy`, optional `Stage 0 Context Pack`, and `Full Diff Against Base`) placed strictly ahead of any `Stage 1 Explorer Dossier`, sorted `specialist_reports`, and per-stage `## System Role` instructions in harness stdin payloads (`harnesses._format_role_and_prompt`), while `serialize_json_schema` emits canonical `sort_keys=True` schemas. `pr_body` is accepted for caller compatibility and intentionally ignored by `build_stage_prompt`.
 
-## 3. Stage 3 Judge Schema & Stage 4 Deterministic Verification Gate
+## 3. Stage 2.5 Pre-Filter, Stage 3 Judge Schema & Stage 4 Verification Gate
+
+Stage 2 specialists are instructed to append an optional `CANDIDATE_CLAIMS_JSON` array (`path`, `side`, `line_start`, `line_end`, `severity`, `category`, `title`) alongside concise Markdown analysis. Before launching Stage 3, `pipeline.py` runs zero-LLM Stage 2.5 (`prefilter_candidate_claims` in `src/anvil_review/verify.py`):
+
+1. Parses each specialist's `CANDIDATE_CLAIMS_JSON` block (`parse_candidate_claims`) while falling back to full Markdown whenever structured blocks are absent or malformed.
+2. Normalizes paths and validates repository blob existence and line bounds (`_check_claim_repo_grounding`), drops non-existent/binary/empty/out-of-bounds claims, applies trusted-base `.anvil-review.toml` `[[suppressions]]`, and collapses near-duplicate claims on the same `(path, side)` within `+/- 3` lines (`_collapse_near_duplicate_claims`).
+3. Passes the sanitized Stage 2.5 summary to Stage 3, and activates the compact clean-PR confirmation Stage 3 prompt **only** when zero specialists failed, every active specialist emitted valid structured claims (`all_structured_valid == True`), and zero actionable (`blocker`/`should_fix`) candidate claims remain.
 
 Stage 3 (`verifier_judge`) is required to emit a single JSON object conforming to `JUDGE_VERDICT_SCHEMA` (`schema_version = "1.0"`, `recommendation` in `{"Approve", "Changes Requested", "Comment"}`, `summary_markdown`, `findings`, and `dropped_findings`).
 

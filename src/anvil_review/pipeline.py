@@ -66,8 +66,10 @@ from .sandbox import (
 from .verify import (
     Finding,
     JudgeParseError,
+    PreFilterResult,
     VerificationReport,
     parse_judge_verdict,
+    prefilter_candidate_claims,
     verify_judge_verdict,
 )
 
@@ -1031,6 +1033,9 @@ def run_review_pipeline(
     receipts_lock = threading.Lock()
     verification_report: VerificationReport | None = None
     verification_report_dict: dict[str, Any] | None = None
+    prefilter_report: PreFilterResult | None = None
+    prefilter_report_dict: dict[str, Any] | None = None
+    clean_pr_fast_path = False
     summary = ReviewSummary(recommendation="Comment")
     status = "completed"
     status_reason = ""
@@ -1371,6 +1376,33 @@ def run_review_pipeline(
                     notes.append(status_reason)
                     summary = ReviewSummary(recommendation="Error")
                 else:
+                    stage3_prefilter_summary: PreFilterResult | None = None
+                    if active_specialists and spec_outputs:
+                        try:
+                            prefilter_report = prefilter_candidate_claims(
+                                spec_outputs,
+                                repo=repo_path,
+                                diff_ctx=diff_ctx,
+                                repo_policy=repo_policy,
+                                expected_specialists=active_specialists,
+                            )
+                        except Exception as exc:
+                            notes.append(
+                                "Stage 2.5 pre-filter failed; falling back to full Markdown "
+                                f"({type(exc).__name__})"
+                            )
+                            prefilter_report = None
+                        else:
+                            prefilter_report_dict = prefilter_report.to_dict()
+                            if prefilter_report.has_any_structured:
+                                stage3_prefilter_summary = prefilter_report
+                            clean_pr_fast_path = (
+                                not failed_specialists
+                                and len(spec_outputs) == len(active_specialists)
+                                and prefilter_report.all_structured_valid
+                                and prefilter_report.actionable_count == 0
+                            )
+
                     judge_harness = _resolve_stage_harness(
                         "verifier_judge", harness_name, overrides, instances
                     )
@@ -1386,6 +1418,8 @@ def run_review_pipeline(
                         include_language_hints=include_language_hints,
                         context_pack=context_pack_md,
                         pr_body=pr_body,
+                        prefilter_summary=stage3_prefilter_summary,
+                        clean_pr_fast_path=clean_pr_fast_path,
                     )
                     # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
                     if (
@@ -1682,6 +1716,8 @@ def run_review_pipeline(
         "stage_models": used_models,
         "stage_efforts": used_efforts,
         "summary": round_dict["summary"],
+        "prefilter_report": prefilter_report_dict,
+        "clean_pr_fast_path": clean_pr_fast_path,
         "verification_report": verification_report_dict,
         "stages": {k: v.exit_code for k, v in stage_artifacts.items()},
         "outputs": rendered,

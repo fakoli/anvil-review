@@ -41,6 +41,20 @@ _TOP_LEVEL_REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 
+CANDIDATE_CLAIM_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "side",
+        "line_start",
+        "line_end",
+        "severity",
+        "category",
+        "title",
+    }
+)
+DEFAULT_PREFILTER_LINE_TOLERANCE = 3
+_MAX_CANDIDATE_CLAIMS = 500
+
 _FINDING_REQUIRED_KEYS: frozenset[str] = frozenset(
     {
         "finding_id",
@@ -67,6 +81,9 @@ _MAX_RAW_KEYS = 32
 _MAX_RAW_KEY_LEN = 100
 
 _FENCE_OPEN_RE = re.compile(r"```([a-zA-Z0-9_-]*)\s*\r?\n")
+_CANDIDATE_CLAIMS_MARKER_RE = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:(?P<fence>`{3,})[ \t]*)?CANDIDATE_CLAIMS_JSON\b[ \t]*:?[ \t]*(?P<tail>.*)$"
+)
 _LINE_REF_RE = re.compile(
     r"\b(?:lines?|ln)\s*(?:#\s*)?\d+(?:\s*[-–:]\s*\d+)?\b",
     re.IGNORECASE,
@@ -309,6 +326,111 @@ class VerificationReport:
             counts={str(k): int(v) for k, v in data.get("counts", {}).items()},
             notes=[str(n) for n in data.get("notes", [])],
             parse_mode=str(data.get("parse_mode", "json")),
+        )
+
+
+@dataclass(slots=True)
+class CandidateClaim:
+    """Normalized Stage 2 candidate claim parsed from ``CANDIDATE_CLAIMS_JSON``."""
+
+    path: str
+    side: str
+    line_start: int
+    line_end: int
+    severity: str
+    category: str
+    title: str
+    source_stages: list[str] = field(default_factory=list)
+    related_titles: list[str] = field(default_factory=list)
+    inline_eligible: bool = False
+    suppression_rule: str | None = None
+    schema_version: str = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the CandidateClaim to a JSON-compatible dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CandidateClaim:
+        """Reconstruct a CandidateClaim from a serialized dictionary."""
+        if not isinstance(data, Mapping):
+            raise ValueError("CandidateClaim payload must be a mapping")
+        line_start = data["line_start"]
+        line_end = data["line_end"]
+        if not _is_strict_int(line_start) or not _is_strict_int(line_end):
+            raise ValueError("CandidateClaim line_start and line_end must be integers")
+        return cls(
+            path=str(data["path"]),
+            side=str(data["side"]),
+            line_start=line_start,
+            line_end=line_end,
+            severity=str(data["severity"]),
+            category=str(data["category"]),
+            title=str(data["title"]),
+            source_stages=[str(s) for s in data.get("source_stages", [])],
+            related_titles=[str(t) for t in data.get("related_titles", [])],
+            inline_eligible=bool(data.get("inline_eligible", False)),
+            suppression_rule=(
+                str(data["suppression_rule"])
+                if data.get("suppression_rule") is not None
+                else None
+            ),
+            schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
+        )
+
+
+@dataclass(slots=True)
+class PreFilterResult:
+    """Zero-LLM Stage 2.5 deterministic pre-filter output."""
+
+    schema_version: str = SCHEMA_VERSION
+    specialist_status: dict[str, str] = field(default_factory=dict)
+    all_structured_valid: bool = False
+    has_any_structured: bool = False
+    candidates: list[CandidateClaim] = field(default_factory=list)
+    suppressed_claims: list[CandidateClaim] = field(default_factory=list)
+    dropped_claims: list[DroppedFinding] = field(default_factory=list)
+    actionable_count: int = 0
+    non_actionable_count: int = 0
+    counts: dict[str, int] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    def to_markdown(self) -> str:
+        """Render a bounded, sanitized Markdown summary for Stage 3."""
+        return format_prefilter_summary_markdown(self)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the PreFilterResult to a JSON-compatible dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PreFilterResult:
+        """Reconstruct a PreFilterResult from a serialized dictionary."""
+        if not isinstance(data, Mapping):
+            raise ValueError("PreFilterResult payload must be a mapping")
+        return cls(
+            schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
+            specialist_status={
+                str(k): str(v) for k, v in (data.get("specialist_status") or {}).items()
+            },
+            all_structured_valid=bool(data.get("all_structured_valid", False)),
+            has_any_structured=bool(data.get("has_any_structured", False)),
+            candidates=[
+                CandidateClaim.from_dict(item)
+                for item in (data.get("candidates") or [])
+            ],
+            suppressed_claims=[
+                CandidateClaim.from_dict(item)
+                for item in (data.get("suppressed_claims") or [])
+            ],
+            dropped_claims=[
+                DroppedFinding.from_dict(item)
+                for item in (data.get("dropped_claims") or [])
+            ],
+            actionable_count=int(data.get("actionable_count", 0)),
+            non_actionable_count=int(data.get("non_actionable_count", 0)),
+            counts={str(k): int(v) for k, v in (data.get("counts") or {}).items()},
+            notes=[str(n) for n in (data.get("notes") or [])],
         )
 
 
@@ -944,21 +1066,22 @@ def _lookup_file_diff(
     return by_path.get(path)
 
 
-def _is_inline_eligible(
-    finding: Finding,
+def _is_inline_eligible_span(
+    path: str,
+    side: str,
+    line_start: int,
+    line_end: int,
     by_path: dict[str, FileDiff],
     by_old_path: dict[str, FileDiff],
 ) -> bool:
-    fd = _lookup_file_diff(finding.path, finding.side, by_path, by_old_path)
+    fd = _lookup_file_diff(path, side, by_path, by_old_path)
     if fd is None or fd.is_binary:
         return False
 
-    line_start = finding.line_start
-    line_end = finding.line_end
     span_len = line_end - line_start + 1
 
     if fd.hunks:
-        if finding.side == "RIGHT":
+        if side == "RIGHT":
             for hunk in fd.hunks:
                 if hunk.right_lines:
                     if span_len <= len(hunk.right_lines) and all(
@@ -988,12 +1111,107 @@ def _is_inline_eligible(
 
     commentable = (
         fd.right_commentable_lines
-        if finding.side == "RIGHT"
+        if side == "RIGHT"
         else fd.left_commentable_lines
     )
     if not commentable or span_len > len(commentable):
         return False
     return all(ln in commentable for ln in range(line_start, line_end + 1))
+
+
+def _is_inline_eligible(
+    finding: Finding,
+    by_path: dict[str, FileDiff],
+    by_old_path: dict[str, FileDiff],
+) -> bool:
+    return _is_inline_eligible_span(
+        finding.path,
+        finding.side,
+        finding.line_start,
+        finding.line_end,
+        by_path,
+        by_old_path,
+    )
+
+
+def _check_claim_repo_grounding(
+    *,
+    path: str,
+    side: str,
+    line_start: int,
+    line_end: int,
+    severity: str,
+    repo_path: Path,
+    head_rev: str,
+    left_rev: str,
+    by_path: dict[str, FileDiff],
+    by_old_path: dict[str, FileDiff],
+    blob_cache: dict[tuple[str, str], _BlobInfo],
+) -> tuple[str | None, bool, str | None]:
+    """Validate claim fields against git blobs and return ``(norm_path, inline_eligible, drop_reason)``."""
+    if severity not in VALID_SEVERITIES:
+        return None, False, "invalid_severity"
+    if side not in VALID_SIDES:
+        return None, False, "invalid_side"
+    if (
+        not _is_strict_int(line_start)
+        or not _is_strict_int(line_end)
+        or line_start < 1
+        or line_end < 1
+        or line_start > line_end
+    ):
+        return None, False, "invalid_line_range"
+
+    norm_path = _normalize_finding_path(path)
+    if norm_path is None:
+        return None, False, "invalid_path"
+
+    if side == "RIGHT":
+        rev = head_rev
+        lookup_path = norm_path
+        missing_reason = "missing_path_at_head"
+    else:
+        rev = left_rev
+        fd_match = by_path.get(norm_path)
+        if (
+            fd_match is not None
+            and fd_match.status in ("R", "C")
+            and fd_match.old_path
+        ):
+            norm_old = _normalize_finding_path(fd_match.old_path)
+            lookup_path = norm_old or norm_path
+        else:
+            lookup_path = norm_path
+        missing_reason = "missing_path_at_base"
+
+    blob = _inspect_git_blob(
+        repo_path,
+        rev,
+        lookup_path,
+        missing_reason=missing_reason,
+        cache=blob_cache,
+    )
+    if not blob.exists or not blob.is_regular:
+        return norm_path, False, blob.reason or missing_reason
+
+    fd_diff = _lookup_file_diff(norm_path, side, by_path, by_old_path)
+    if blob.is_binary or (fd_diff is not None and fd_diff.is_binary):
+        return norm_path, False, "binary_file"
+
+    if blob.line_count == 0:
+        return norm_path, False, "empty_file"
+
+    if line_end > blob.line_count:
+        return (
+            norm_path,
+            False,
+            f"line_out_of_bounds: cited {line_start}-{line_end} > max_lines={blob.line_count}",
+        )
+
+    inline_eligible = _is_inline_eligible_span(
+        norm_path, side, line_start, line_end, by_path, by_old_path
+    )
+    return norm_path, inline_eligible, None
 
 
 def _normalize_anchor_text(text: str) -> str:
@@ -1181,7 +1399,10 @@ def _is_safe_title_regex(pattern: str) -> bool:
     return True
 
 
-def _matches_suppression_rule(finding: Finding, rule: SuppressionRule) -> bool:
+def _matches_suppression_rule(
+    finding: Finding | CandidateClaim,
+    rule: SuppressionRule,
+) -> bool:
     if not any((rule.path_glob, rule.category, rule.severity, rule.title_pattern)):
         return False
     if rule.path_glob is not None and not glob_match(rule.path_glob, finding.path):
@@ -1203,6 +1424,16 @@ def _matches_suppression_rule(finding: Finding, rule: SuppressionRule) -> bool:
     return True
 
 
+def _find_matching_suppression_rule(
+    claim: Finding | CandidateClaim,
+    suppressions: Sequence[SuppressionRule],
+) -> SuppressionRule | None:
+    for rule in suppressions:
+        if _matches_suppression_rule(claim, rule):
+            return rule
+    return None
+
+
 def _apply_suppressions(
     findings: list[Finding],
     suppressions: Sequence[SuppressionRule],
@@ -1213,11 +1444,7 @@ def _apply_suppressions(
     active: list[Finding] = []
     suppressed: list[Finding] = []
     for finding in findings:
-        matched_rule: SuppressionRule | None = None
-        for rule in suppressions:
-            if _matches_suppression_rule(finding, rule):
-                matched_rule = rule
-                break
+        matched_rule = _find_matching_suppression_rule(finding, suppressions)
         if matched_rule is None:
             active.append(finding)
         else:
@@ -1323,94 +1550,28 @@ def verify_judge_verdict(
     valid_findings: list[Finding] = []
     for raw_finding in parsed_verdict.findings:
         finding = _copy_finding(raw_finding)
-
-        if finding.severity not in VALID_SEVERITIES:
-            dropped_deterministic.append(
-                _make_dropped_from_finding(finding, reason="invalid_severity")
-            )
-            continue
-        if finding.side not in VALID_SIDES:
-            dropped_deterministic.append(
-                _make_dropped_from_finding(finding, reason="invalid_side")
-            )
-            continue
-        if (
-            not _is_strict_int(finding.line_start)
-            or not _is_strict_int(finding.line_end)
-            or finding.line_start < 1
-            or finding.line_end < 1
-            or finding.line_start > finding.line_end
-        ):
-            dropped_deterministic.append(
-                _make_dropped_from_finding(finding, reason="invalid_line_range")
-            )
-            continue
-
-        norm_path = _normalize_finding_path(finding.path)
-        if norm_path is None:
-            dropped_deterministic.append(
-                _make_dropped_from_finding(finding, reason="invalid_path")
-            )
-            continue
-        finding.path = norm_path
-
-        if finding.side == "RIGHT":
-            rev = head_rev
-            lookup_path = norm_path
-            missing_reason = "missing_path_at_head"
-        else:
-            rev = left_rev
-            fd_match = by_path.get(norm_path)
-            if (
-                fd_match is not None
-                and fd_match.status in ("R", "C")
-                and fd_match.old_path
-            ):
-                norm_old = _normalize_finding_path(fd_match.old_path)
-                lookup_path = norm_old or norm_path
-            else:
-                lookup_path = norm_path
-            missing_reason = "missing_path_at_base"
-
-        blob = _inspect_git_blob(
-            repo_path,
-            rev,
-            lookup_path,
-            missing_reason=missing_reason,
-            cache=blob_cache,
+        norm_path, inline_eligible, drop_reason = _check_claim_repo_grounding(
+            path=finding.path,
+            side=finding.side,
+            line_start=finding.line_start,
+            line_end=finding.line_end,
+            severity=finding.severity,
+            repo_path=repo_path,
+            head_rev=head_rev,
+            left_rev=left_rev,
+            by_path=by_path,
+            by_old_path=by_old_path,
+            blob_cache=blob_cache,
         )
-        if not blob.exists or not blob.is_regular:
+        if norm_path is not None:
+            finding.path = norm_path
+        if drop_reason is not None:
             dropped_deterministic.append(
-                _make_dropped_from_finding(finding, reason=blob.reason or missing_reason)
+                _make_dropped_from_finding(finding, reason=drop_reason)
             )
             continue
 
-        fd_diff = _lookup_file_diff(norm_path, finding.side, by_path, by_old_path)
-        if blob.is_binary or (fd_diff is not None and fd_diff.is_binary):
-            dropped_deterministic.append(
-                _make_dropped_from_finding(finding, reason="binary_file")
-            )
-            continue
-
-        if blob.line_count == 0:
-            dropped_deterministic.append(
-                _make_dropped_from_finding(finding, reason="empty_file")
-            )
-            continue
-
-        if finding.line_end > blob.line_count:
-            dropped_deterministic.append(
-                _make_dropped_from_finding(
-                    finding,
-                    reason=(
-                        f"line_out_of_bounds: cited {finding.line_start}-{finding.line_end} "
-                        f"> max_lines={blob.line_count}"
-                    ),
-                )
-            )
-            continue
-
-        finding.inline_eligible = _is_inline_eligible(finding, by_path, by_old_path)
+        finding.inline_eligible = inline_eligible
         finding.fingerprint = compute_finding_fingerprint(finding)
         valid_findings.append(finding)
 
@@ -1496,3 +1657,566 @@ def verify_judge_verdict(
         notes=notes,
         parse_mode=parsed_verdict.parse_mode,
     )
+
+
+def _sanitize_inline_text(value: str) -> str:
+    """Escape control characters and XML/HTML angle brackets on one line."""
+    out: list[str] = []
+    for ch in value:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\x{ord(ch):02x}")
+        elif ch == "<":
+            out.append("&lt;")
+        elif ch == ">":
+            out.append("&gt;")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _has_closing_fence_len(text: str, pos: int, fence_len: int = 3) -> bool:
+    length = len(text)
+    while pos < length and text[pos].isspace():
+        pos += 1
+    end = pos
+    while end < length and text[end] == "`":
+        end += 1
+    return (end - pos) >= fence_len
+
+
+def _extract_candidate_claims_json(
+    raw_output: str,
+) -> tuple[str, Any, str | None]:
+    """Locate and decode the trailing ``CANDIDATE_CLAIMS_JSON`` block, if present."""
+    if not isinstance(raw_output, str) or not raw_output.strip():
+        return "absent", None, None
+    if len(raw_output) > _MAX_JUDGE_OUTPUT_CHARS:
+        return "malformed", None, "Candidate output exceeds maximum size"
+
+    marker_re = re.compile(
+        r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:(?P<fence>`{3,})[ \t]*)?"
+        r"(?:\*{1,2}|_{1,2})?CANDIDATE_CLAIMS_JSON(?:\*{1,2}|_{1,2})?[ \t]*:?[ \t]*"
+        r"(?:\*{1,2}|_{1,2})?[ \t]*(?P<tail>.*)$"
+    )
+    matches = list(marker_re.finditer(raw_output))
+    if not matches:
+        return "absent", None, None
+
+    match = matches[-1]
+    fence = match.group("fence")
+    tail = match.group("tail")
+    tail_stripped = tail.strip()
+    decoder = json.JSONDecoder()
+
+    def _decode_at(start_pos: int, *, fence_len: int | None) -> tuple[str, Any, str | None]:
+        pos = start_pos
+        length = len(raw_output)
+        while pos < length and raw_output[pos].isspace():
+            pos += 1
+        if pos >= length or raw_output[pos] not in ("[", "{"):
+            return "malformed", None, "expected '[' or '{' in CANDIDATE_CLAIMS_JSON block"
+        try:
+            parsed, end_idx = decoder.raw_decode(raw_output, pos)
+        except json.JSONDecodeError as exc:
+            return "malformed", None, f"invalid JSON in CANDIDATE_CLAIMS_JSON: {exc}"
+        if fence_len is not None and not _has_closing_fence_len(raw_output, end_idx, fence_len):
+            return "malformed", None, "missing closing code fence for CANDIDATE_CLAIMS_JSON"
+        return "json", parsed, None
+
+    if fence:
+        if tail_stripped:
+            if tail_stripped[0] in ("[", "{"):
+                return _decode_at(match.start("tail"), fence_len=len(fence))
+            return "malformed", None, "unexpected header text on CANDIDATE_CLAIMS_JSON fence"
+        return _decode_at(match.end(), fence_len=len(fence))
+
+    if tail_stripped:
+        if tail_stripped[0] in ("[", "{"):
+            return _decode_at(match.start("tail"), fence_len=None)
+        fence_tail = re.match(r"^[ \t]*(`{3,})[a-zA-Z0-9_-]*[ \t]*$", tail)
+        if fence_tail:
+            return _decode_at(match.end(), fence_len=len(fence_tail.group(1)))
+        return "malformed", None, "unexpected text after CANDIDATE_CLAIMS_JSON marker"
+
+    pos = match.end()
+    length = len(raw_output)
+    while pos < length and raw_output[pos].isspace():
+        pos += 1
+    if pos >= length:
+        return "malformed", None, "empty CANDIDATE_CLAIMS_JSON block"
+
+    open_fence = re.match(r"(`{3,})[a-zA-Z0-9_-]*[ \t]*(?:\r?\n|$)", raw_output[pos:])
+    if open_fence:
+        return _decode_at(pos + open_fence.end(), fence_len=len(open_fence.group(1)))
+    if raw_output[pos] in ("[", "{"):
+        return _decode_at(pos, fence_len=None)
+    return "malformed", None, "missing JSON payload after CANDIDATE_CLAIMS_JSON marker"
+
+
+def _make_dropped_candidate_from_raw(
+    raw: Any,
+    *,
+    stage_name: str,
+    reason: str,
+) -> DroppedFinding:
+    dropped = _make_dropped_from_raw(raw, reason=reason)
+    if stage_name:
+        if not dropped.source_stage:
+            dropped.source_stage = stage_name
+        if stage_name not in dropped.source_stages:
+            dropped.source_stages = [stage_name, *dropped.source_stages]
+    return dropped
+
+
+def _validate_candidate_claim_item(
+    raw: Any,
+    *,
+    stage_name: str,
+) -> tuple[CandidateClaim | None, DroppedFinding | None]:
+    if not isinstance(raw, Mapping):
+        return None, _make_dropped_candidate_from_raw(
+            raw, stage_name=stage_name, reason="invalid_schema_fields"
+        )
+
+    missing = sorted(CANDIDATE_CLAIM_REQUIRED_KEYS - set(raw.keys()))
+    if missing:
+        return None, _make_dropped_candidate_from_raw(
+            raw,
+            stage_name=stage_name,
+            reason=f"invalid_schema_fields: missing {', '.join(missing)}",
+        )
+
+    for field_name in ("path", "side", "severity", "category", "title"):
+        val = raw.get(field_name)
+        if not isinstance(val, str) or not val.strip():
+            return None, _make_dropped_candidate_from_raw(
+                raw,
+                stage_name=stage_name,
+                reason=f"invalid_schema_fields: {field_name} must be a non-empty string",
+            )
+
+    side = raw["side"].strip().upper()
+    if side not in VALID_SIDES:
+        return None, _make_dropped_candidate_from_raw(
+            raw, stage_name=stage_name, reason="invalid_side"
+        )
+
+    severity = raw["severity"].strip().lower()
+    if severity not in VALID_SEVERITIES:
+        return None, _make_dropped_candidate_from_raw(
+            raw, stage_name=stage_name, reason="invalid_severity"
+        )
+
+    line_start = raw["line_start"]
+    line_end = raw["line_end"]
+    if not _is_strict_int(line_start) or not _is_strict_int(line_end):
+        return None, _make_dropped_candidate_from_raw(
+            raw,
+            stage_name=stage_name,
+            reason="invalid_schema_fields: line_start/line_end must be integers",
+        )
+    if line_start < 1 or line_end < 1 or line_start > line_end:
+        return None, _make_dropped_candidate_from_raw(
+            raw, stage_name=stage_name, reason="invalid_line_range"
+        )
+
+    claim = CandidateClaim(
+        path=raw["path"],
+        side=side,
+        line_start=line_start,
+        line_end=line_end,
+        severity=severity,
+        category=raw["category"].strip(),
+        title=raw["title"].strip(),
+        source_stages=[stage_name] if stage_name else [],
+        schema_version=SCHEMA_VERSION,
+    )
+    return claim, None
+
+
+def parse_candidate_claims(
+    raw_output: str,
+    *,
+    stage_name: str = "",
+) -> tuple[str, list[CandidateClaim], list[DroppedFinding], list[str]]:
+    """Parse one Stage 2 specialist's optional ``CANDIDATE_CLAIMS_JSON`` block.
+
+    Returns ``(status, claims, invalid_drops, notes)`` where ``status`` is one of
+    ``"parsed"``, ``"parsed_partial"``, ``"malformed"``, or ``"absent"``.
+    """
+    mode, parsed, err = _extract_candidate_claims_json(raw_output)
+    if mode == "absent":
+        return "absent", [], [], []
+    label = stage_name or "specialist"
+    if mode == "malformed":
+        return "malformed", [], [], [f"Stage {label}: {err}"]
+
+    raw_items: list[Any] | None = None
+    if isinstance(parsed, list):
+        raw_items = parsed
+    elif isinstance(parsed, dict):
+        for key in ("claims", "candidate_claims", "findings"):
+            candidate_list = parsed.get(key)
+            if isinstance(candidate_list, list):
+                raw_items = candidate_list
+                break
+
+    if raw_items is None:
+        return (
+            "malformed",
+            [],
+            [],
+            [f"Stage {label}: CANDIDATE_CLAIMS_JSON must be a JSON array"],
+        )
+
+    notes: list[str] = []
+    truncated = False
+    if len(raw_items) > _MAX_CANDIDATE_CLAIMS:
+        raw_items = raw_items[:_MAX_CANDIDATE_CLAIMS]
+        truncated = True
+        notes.append(
+            f"Stage {label}: CANDIDATE_CLAIMS_JSON exceeded {_MAX_CANDIDATE_CLAIMS} items; truncated."
+        )
+
+    claims: list[CandidateClaim] = []
+    invalid_drops: list[DroppedFinding] = []
+    for idx, item in enumerate(raw_items):
+        claim, dropped = _validate_candidate_claim_item(item, stage_name=stage_name)
+        if claim is not None:
+            claims.append(claim)
+        elif dropped is not None:
+            invalid_drops.append(dropped)
+            notes.append(
+                f"Stage {label} candidate[{idx}] malformed: {dropped.reason}"
+            )
+
+    status = "parsed_partial" if (invalid_drops or truncated) else "parsed"
+    return status, claims, invalid_drops, notes
+
+
+def _collapse_near_duplicate_claims(
+    claims: Sequence[CandidateClaim],
+    *,
+    line_tolerance: int = DEFAULT_PREFILTER_LINE_TOLERANCE,
+) -> tuple[list[CandidateClaim], list[DroppedFinding]]:
+    """Collapse near-duplicate claims on the same ``(path, side)`` within ``+/- line_tolerance`` lines."""
+    if len(claims) <= 1:
+        return [
+            CandidateClaim.from_dict(c.to_dict()) for c in claims
+        ], []
+
+    tol = max(0, int(line_tolerance))
+    buckets: dict[tuple[str, str], list[tuple[int, CandidateClaim]]] = {}
+    for orig_idx, claim in enumerate(claims):
+        buckets.setdefault((claim.path, claim.side), []).append(
+            (orig_idx, CandidateClaim.from_dict(claim.to_dict()))
+        )
+
+    kept: list[CandidateClaim] = []
+    dropped: list[DroppedFinding] = []
+
+    for bucket in buckets.values():
+        if len(bucket) == 1:
+            kept.append(bucket[0][1])
+            continue
+        bucket.sort(
+            key=lambda item: (
+                -SEVERITY_RANK[item[1].severity],
+                item[1].line_start,
+                item[1].line_end,
+                item[0],
+            )
+        )
+        bucket_kept: list[CandidateClaim] = []
+        for _, candidate in bucket:
+            winner: CandidateClaim | None = None
+            for existing in bucket_kept:
+                if (
+                    existing.line_start <= candidate.line_end + tol
+                    and candidate.line_start <= existing.line_end + tol
+                ):
+                    winner = existing
+                    break
+            if winner is None:
+                bucket_kept.append(candidate)
+            else:
+                winner.source_stages = list(
+                    dict.fromkeys([*winner.source_stages, *candidate.source_stages])
+                )
+                if (
+                    candidate.title
+                    and candidate.title != winner.title
+                    and candidate.title not in winner.related_titles
+                ):
+                    winner.related_titles.append(candidate.title)
+                dropped.append(
+                    DroppedFinding(
+                        title=candidate.title,
+                        path=candidate.path,
+                        line_start=candidate.line_start,
+                        line_end=candidate.line_end,
+                        side=candidate.side,
+                        severity=candidate.severity,
+                        source_stage=(
+                            candidate.source_stages[0] if candidate.source_stages else ""
+                        ),
+                        source_stages=list(candidate.source_stages),
+                        reason=(
+                            f"near_duplicate (within +/-{tol} lines of "
+                            f"{winner.path}:{winner.line_start})"
+                        ),
+                        schema_version=SCHEMA_VERSION,
+                    )
+                )
+        kept.extend(bucket_kept)
+
+    kept.sort(
+        key=lambda c: (
+            -SEVERITY_RANK[c.severity],
+            c.path,
+            c.line_start,
+            c.line_end,
+            c.title,
+        )
+    )
+    return kept, dropped
+
+
+def prefilter_candidate_claims(
+    specialist_outputs: Mapping[str, str],
+    *,
+    repo: str | Path,
+    diff_ctx: DiffContext,
+    repo_policy: RepoPolicy | None = None,
+    expected_specialists: Sequence[str] | None = None,
+    line_tolerance: int = DEFAULT_PREFILTER_LINE_TOLERANCE,
+) -> PreFilterResult:
+    """Run zero-LLM Stage 2.5 pre-filtering on Stage 2 ``CANDIDATE_CLAIMS_JSON`` blocks."""
+    repo_path = Path(repo).resolve()
+    head_rev = _validate_git_ref(diff_ctx.head_sha, allow_worktree=True)
+    left_source = diff_ctx.merge_base_sha or diff_ctx.base_sha
+    left_rev = _validate_git_ref(left_source, allow_worktree=False)
+
+    by_path, by_old_path = _build_file_diff_indexes(diff_ctx.file_diffs)
+    blob_cache: dict[tuple[str, str], _BlobInfo] = {}
+
+    ordered_present = sorted(specialist_outputs.keys())
+    expected = (
+        list(expected_specialists)
+        if expected_specialists is not None
+        else ordered_present
+    )
+
+    specialist_status: dict[str, str] = {}
+    parsed_claims: list[CandidateClaim] = []
+    dropped_claims: list[DroppedFinding] = []
+    notes: list[str] = []
+    dropped_invalid = 0
+    dropped_missing_path = 0
+    dropped_out_of_bounds = 0
+
+    for spec in ordered_present:
+        st, claims, invalid_drops, parse_notes = parse_candidate_claims(
+            specialist_outputs[spec], stage_name=spec
+        )
+        specialist_status[spec] = st
+        parsed_claims.extend(claims)
+        dropped_claims.extend(invalid_drops)
+        dropped_invalid += len(invalid_drops)
+        notes.extend(parse_notes)
+
+    for spec in expected:
+        if spec not in specialist_status:
+            specialist_status[spec] = "missing"
+
+    has_any_structured = any(
+        st in {"parsed", "parsed_partial", "malformed"}
+        for st in specialist_status.values()
+    )
+    all_structured_valid = bool(expected) and all(
+        specialist_status.get(spec) == "parsed" for spec in expected
+    )
+
+    raw_candidates_count = len(parsed_claims) + len(dropped_claims)
+    grounded_claims: list[CandidateClaim] = []
+    for claim in parsed_claims:
+        norm_path, inline_eligible, drop_reason = _check_claim_repo_grounding(
+            path=claim.path,
+            side=claim.side,
+            line_start=claim.line_start,
+            line_end=claim.line_end,
+            severity=claim.severity,
+            repo_path=repo_path,
+            head_rev=head_rev,
+            left_rev=left_rev,
+            by_path=by_path,
+            by_old_path=by_old_path,
+            blob_cache=blob_cache,
+        )
+        if norm_path is not None:
+            claim.path = norm_path
+        if drop_reason is not None:
+            if drop_reason in {"invalid_path", "invalid_line_range", "invalid_severity", "invalid_side"}:
+                dropped_invalid += 1
+            elif drop_reason.startswith("line_out_of_bounds"):
+                dropped_out_of_bounds += 1
+            else:
+                dropped_missing_path += 1
+            dropped_claims.append(
+                DroppedFinding(
+                    title=claim.title,
+                    path=claim.path,
+                    line_start=claim.line_start,
+                    line_end=claim.line_end,
+                    side=claim.side,
+                    severity=claim.severity,
+                    source_stage=claim.source_stages[0] if claim.source_stages else "",
+                    source_stages=list(claim.source_stages),
+                    reason=drop_reason,
+                    schema_version=SCHEMA_VERSION,
+                )
+            )
+            continue
+
+        claim.inline_eligible = inline_eligible
+        grounded_claims.append(claim)
+
+    suppressions = repo_policy.suppressions if repo_policy is not None else []
+    unsuppressed_claims: list[CandidateClaim] = []
+    suppressed_claims: list[CandidateClaim] = []
+    for claim in grounded_claims:
+        matched_rule = _find_matching_suppression_rule(claim, suppressions)
+        if matched_rule is None:
+            unsuppressed_claims.append(claim)
+        else:
+            claim.suppression_rule = _format_suppression_rule(matched_rule)
+            suppressed_claims.append(claim)
+
+    merged_claims, duplicate_drops = _collapse_near_duplicate_claims(
+        unsuppressed_claims, line_tolerance=line_tolerance
+    )
+    dropped_claims.extend(duplicate_drops)
+    dropped_duplicate = len(duplicate_drops)
+
+    blockers = sum(1 for c in merged_claims if c.severity == "blocker")
+    should_fix = sum(1 for c in merged_claims if c.severity == "should_fix")
+    subtract = sum(1 for c in merged_claims if c.severity == "subtract")
+    nits = sum(1 for c in merged_claims if c.severity == "nit")
+    actionable_count = blockers + should_fix
+    non_actionable_count = subtract + nits
+
+    counts = {
+        "raw_candidates": raw_candidates_count,
+        "merged_candidates": len(merged_claims),
+        "actionable": actionable_count,
+        "non_actionable": non_actionable_count,
+        "blockers": blockers,
+        "should_fix": should_fix,
+        "subtract": subtract,
+        "nits": nits,
+        "dropped_invalid": dropped_invalid,
+        "dropped_missing_path": dropped_missing_path,
+        "dropped_out_of_bounds": dropped_out_of_bounds,
+        "dropped_suppressed": len(suppressed_claims),
+        "dropped_duplicate": dropped_duplicate,
+        "dropped_total": len(dropped_claims) + len(suppressed_claims),
+    }
+
+    return PreFilterResult(
+        schema_version=SCHEMA_VERSION,
+        specialist_status={k: specialist_status[k] for k in sorted(specialist_status)},
+        all_structured_valid=all_structured_valid,
+        has_any_structured=has_any_structured,
+        candidates=merged_claims,
+        suppressed_claims=suppressed_claims,
+        dropped_claims=dropped_claims,
+        actionable_count=actionable_count,
+        non_actionable_count=non_actionable_count,
+        counts=counts,
+        notes=notes,
+    )
+
+
+def format_prefilter_summary_markdown(
+    result: PreFilterResult,
+    *,
+    clean_pr_fast_path: bool = False,
+) -> str:
+    """Format a sanitized, bounded Markdown summary of Stage 2.5 pre-filter output."""
+    counts = result.counts
+    status_items = ", ".join(
+        f"{_sanitize_inline_text(k)}={_sanitize_inline_text(v)}"
+        for k, v in sorted(result.specialist_status.items())
+    ) or "(none)"
+    lines = [
+        "## Stage 2.5 Deterministic Pre-Filter Summary",
+        f"- Clean-PR fast path: `{'active' if clean_pr_fast_path else 'inactive'}`",
+        f"- Specialist structured claims status: {status_items}",
+        (
+            "- Candidate counts: "
+            f"raw={int(counts.get('raw_candidates', 0))}, "
+            f"remaining={int(counts.get('merged_candidates', len(result.candidates)))} "
+            f"(actionable={result.actionable_count}, "
+            f"non_actionable={result.non_actionable_count}), "
+            f"dropped_invalid={int(counts.get('dropped_invalid', 0))}, "
+            f"dropped_missing_path={int(counts.get('dropped_missing_path', 0))}, "
+            f"dropped_out_of_bounds={int(counts.get('dropped_out_of_bounds', 0))}, "
+            f"dropped_suppressed={int(counts.get('dropped_suppressed', len(result.suppressed_claims)))}, "
+            f"dropped_duplicate={int(counts.get('dropped_duplicate', 0))}"
+        ),
+    ]
+
+    if result.candidates:
+        lines.append("- Merged candidate claims (verify against repository lines):")
+        for idx, claim in enumerate(result.candidates, start=1):
+            span = (
+                f"{claim.line_start}"
+                if claim.line_start == claim.line_end
+                else f"{claim.line_start}-{claim.line_end}"
+            )
+            hunk_tag = "in_diff_hunk" if claim.inline_eligible else "outside_diff_hunk"
+            sources = ", ".join(
+                _sanitize_inline_text(s) for s in claim.source_stages
+            ) or "unknown"
+            safe_path = _sanitize_inline_text(claim.path).replace("`", "\\`")
+            safe_cat = _sanitize_inline_text(claim.category)
+            safe_title = _sanitize_inline_text(claim.title)
+            entry = (
+                f"  {idx}. [{claim.severity}] `{safe_path}:{span}` "
+                f"({claim.side}, {safe_cat}, {hunk_tag}) — {safe_title} "
+                f"(sources: {sources})"
+            )
+            if claim.related_titles:
+                also = "; ".join(
+                    _sanitize_inline_text(t) for t in claim.related_titles[:5]
+                )
+                entry += f" [collapsed titles: {also}]"
+            lines.append(entry)
+    else:
+        lines.append("- Merged candidate claims: none")
+
+    pruned_items: list[str] = []
+    for sup in result.suppressed_claims[:10]:
+        safe_path = _sanitize_inline_text(sup.path).replace("`", "\\`")
+        safe_title = _sanitize_inline_text(sup.title)
+        safe_rule = _sanitize_inline_text(sup.suppression_rule or "policy_suppression")
+        pruned_items.append(
+            f"  - `[suppressed]` `{safe_path}:{sup.line_start}` {safe_title} ({safe_rule})"
+        )
+    for drop in result.dropped_claims[:15]:
+        safe_path = _sanitize_inline_text(drop.path or "(unlocated)").replace("`", "\\`")
+        loc = f"{safe_path}:{drop.line_start}" if drop.line_start else safe_path
+        safe_title = _sanitize_inline_text(drop.title or "(untitled)")
+        safe_reason = _sanitize_inline_text(drop.reason)
+        pruned_items.append(f"  - `[dropped]` `{loc}` {safe_title} — {safe_reason}")
+    if pruned_items:
+        lines.append("- Pre-filtered (suppressed/dropped before Stage 3):")
+        lines.extend(pruned_items)
+
+    return "\n".join(lines) + "\n"
