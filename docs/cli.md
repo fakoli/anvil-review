@@ -167,6 +167,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--api-base-url URL` | `"https://api.github.com"` | GitHub REST API base URL. |
 | `--check-name CHECK_NAME` | `"Anvil Review"` | GitHub Check Run name. |
 | `--max-inline-comments N` | `5` | Maximum inline review comments per round. |
+| `--no-repo-activity` | `False` | Disable bounded Stage 0 repo activity / overlap surfacing in explorer prompts. |
 | `--check-config` | `False` | Validate configuration (OpenShell enforcement, `host` harness rejection, model pinning, and GitHub App credentials) and exit without binding ports (`2` on invalid config). |
 | `--json` | `False` | Emit JSON output. |
 

@@ -318,7 +318,9 @@ def test_build_repo_activity_summary_enforces_4096_bytes_and_tag_neutralization(
     assert build_repo_activity_summary(repo_path=repo, base_sha=base_sha, active_files=[]) == ""
 
 
-def test_upsert_pr_preserves_closed_or_merged_state_unless_allow_reopen(tmp_path: Path) -> None:
+def test_upsert_pr_preserves_closed_or_merged_state_and_updates_via_update_pr_state(
+    tmp_path: Path,
+) -> None:
     with QueueStore(tmp_path / "reopen.db") as store:
         idx = RepoIndex(store)
         idx.upsert_pr(
@@ -329,7 +331,7 @@ def test_upsert_pr_preserves_closed_or_merged_state_unless_allow_reopen(tmp_path
             head_sha="sha21",
             files=["a.py"],
         )
-        # Delayed open upsert without allow_reopen keeps merged state intact.
+        # Background open or closed upserts preserve existing merged state.
         idx.upsert_pr(
             "org/repo",
             21,
@@ -338,16 +340,21 @@ def test_upsert_pr_preserves_closed_or_merged_state_unless_allow_reopen(tmp_path
             head_sha="sha21",
             files=["a.py"],
         )
-        assert idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=22) == []
-
-        # Explicit allow_reopen=True transitions closed/merged -> open cleanly.
         idx.upsert_pr(
             "org/repo",
             21,
-            state="open",
-            title="Reopened PR",
+            state="closed",
+            title="Comment issue fallback",
             head_sha="sha21",
             files=["a.py"],
-            allow_reopen=True,
         )
+        assert idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=22) == []
+        row = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/repo", 21),
+        ).fetchone()
+        assert row is not None and row[0] == "merged"
+
+        # Webhook-intake update_pr_state transitions merged/closed -> open cleanly.
+        idx.update_pr_state("org/repo", 21, state="open", title="Reopened PR")
         assert len(idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=22)) == 1

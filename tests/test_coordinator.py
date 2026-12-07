@@ -2078,6 +2078,23 @@ def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Pat
         ).fetchone()
         assert row14_after is not None and row14_after[0] == "merged"
 
+        # Comment rerun on an unindexed closed PR records state='closed' rather than 'open'.
+        coord.enqueue_pr_event(
+            "org/demo",
+            16,
+            pr10_sha,
+            base_ref="main",
+            action_reason="issue_comment.mention",
+            payload={"issue": {"number": 16, "state": "closed", "title": "Historical closed PR"}},
+        )
+        res16 = coord.run_once()
+        assert res16 is not None and res16["status"] == "completed"
+        row16 = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 16),
+        ).fetchone()
+        assert row16 is not None and row16[0] == "closed"
+
         # CoordinatorConfig(include_repo_activity=False) suppresses explorer activity while keeping pr_index upserts.
         coord_off = ReviewCoordinator(
             store,

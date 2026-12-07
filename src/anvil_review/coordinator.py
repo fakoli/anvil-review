@@ -1172,6 +1172,11 @@ class ReviewCoordinator:
             raw_state = str(pr_obj.get("state") or "").strip().lower()
             if raw_state in {"open", "closed", "merged"}:
                 return raw_state
+        issue_obj = payload.get("issue")
+        if isinstance(issue_obj, Mapping):
+            raw_issue_state = str(issue_obj.get("state") or "").strip().lower()
+            if raw_issue_state in {"open", "closed", "merged"}:
+                return raw_issue_state
         return "open"
 
     def _ensure_case_record(
