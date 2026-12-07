@@ -1636,12 +1636,12 @@ def _build_adjudication_prompt(
     system_prompt = (
         "You are an independent offline evaluation adjudicator auditing candidate code-review findings.\n"
         "For each candidate finding below, inspect the actual repository files at the checked-out HEAD "
-        f"and `git diff {base_ref}..{head_ref}` directly (do not trust the finding summary unverified).\n"
+        f"and `git diff {base_ref}...{head_ref}` directly (do not trust the finding summary unverified).\n"
         "Classify each candidate finding strictly into one of two verdicts:\n"
         "- `valid_unannotated_defect`: A concrete, demonstrable, non-trivial defect (correctness bug, "
         "crash/null-deref, security/fail-open flaw, data loss/corruption, race condition, resource/file-descriptor leak, "
         "or broken runtime API/state contract) that actually exists in the code changed or exposed by "
-        f"`git diff {base_ref}..{head_ref}` at the cited location.\n"
+        f"`git diff {base_ref}...{head_ref}` at the cited location.\n"
         "- `false_positive`: Anything else — including false or misread code claims, unreachable scenarios, "
         "intentional documented behavior, pre-existing untouched code unrelated to the diff, documentation/changelog/"
         "comment nits, test-only suggestions, style/refactor preferences, speculative defensive hardening, or duplicates "
@@ -1666,7 +1666,7 @@ def _build_adjudication_prompt(
         )
     user_prompt = (
         f"Case ID: {case.case_id}\n"
-        f"Git diff range: {base_ref}..{head_ref}\n"
+        f"Git diff range: {base_ref}...{head_ref}\n"
         f"PR Title: {redact_text(case.title)}\n\n"
         "Verify each unmatched finding below against the repository source files and diff, then return "
         "`{\"verdicts\": [{\"finding_index\": ..., \"verdict\": ..., \"reason\": ...}]}` covering every "
@@ -1714,6 +1714,7 @@ def _parse_adjudication_response(
         return {}, ["Adjudicator output did not contain a valid JSON object with 'verdicts'"]
 
     expected_set = set(expected_indices)
+    seen_indices: set[int] = set()
     out: dict[int, tuple[str, str]] = {}
     for entry in parsed["verdicts"]:
         if not isinstance(entry, Mapping):
@@ -1723,8 +1724,11 @@ def _parse_adjudication_response(
         if not _is_strict_int(f_idx) or f_idx not in expected_set:
             errors.append(f"Adjudicator emitted unexpected finding_index={f_idx!r}")
             continue
-        if f_idx in out:
+        if f_idx in seen_indices:
+            out.pop(f_idx, None)
+            errors.append(f"Adjudicator emitted duplicate finding_index={f_idx}")
             continue
+        seen_indices.add(f_idx)
         verdict = entry.get("verdict")
         reason = redact_text(str(entry.get("reason") or "").strip())[:400]
         if verdict not in VALID_ADJUDICATION_VERDICTS:
@@ -1849,6 +1853,70 @@ def _clean_optional_token_map(
         raise EvalConfigError(str(exc)) from exc
 
 
+def _validate_adjudication_config(
+    *,
+    adjudicate_unmatched: bool,
+    judge_harness: str | None,
+    judge_harness_instance: ReviewHarness | None,
+    clean_judge_model: str | None,
+    allow_default_model: bool,
+    review_harness: str,
+    clean_review_model: str | None,
+    clean_harness_models: Mapping[str, str],
+    stage_harnesses: Mapping[str, str] | None,
+    clean_stage_models: Mapping[str, str],
+    independent_judge: bool,
+    uses_llm_judge: bool | None,
+    harness_instances: Mapping[str, ReviewHarness] | None,
+) -> str | None:
+    """Resolve and validate adjudication judge harness, instance name, and independence."""
+    instance_judge_name = (
+        getattr(judge_harness_instance, "name", None)
+        if judge_harness_instance is not None
+        else None
+    )
+    if (
+        judge_harness
+        and instance_judge_name
+        and _norm_opt_str(judge_harness) != _norm_opt_str(instance_judge_name)
+    ):
+        raise EvalConfigError(
+            f"judge_harness={judge_harness!r} conflicts with judge_harness_instance.name={instance_judge_name!r}"
+        )
+    resolved_judge_name = judge_harness or instance_judge_name
+    if adjudicate_unmatched and not resolved_judge_name:
+        raise EvalConfigError(
+            "adjudicate_unmatched=True requires judge_harness (or judge_harness_instance)"
+        )
+    if adjudicate_unmatched:
+        judge_is_mock = (
+            _norm_opt_str(resolved_judge_name) == "mock"
+            or (
+                judge_harness_instance is not None
+                and _is_mock_harness_instance(judge_harness_instance)
+            )
+        )
+        if not allow_default_model and not judge_is_mock and clean_judge_model is None:
+            raise EvalConfigError(
+                "adjudicate_unmatched=True requires explicit judge_model "
+                "(or allow_default_model=True)"
+            )
+
+    validate_judge_independence(
+        review_harness=review_harness,
+        review_model=clean_review_model,
+        harness_models=clean_harness_models,
+        stage_harnesses=stage_harnesses,
+        stage_models=clean_stage_models,
+        judge_harness=resolved_judge_name,
+        judge_model=clean_judge_model,
+        independent_judge=independent_judge,
+        uses_llm_judge=bool(uses_llm_judge or adjudicate_unmatched),
+        harness_instances=harness_instances,
+    )
+    return resolved_judge_name
+
+
 def run_evaluation(
     manifest: CorpusManifest | str | Path,
     *,
@@ -1917,39 +1985,19 @@ def run_evaluation(
         stage_efforts, field_name="stage_efforts", validator=validate_effort_name
     )
 
-    resolved_judge_name = judge_harness or (
-        getattr(judge_harness_instance, "name", None)
-        if judge_harness_instance is not None
-        else None
-    )
-    if adjudicate_unmatched and not resolved_judge_name:
-        raise EvalConfigError(
-            "adjudicate_unmatched=True requires judge_harness (or judge_harness_instance)"
-        )
-    if adjudicate_unmatched:
-        judge_is_mock = (
-            _norm_opt_str(resolved_judge_name) == "mock"
-            or (
-                judge_harness_instance is not None
-                and _is_mock_harness_instance(judge_harness_instance)
-            )
-        )
-        if not allow_default_model and not judge_is_mock and clean_judge_model is None:
-            raise EvalConfigError(
-                "adjudicate_unmatched=True requires explicit judge_model "
-                "(or allow_default_model=True)"
-            )
-
-    validate_judge_independence(
+    resolved_judge_name = _validate_adjudication_config(
+        adjudicate_unmatched=adjudicate_unmatched,
+        judge_harness=judge_harness,
+        judge_harness_instance=judge_harness_instance,
+        clean_judge_model=clean_judge_model,
+        allow_default_model=allow_default_model,
         review_harness=review_harness,
-        review_model=clean_review_model,
-        harness_models=clean_harness_models,
+        clean_review_model=clean_review_model,
+        clean_harness_models=clean_harness_models,
         stage_harnesses=stage_harnesses,
-        stage_models=clean_stage_models,
-        judge_harness=resolved_judge_name,
-        judge_model=clean_judge_model,
+        clean_stage_models=clean_stage_models,
         independent_judge=independent_judge,
-        uses_llm_judge=bool(uses_llm_judge or adjudicate_unmatched),
+        uses_llm_judge=uses_llm_judge,
         harness_instances=harness_instances,
     )
 
@@ -2047,12 +2095,15 @@ def run_evaluation(
                 raw_result = dict(review_runner(case, resolved_profile))
                 if adjudicate_unmatched and not case.is_clean_control and (case.repo_path or case.fixtures or case.diff_text):
                     case_scratch = (repos_root / case.case_id).resolve()
-                    if case_scratch.is_relative_to(repos_root):
-                        case_repo_path, case_base_ref, case_head_ref, _ = _resolve_case_repo(
-                            case,
-                            base_dir=resolved_manifest.base_dir,
-                            scratch_root=case_scratch,
+                    if not case_scratch.is_relative_to(repos_root):
+                        raise EvalConfigError(
+                            f"EvalCase {case.case_id!r} scratch path escapes workspace"
                         )
+                    case_repo_path, case_base_ref, case_head_ref, _ = _resolve_case_repo(
+                        case,
+                        base_dir=resolved_manifest.base_dir,
+                        scratch_root=case_scratch,
+                    )
             else:
                 case_scratch = (repos_root / case.case_id).resolve()
                 if not case_scratch.is_relative_to(repos_root):
@@ -2523,39 +2574,19 @@ def run_ablation(
         stage_efforts, field_name="stage_efforts", validator=validate_effort_name
     )
 
-    resolved_judge_name = judge_harness or (
-        getattr(judge_harness_instance, "name", None)
-        if judge_harness_instance is not None
-        else None
-    )
-    if adjudicate_unmatched and not resolved_judge_name:
-        raise EvalConfigError(
-            "adjudicate_unmatched=True requires judge_harness (or judge_harness_instance)"
-        )
-    if adjudicate_unmatched:
-        judge_is_mock = (
-            _norm_opt_str(resolved_judge_name) == "mock"
-            or (
-                judge_harness_instance is not None
-                and _is_mock_harness_instance(judge_harness_instance)
-            )
-        )
-        if not allow_default_model and not judge_is_mock and clean_judge_model is None:
-            raise EvalConfigError(
-                "adjudicate_unmatched=True requires explicit judge_model "
-                "(or allow_default_model=True)"
-            )
-
-    validate_judge_independence(
+    resolved_judge_name = _validate_adjudication_config(
+        adjudicate_unmatched=adjudicate_unmatched,
+        judge_harness=judge_harness,
+        judge_harness_instance=judge_harness_instance,
+        clean_judge_model=clean_judge_model,
+        allow_default_model=allow_default_model,
         review_harness=review_harness,
-        review_model=clean_review_model,
-        harness_models=clean_harness_models,
+        clean_review_model=clean_review_model,
+        clean_harness_models=clean_harness_models,
         stage_harnesses=stage_harnesses,
-        stage_models=clean_stage_models,
-        judge_harness=resolved_judge_name,
-        judge_model=clean_judge_model,
+        clean_stage_models=clean_stage_models,
         independent_judge=independent_judge,
-        uses_llm_judge=bool(uses_llm_judge or adjudicate_unmatched),
+        uses_llm_judge=uses_llm_judge,
         harness_instances=harness_instances,
     )
 

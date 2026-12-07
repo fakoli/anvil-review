@@ -1523,19 +1523,93 @@ def test_adjudicate_unmatched_cross_family_judge_and_fail_closed(tmp_path: Path)
     assert sel["adjudication_errors"] == []
     assert sel["judge_effort"] == "medium"
 
-    # Fail-closed when judge exits non-zero, returns malformed output, or omits index
+    # Fail-closed across non-zero exit, malformed JSON, omitted index, duplicate index,
+    # boolean/unexpected index, invalid verdict, and HarnessError exception
+    d_multi_fp = EvalCase(
+        case_id="defect-two-extra",
+        is_clean_control=False,
+        source="local",
+        language="python",
+        title="Multi extra",
+        fixtures={
+            "base_files": {"src/m.py": "def m():\n    return 1\n"},
+            "head_files": {"src/m.py": "def m():\n    return 2\n"},
+        },
+        expected_defects=[
+            ExpectedDefect(id="D1", path="src/m.py", line_start=1, line_end=2, severity="blocker")
+        ],
+    )
+    manifest_fail = CorpusManifest(
+        corpus_id="adj-fail", version="1.0", cases=[d_bug, d_fp, d_multi_fp, c_clean]
+    )
+
+    def _runner_fail(case: EvalCase, prof: EvalProfile) -> dict[str, Any]:
+        if case.case_id == "defect-two-extra":
+            return {
+                "status": "completed",
+                "duration_s": 4.0,
+                "stage_models": {"verifier_judge": "claude-opus-5-5"},
+                "verification_report": {
+                    "verified_findings": [
+                        {"path": "src/m.py", "line_start": 10, "line_end": 11, "side": "RIGHT", "severity": "should_fix", "title": "Unmatched 0"},
+                        {"path": "src/m.py", "line_start": 20, "line_end": 21, "side": "RIGHT", "severity": "should_fix", "title": "Unmatched 1"},
+                        {"path": "src/m.py", "line_start": 30, "line_end": 31, "side": "RIGHT", "severity": "should_fix", "title": "Unmatched 2"},
+                    ]
+                },
+            }
+        return _runner(case, prof)
+
     class _FailingJudge(MockHarness):
         def run(self, **kwargs: Any) -> HarnessResult:
-            if "defect-with-extra" in kwargs["prompt"]:
+            prompt = kwargs["prompt"]
+            if "Case ID: defect-with-extra" in prompt:
                 return HarnessResult(
-                    harness="mock", model="gpt-6-astra", command=["mock"], exit_code=2, stdout="", stderr="token Bearer sk_test_1234567890abcdef failed", duration_s=0.1, resolved_model="gpt-6-astra"
+                    harness="mock",
+                    model="gpt-6-astra",
+                    command=["mock"],
+                    exit_code=2,
+                    stdout="",
+                    stderr="token Bearer sk_test_1234567890abcdef failed",
+                    duration_s=0.1,
+                    resolved_model="gpt-6-astra",
                 )
-            return HarnessResult(
-                harness="mock", model="gpt-6-astra", command=["mock"], exit_code=0, stdout="{not valid json", stderr="", duration_s=0.1, resolved_model="gpt-6-astra"
-            )
+            if "Case ID: defect-with-fp" in prompt:
+                return HarnessResult(
+                    harness="mock",
+                    model="gpt-6-astra",
+                    command=["mock"],
+                    exit_code=0,
+                    stdout="{not valid json",
+                    stderr="",
+                    duration_s=0.1,
+                    resolved_model="gpt-6-astra",
+                )
+            if "Case ID: defect-two-extra" in prompt:
+                # Duplicate finding_index=0 (invalid then valid -> must still fail closed!),
+                # boolean/unexpected finding_index=True, invalid verdict on index 1, omitted index 2.
+                return HarnessResult(
+                    harness="mock",
+                    model="gpt-6-astra",
+                    command=["mock"],
+                    exit_code=0,
+                    stdout=json.dumps(
+                        {
+                            "verdicts": [
+                                {"finding_index": 0, "verdict": "bogus", "reason": "bad first"},
+                                {"finding_index": 0, "verdict": "valid_unannotated_defect", "reason": "dup override"},
+                                {"finding_index": True, "verdict": "valid_unannotated_defect", "reason": "bool idx"},
+                                {"finding_index": 1, "verdict": "unknown_verdict", "reason": "bad verdict"},
+                            ]
+                        }
+                    ),
+                    stderr="",
+                    duration_s=0.1,
+                    resolved_model="gpt-6-astra",
+                )
+            raise AssertionError("Clean control must never be sent to adjudicator")
 
     out_fail = run_evaluation(
-        manifest,
+        manifest_fail,
         profile="single_pass",
         review_harness="claude",
         review_model="claude-opus-5-5",
@@ -1543,17 +1617,84 @@ def test_adjudicate_unmatched_cross_family_judge_and_fail_closed(tmp_path: Path)
         judge_model="gpt-6-astra",
         adjudicate_unmatched=True,
         judge_harness_instance=_FailingJudge(),
-        review_runner=_runner,
+        review_runner=_runner_fail,
         out_dir=tmp_path / "out-fail",
     )
     sel_fail = out_fail["selected_profile"]
     assert sel_fail["adjudicated_valid_extra"] == 0
-    assert sel_fail["fp"] == 3
-    assert sel_fail["precision_pct"] == 25
+    assert sel_fail["fp"] == 6
+    assert sel_fail["precision_pct"] == 14
     assert sel_fail["resolved_judge_model"] == "gpt-6-astra"
-    assert len(sel_fail["adjudication_errors"]) == 2
-    assert "exited with code 2" in sel_fail["adjudication_errors"][0]
-    assert "sk_test_" not in "\n".join(sel_fail["adjudication_errors"])
+    err_blob = "\n".join(sel_fail["adjudication_errors"])
+    assert "exited with code 2" in err_blob
+    assert "duplicate finding_index=0" in err_blob
+    assert "unexpected finding_index=True" in err_blob
+    assert "Invalid adjudication verdict 'bogus' for index 0" in err_blob
+    assert "omitted finding_index=2" in err_blob
+    assert "sk_test_" not in err_blob
+
+    # Fail-closed when judge_harness.run raises HarnessError
+    from anvil_review.harnesses import HarnessError
+
+    class _RaisingJudge(MockHarness):
+        def run(self, **kwargs: Any) -> HarnessResult:
+            raise HarnessError("Bearer sk_test_9876543210secret adjudicator crashed")
+
+    out_exc = run_evaluation(
+        manifest,
+        profile="single_pass",
+        review_harness="claude",
+        review_model="claude-opus-5-5",
+        judge_harness="mock",
+        judge_model="gpt-6-astra",
+        adjudicate_unmatched=True,
+        judge_harness_instance=_RaisingJudge(),
+        review_runner=_runner,
+        out_dir=tmp_path / "out-exc",
+    )
+    sel_exc = out_exc["selected_profile"]
+    assert sel_exc["adjudicated_valid_extra"] == 0
+    assert sel_exc["fp"] == 3
+    assert any("adjudicator invocation failed" in e for e in sel_exc["adjudication_errors"])
+    assert "sk_test_" not in "\n".join(sel_exc["adjudication_errors"])
+
+    # Identical duplicate finding_index (both valid) must ALSO fail closed to false_positive
+    class _DupValidJudge(MockHarness):
+        def run(self, **kwargs: Any) -> HarnessResult:
+            return HarnessResult(
+                harness="mock",
+                model="gpt-6-astra",
+                command=["mock"],
+                exit_code=0,
+                stdout=json.dumps(
+                    {
+                        "verdicts": [
+                            {"finding_index": 1, "verdict": "valid_unannotated_defect", "reason": "first"},
+                            {"finding_index": 1, "verdict": "valid_unannotated_defect", "reason": "dup"},
+                        ]
+                    }
+                ),
+                stderr="",
+                duration_s=0.1,
+                resolved_model="gpt-6-astra",
+            )
+
+    manifest_single = CorpusManifest(corpus_id="adj-dup", version="1.0", cases=[d_bug])
+    out_dup = run_evaluation(
+        manifest_single,
+        profile="single_pass",
+        review_harness="claude",
+        review_model="claude-opus-5-5",
+        judge_harness="mock",
+        judge_model="gpt-6-astra",
+        adjudicate_unmatched=True,
+        judge_harness_instance=_DupValidJudge(),
+        review_runner=_runner,
+        out_dir=tmp_path / "out-dup",
+    )
+    assert out_dup["selected_profile"]["adjudicated_valid_extra"] == 0
+    assert out_dup["selected_profile"]["fp"] == 1
+    assert any("duplicate finding_index=1" in e for e in out_dup["selected_profile"]["adjudication_errors"])
 
 
 def test_adjudicate_unmatched_validation_guards(tmp_path: Path) -> None:
@@ -1606,4 +1747,55 @@ def test_adjudicate_unmatched_validation_guards(tmp_path: Path) -> None:
             judge_harness_instance=MockHarness(),
             status="measured",
             out_dir=tmp_path / "o3",
+        )
+
+    # Conflicting judge_harness vs judge_harness_instance.name rejected in run_evaluation and run_ablation
+    with pytest.raises(EvalConfigError, match="conflicts with judge_harness_instance.name"):
+        run_evaluation(
+            manifest,
+            profile="single_pass",
+            review_harness="claude",
+            review_model="claude-opus-5-5",
+            judge_harness="codex",
+            judge_model="gpt-6-astra",
+            adjudicate_unmatched=True,
+            judge_harness_instance=ClaudeHarness(),
+            out_dir=tmp_path / "o4",
+        )
+
+    with pytest.raises(EvalConfigError, match="conflicts with judge_harness_instance.name"):
+        run_ablation(
+            manifest,
+            profiles=("single_pass",),
+            review_harness="claude",
+            review_model="claude-opus-5-5",
+            judge_harness="codex",
+            judge_model="gpt-6-astra",
+            adjudicate_unmatched=True,
+            judge_harness_instance=MockHarness(),
+            out_dir=tmp_path / "o5",
+        )
+
+    # run_ablation enforces the same self-judging and explicit judge_model guards
+    with pytest.raises(EvalConfigError, match="Self-judging configuration rejected"):
+        run_ablation(
+            manifest,
+            profiles=("single_pass",),
+            review_harness="claude",
+            review_model="claude-opus-5-5",
+            judge_harness="claude",
+            judge_model="claude-sonnet-4",
+            adjudicate_unmatched=True,
+            out_dir=tmp_path / "o6",
+        )
+
+    with pytest.raises(EvalConfigError, match="requires explicit judge_model"):
+        run_ablation(
+            manifest,
+            profiles=("single_pass",),
+            review_harness="claude",
+            review_model="claude-opus-5-5",
+            judge_harness="codex",
+            adjudicate_unmatched=True,
+            out_dir=tmp_path / "o7",
         )

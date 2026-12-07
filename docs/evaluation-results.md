@@ -8,7 +8,7 @@ This document records the measured empirical evaluation and stage-count ablation
 
 - **Locked `standard` default topology:** **3 parallel specialists (`correctness_invariants`, `contracts_hygiene`, `simplicity_scope`) + Stage 3 `verifier_judge` + Stage 4 deterministic verification, with Stage 1 `explorer` disabled by default (`run_explorer=False`)**. Stage 1 Explorer remains enabled on the `deep` tier (`deep_4spec`).
 - **Measured `v2.1` headline result (`no_explorer_ablation`, `claude-opus-5-5` `medium` + independent `codex` `gpt-6-astra` `medium` adjudicator):**
-  - **Precision:** **96%** (`14` ground-truth TPs + `8` cross-family-verified unannotated real defects / `1` confirmed FP; strict pre-annotation line-match precision **61%**)
+  - **Precision:** **96%** (`22 / (22 + 1)`: `14` ground-truth TPs + `8` cross-family-verified unannotated real defects out of `23` scored findings, with `1` confirmed FP; strict pre-annotation line-match precision **61%**)
   - **Recall:** **61%** (`14/23` pre-annotated ground-truth defects, strictly excluding unannotated extras)
   - **F1:** **74%**
   - **Clean-PR False-Positive Rate:** **0%** (`0/6` clean controls; clean controls are never adjudicated)
@@ -76,6 +76,10 @@ Note on scoring integrity:
 - `recall_pct` (`61%`) counts **only** matches against pre-annotated ground-truth `expected_defects` (`14 / 23`); unannotated defects verified by `codex` never inflate recall.
 - `clean_pr_fpr_pct` (`0%`) is measured strictly against clean zero-defect PRs without adjudication (`0/6` on both `single_pass` and `no_explorer_ablation`).
 - `adjudicated_valid_extra` (`8`) captures genuine, non-trivial defects present in the multi-hunk feature PRs that were verified independently by `codex` (`gpt-6-astra`) inspecting the isolated repo at `HEAD` and `git diff`.
+
+### Ablation Scope Note (User Waiver)
+
+- `benchmarks/v1-ablation-receipt.json` intentionally measures the two user-selected `v2.1` profiles (`single_pass` with `0` specialists vs `no_explorer_ablation` with `3` specialists and `run_explorer=False`) to bound live Opus 5.5 + Codex runtime and quota; live `light_2spec` (`2` specialists), `standard_3spec` (`3` specialists + Explorer), and `deep_4spec` (`4` specialists + Explorer) runs on `v2.1` were explicitly waived by the operator. Stage 1 Explorer removal on the `standard` tier is supported empirically by the prior `v1.1` (`claude-fable-5-2`) Explorer ablation recorded below (local operator baseline archive; not committed as a tracked JSON receipt in `benchmarks/`).
 
 ---
 

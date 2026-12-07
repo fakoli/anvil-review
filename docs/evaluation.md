@@ -174,6 +174,8 @@ anvil-review eval --manifest <PATH> [OPTIONS]
 | `--stage-harness` | `[]` | Repeatable `STAGE=HARNESS` override |
 | `--judge-harness` | `None` | Optional evaluation judge harness |
 | `--judge-model` | `None` | Optional evaluation judge model |
+| `--judge-effort` | `None` | Optional evaluation judge reasoning/effort level |
+| `--adjudicate-unmatched` | `false` | Use an independent cross-family judge harness to adjudicate unmatched defect-PR findings |
 | `--no-independent-judge` | `false` | Disable independent-judge enforcement (recorded in receipt) |
 | `--sandbox-backend` | `local` | Execution isolation backend (`local` or `openshell`) |
 | `--timeout` | `300` | Per-stage timeout in seconds |
@@ -194,7 +196,8 @@ anvil-review eval --manifest <PATH> [OPTIONS]
 ### Metrics Emitted in `selected_profile` / `comparison`
 
 - `harness`, `model`, `harness_models`, `stage_harnesses`, `stage_models`, `stage_efforts`, `resolved_stage_models`, `allow_default_model`
-- `precision_pct`, `recall_pct`, `f1_pct` (rounded integer percentages from corpus-wide `tp`, `fp`, `fn`)
+- `judge_harness`, `judge_model`, `judge_effort`, `adjudicate_unmatched`, `resolved_judge_model`, `adjudication_calls`, `adjudication_errors`
+- `precision_pct`, `strict_precision_pct`, `recall_pct`, `f1_pct` (plus `tp`, `adjudicated_valid_extra`, `raw_fp`, `fp`, `fn`; when `--adjudicate-unmatched` is set, clean zero-defect controls are never adjudicated, `recall_pct` stays strictly anchored to pre-annotated `expected_defects`, and any adjudicator error or omitted/duplicate index fails closed to `false_positive`)
 - `clean_pr_fpr_pct`, `clean_control_false_positive_prs`, `clean_control_false_positive_findings`
 - `p50_latency_s`, `p95_latency_s` (nearest-rank quantiles across case latencies)
 - `stage_call_count`, `avg_stage_calls_per_case`
