@@ -6,10 +6,10 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
 
 ```
               ┌────────────────────────────────────────────┐
-              │ Stage 0: Git Context + Trusted-Base Policy │
+              │ Stage 0: Git Context, Policy & Context Pack│
               │   • merge-base diff + hunk index           │
               │   • .anvil-review.toml from base_sha       │
-              │   • auto tier routing (skip/light/std/deep)│
+              │   • Stage 0 Context Pack + auto routing    │
               └─────────────────────┬──────────────────────┘
                                     │
         ┌───────────────────────────┼───────────────────────────┐
@@ -98,7 +98,7 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
 - **Blind separation of duties & canonical shared prefix (`context_pack.py`, `prompts.py`):**
   - Stage 0 (`context_pack.build_context_pack`) pre-stages bounded snapshots of small modified files (`<= 250` lines, `<= 24 KB` total), `collect_function_context_diff` (`git diff -W`, `<= 16 KB`) for skipped large files without altering inline `-U3` hunk parsing, stdlib `ast` / regex symbol caller lookups via `git grep` (`<= 20` matches / `<= 12 KB`), and sibling test filenames, wrapped in dynamic-fence `<untrusted_repo_context>` delimiters.
   - Only Stage 1 (`explorer`) sees the PR `title` and `commit_log`.
-  - Stage 2 specialists and Stage 3 (`verifier_judge`) share a canonical immutable prefix (`build_blind_shared_prefix`: blind target metadata, `diff_stat`, budget notice, language hints, sorted `Trusted-Base Repository Policy`, optional `Stage 0 Context Pack`, and `Full Diff Against Base`) placed strictly ahead of any `Stage 1 Explorer Dossier` and sorted `specialist_reports`, while `serialize_json_schema` emits canonical `sort_keys=True` schemas. `pr_body` is accepted for caller compatibility and intentionally ignored by `build_stage_prompt`.
+  - Stage 2 specialists and Stage 3 (`verifier_judge`) share a canonical immutable prefix (`build_blind_shared_prefix`: blind target metadata, `diff_stat`, budget notice, language hints, sorted `Trusted-Base Repository Policy`, optional `Stage 0 Context Pack`, and `Full Diff Against Base`) placed strictly ahead of any `Stage 1 Explorer Dossier`, sorted `specialist_reports`, and per-stage `## System Role` instructions in harness stdin payloads (`harnesses._format_role_and_prompt`), while `serialize_json_schema` emits canonical `sort_keys=True` schemas. `pr_body` is accepted for caller compatibility and intentionally ignored by `build_stage_prompt`.
 
 ## 3. Stage 3 Judge Schema & Stage 4 Deterministic Verification Gate
 

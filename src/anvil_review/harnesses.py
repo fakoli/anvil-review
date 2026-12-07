@@ -219,9 +219,14 @@ def _normalize_claude_json_schema(json_schema: dict[str, Any] | str | None) -> s
 
 
 def _format_role_and_prompt(prompt: str, system_prompt: str) -> str:
-    """Combine system role instructions and prompt for stdin-only transport."""
+    """Combine shared prompt context and stage role instructions for stdin transport.
+
+    Places ``prompt`` first so Stage 2 specialists and Stage 3 ``verifier_judge``
+    share an identical leading byte prefix (``build_blind_shared_prefix``) across
+    prompt/KV-cache boundaries before diverging on per-stage role instructions.
+    """
     if system_prompt:
-        return f"## System Role\n\n{system_prompt}\n\n---\n\n{prompt}"
+        return f"{prompt}\n\n---\n\n## System Role\n\n{system_prompt}"
     return prompt
 
 

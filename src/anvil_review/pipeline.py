@@ -1016,17 +1016,22 @@ def run_review_pipeline(
     context_pack: ContextPack | None = None
     context_pack_md: str | None = None
     notes: list[str] = []
-    if resolved_tier != "skip":
+    if resolved_tier != "skip" and not _is_cancelled(cancel_event):
         t_ctx = time.monotonic()
-        context_pack = build_context_pack(
-            repo_path,
-            prompt_diff_ctx,
-            active_files=hint_paths,
-            repo_policy=repo_policy,
-        )
-        context_pack_s = round(time.monotonic() - t_ctx, 3)
-        context_pack_md = context_pack.to_markdown() or None
-        notes.extend(context_pack.warnings)
+        try:
+            context_pack = build_context_pack(
+                repo_path,
+                prompt_diff_ctx,
+                active_files=hint_paths,
+                repo_policy=repo_policy,
+            )
+            context_pack_md = context_pack.to_markdown() or None
+            notes.extend(context_pack.warnings)
+        except Exception as exc:  # pragma: no cover - defensive Stage 0 degradation
+            context_pack_md = None
+            notes.append(f"Stage 0 context pack failed; degraded to empty: {exc}")
+        finally:
+            context_pack_s = round(time.monotonic() - t_ctx, 3)
 
     stage_artifacts: dict[str, StageArtifact] = {}
     used_harnesses: dict[str, str] = {}

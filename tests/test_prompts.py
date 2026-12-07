@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
 
 import pytest
 
 from anvil_review.context_pack import ContextPack, FileSnapshot
 from anvil_review.git_context import DiffContext
-from anvil_review.harnesses import _normalize_claude_json_schema, _normalize_json_schema
+from anvil_review.harnesses import (
+    AgyHarness,
+    ClaudeHarness,
+    CodexHarness,
+    PiHarness,
+    _normalize_claude_json_schema,
+    _normalize_json_schema,
+)
 from anvil_review.policy import RepoPolicy
 from anvil_review.prompts import (
     _SYSTEM_PROMPTS,
@@ -519,3 +527,59 @@ def test_canonical_shared_prefix_sorted_reports_and_schema_serialization() -> No
     assert serialize_json_schema(schema_1) == serialize_json_schema(schema_2)
     assert _normalize_json_schema(schema_1) == _normalize_json_schema(schema_2)
     assert _normalize_claude_json_schema(schema_1) == _normalize_claude_json_schema(schema_2)
+
+    # Verify full harness _stdin_payload shares the canonical leading prefix across Stage 2/3
+    for harness_cls in (ClaudeHarness, CodexHarness, PiHarness):
+        inst = harness_cls()
+        s2_sys_a, s2_user_a = build_stage_prompt(
+            "correctness_invariants",
+            diff_ctx,
+            explorer_dossier=dossier,
+            repo_policy=policy_a,
+            context_pack=ctx_pack,
+        )
+        s2_sys_b, s2_user_b = build_stage_prompt(
+            "contracts_hygiene",
+            diff_ctx,
+            explorer_dossier=dossier,
+            repo_policy=policy_a,
+            context_pack=ctx_pack,
+        )
+        j_sys, j_user = build_stage_prompt(
+            "verifier_judge",
+            diff_ctx,
+            explorer_dossier=dossier,
+            specialist_reports=reports_order_1,
+            repo_policy=policy_a,
+            context_pack=ctx_pack,
+        )
+        p_a = inst._stdin_payload(s2_user_a, s2_sys_a) or ""
+        p_b = inst._stdin_payload(s2_user_b, s2_sys_b) or ""
+        p_j = inst._stdin_payload(j_user, j_sys) or ""
+        assert p_a.startswith(shared_a)
+        assert p_b.startswith(shared_a)
+        assert p_j.startswith(shared_a)
+        assert p_a.index("## System Role") > len(shared_a)
+
+    agy_inst = AgyHarness()
+    s2_sys_a, s2_user_a = build_stage_prompt(
+        "correctness_invariants", diff_ctx, explorer_dossier=dossier, repo_policy=policy_a, context_pack=ctx_pack
+    )
+    j_sys, j_user = build_stage_prompt(
+        "verifier_judge",
+        diff_ctx,
+        explorer_dossier=dossier,
+        specialist_reports=reports_order_1,
+        repo_policy=policy_a,
+        context_pack=ctx_pack,
+    )
+    raw_agy_a = agy_inst._stdin_payload(s2_user_a, s2_sys_a)
+    raw_agy_j = agy_inst._stdin_payload(j_user, j_sys)
+    msg_agy_a = json.loads(raw_agy_a)["message"]["content"]
+    msg_agy_j = json.loads(raw_agy_j)["message"]["content"]
+    assert msg_agy_a.startswith(shared_a)
+    assert msg_agy_j.startswith(shared_a)
+    # Even the raw NDJSON serialized envelope shares the exact leading shared-prefix slice
+    raw_shared_prefix = json.dumps({"event": "user", "message": {"content": shared_a}})[:-3]
+    assert raw_agy_a.startswith(raw_shared_prefix)
+    assert raw_agy_j.startswith(raw_shared_prefix)

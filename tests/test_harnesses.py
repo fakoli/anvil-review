@@ -375,7 +375,7 @@ def test_agy_uses_real_stream_json_wire_format(
     assert payload == {
         "event": "user",
         "message": {
-            "content": "## System Role\n\nSYS_PROMPT_NEVER_IN_ARGV\n\n---\n\nLARGE_PROMPT_NEVER_IN_ARGV",
+            "content": "LARGE_PROMPT_NEVER_IN_ARGV\n\n---\n\n## System Role\n\nSYS_PROMPT_NEVER_IN_ARGV",
         },
     }
     env = dict(seen["env"])  # type: ignore[arg-type]

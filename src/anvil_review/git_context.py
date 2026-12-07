@@ -554,10 +554,11 @@ def _truncate_lines(text: str, max_chars: int, label: str) -> str:
     return f"{body}\n\n{notice}" if body else notice
 
 
-def _is_safe_git_pathspec(path: str) -> bool:
+def is_safe_repo_relpath(path: str) -> bool:
+    """Return True when ``path`` is a safe repository-relative POSIX path."""
     if not path or not isinstance(path, str):
         return False
-    if path.startswith("/") or path.startswith("-") or "\\" in path:
+    if path.startswith("/") or path.endswith("/") or path[0] in {"-", ":"} or "\\" in path:
         return False
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
         return False
@@ -600,7 +601,7 @@ def collect_function_context_diff(
 
     pathspecs: list[str] | None = None
     if paths is not None:
-        valid_paths = sorted({p for p in paths if _is_safe_git_pathspec(p)})
+        valid_paths = sorted({p for p in paths if is_safe_repo_relpath(p)})
         if not valid_paths:
             return ""
         pathspecs = valid_paths
@@ -616,6 +617,7 @@ def collect_function_context_diff(
         diff_args = [f"{merge_base_sha}..{head_sha}"]
 
     cmd = [
+        "--literal-pathspecs",
         "diff",
         "--no-ext-diff",
         "--no-textconv",

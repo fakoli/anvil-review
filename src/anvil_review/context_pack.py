@@ -17,6 +17,7 @@ from .git_context import (
     _validate_git_ref,
     collect_function_context_diff,
     is_generated_or_lockfile,
+    is_safe_repo_relpath,
     parse_unified_diff,
 )
 from .policy import RepoPolicy
@@ -136,32 +137,22 @@ class ContextPack:
         return format_context_pack_markdown(self)
 
 
-def _is_safe_repo_relpath(path: str) -> bool:
-    if not path or not isinstance(path, str):
-        return False
-    if path.startswith("/") or path.startswith("-") or "\\" in path:
-        return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
-        return False
-    parts = PurePosixPath(path).parts
-    if not parts:
-        return False
-    return not any(part in {"", ".", ".."} or part.lower() == ".git" for part in parts)
-
-
 def _filter_candidate_files(
     files: Sequence[str],
     repo_policy: RepoPolicy | None,
+    *,
+    apply_policy_filters: bool = True,
 ) -> list[str]:
     selected: list[str] = []
     seen: set[str] = set()
     for raw in files:
-        if raw in seen or not _is_safe_repo_relpath(raw):
+        if raw in seen or not is_safe_repo_relpath(raw):
             continue
-        if is_generated_or_lockfile(raw):
-            continue
-        if repo_policy is not None and repo_policy.is_ignored(raw):
-            continue
+        if apply_policy_filters:
+            if is_generated_or_lockfile(raw):
+                continue
+            if repo_policy is not None and repo_policy.is_ignored(raw):
+                continue
         seen.add(raw)
         selected.append(raw)
     selected.sort()
@@ -171,7 +162,7 @@ def _filter_candidate_files(
 def _run_git_bytes(repo_path: Path, args: Sequence[str]) -> tuple[int, bytes, str]:
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "--literal-pathspecs", *args],
             cwd=str(repo_path),
             capture_output=True,
             timeout=_DEFAULT_GIT_TIMEOUT_S,
@@ -224,7 +215,7 @@ def _read_repo_text_file(
     warnings: list[str],
 ) -> tuple[str | None, int]:
     """Read UTF-8 text and byte size from ``WORKTREE`` or git commit without following symlinks."""
-    if not _is_safe_repo_relpath(relpath):
+    if not is_safe_repo_relpath(relpath):
         return None, 0
 
     if target_ref == "WORKTREE":
@@ -269,7 +260,9 @@ def _read_repo_text_file(
     first_entry = tree_out.split(b"\0", 1)[0]
     if b"\t" not in first_entry:
         return None, 0
-    meta, _ = first_entry.split(b"\t", 1)
+    meta, entry_path_bytes = first_entry.split(b"\t", 1)
+    if entry_path_bytes.decode("utf-8", errors="replace") != relpath:
+        return None, 0
     meta_parts = meta.decode("utf-8", errors="replace").split()
     if len(meta_parts) < 3:
         return None, 0
@@ -386,7 +379,7 @@ def _extract_regex_symbols(
             m = _GO_DEF_RE.match(line)
             if m:
                 name = next((g for g in m.groups() if g), None)
-        if name and _is_meaningful_symbol(name):
+        if name:
             defs.append((lineno, name))
 
     if not defs:
@@ -396,14 +389,14 @@ def _extract_regex_symbols(
     for r_start, r_end in line_ranges:
         inside = [name for lineno, name in defs if r_start <= lineno <= r_end]
         if inside:
-            found.extend(inside)
+            found.extend(name for name in inside if _is_meaningful_symbol(name))
         else:
             preceding = [
                 (lineno, name)
                 for lineno, name in defs
                 if lineno < r_start and r_start - lineno <= 120
             ]
-            if preceding:
+            if preceding and _is_meaningful_symbol(preceding[-1][1]):
                 found.append(preceding[-1][1])
     return found
 
@@ -419,7 +412,7 @@ def _extract_symbols_from_text(
     if suffix in _PYTHON_SUFFIXES:
         try:
             return _extract_python_symbols(text, line_ranges)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             return []
     if suffix in (_JS_TS_SUFFIXES | _RUST_SUFFIXES | _GO_SUFFIXES):
         return _extract_regex_symbols(suffix, text, line_ranges)
@@ -451,6 +444,7 @@ def extract_modified_symbols(
     candidates = _filter_candidate_files(
         list(active_files) if active_files is not None else diff_ctx.changed_files,
         repo_policy,
+        apply_policy_filters=(active_files is None),
     )
     warnings: list[str] = []
     symbols: set[str] = set()
@@ -513,7 +507,7 @@ def _collect_caller_matches(
                 relpath = raw_path[len(ref_prefix) :]
             else:
                 relpath = raw_path
-            if not _is_safe_repo_relpath(relpath):
+            if not is_safe_repo_relpath(relpath):
                 continue
             if is_generated_or_lockfile(relpath):
                 continue
@@ -600,7 +594,7 @@ def _discover_sibling_tests(
     for item in raw_out.decode("utf-8", errors="replace").split("\x00"):
         if not item or item in seen or item in changed_set:
             continue
-        if not _is_safe_repo_relpath(item):
+        if not is_safe_repo_relpath(item):
             continue
         if is_generated_or_lockfile(item):
             continue
@@ -624,6 +618,7 @@ def build_context_pack(
     max_function_context_bytes: int = MAX_FUNCTION_CONTEXT_BYTES,
     max_grep_matches: int = MAX_GREP_MATCHES,
     max_grep_bytes: int = MAX_GREP_BYTES,
+    max_symbols: int = MAX_SYMBOLS,
 ) -> ContextPack:
     """Build a bounded, symlink-safe Stage 0 Context Pack from ``head_sha`` or ``WORKTREE``."""
     repo_path = Path(repo).resolve()
@@ -640,6 +635,7 @@ def build_context_pack(
     candidates = _filter_candidate_files(
         list(active_files) if active_files is not None else diff_ctx.changed_files,
         repo_policy,
+        apply_policy_filters=(active_files is None),
     )
     file_diffs = diff_ctx.file_diffs or (
         parse_unified_diff(diff_ctx.diff_text) if diff_ctx.diff_text else []
@@ -683,7 +679,7 @@ def build_context_pack(
         else:
             skipped_large_files.append(relpath)
 
-    extracted_symbols = sorted(symbols_set)[:MAX_SYMBOLS]
+    extracted_symbols = sorted(symbols_set)[: max(0, max_symbols)]
 
     function_context_diff = ""
     if skipped_large_files and max_function_context_bytes > 0:

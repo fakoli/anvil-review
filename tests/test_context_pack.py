@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from anvil_review import (
     ContextPack,
     build_context_pack,
@@ -25,6 +27,7 @@ from anvil_review.git_context import (
     DiffContext,
     collect_diff_context,
     collect_function_context_diff,
+    is_safe_repo_relpath,
 )
 from anvil_review.harnesses import MockHarness
 from anvil_review.pipeline import run_review_pipeline
@@ -59,6 +62,8 @@ def test_context_pack_small_file_caps_large_file_w_fallback_and_inline_bounds(
         encoding="utf-8",
     )
     large_lines = [f"def bulk_item_{i}():\n    return {i}\n" for i in range(140)]
+    long_fn_lines = ["def bulk_item_60():\n"] + [f"    v_{k} = {k}\n" for k in range(8)] + ["    return 0\n"]
+    large_lines[60] = "".join(long_fn_lines)
     (repo / "big.py").write_text("".join(large_lines), encoding="utf-8")
     (repo / "caller.py").write_text(
         "from small import compute_total\n\nresult = compute_total(4)\n",
@@ -72,13 +77,16 @@ def test_context_pack_small_file_caps_large_file_w_fallback_and_inline_bounds(
         "def compute_total(x: int) -> int:\n    return x + 2\n",
         encoding="utf-8",
     )
-    # Modify inside bulk_item_60 (lines 121-122) without changing the rest of big.py
-    large_lines[60] = "def bulk_item_60():\n    return 999\n"
+    # Modify line 130 (9 lines below def bulk_item_60 at line 121), well outside -U3 context
+    long_fn_lines[-1] = "    return 999\n"
+    large_lines[60] = "".join(long_fn_lines)
     (repo / "big.py").write_text("".join(large_lines), encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "feat: update")
 
     diff_ctx = collect_diff_context(repo, base_sha, "HEAD")
+    # Normal -U3 diff omits earlier lines of the function body (v_0..v_4)
+    assert "v_0 = 0" not in diff_ctx.diff_text
     pack = build_context_pack(repo, diff_ctx)
 
     snap_paths = [s.path for s in pack.file_snapshots]
@@ -87,7 +95,8 @@ def test_context_pack_small_file_caps_large_file_w_fallback_and_inline_bounds(
     assert "big.py" in pack.skipped_large_files
     assert pack.snapshot_bytes <= MAX_SNAPSHOT_TOTAL_BYTES
     assert all(s.line_count <= MAX_SNAPSHOT_LINES for s in pack.file_snapshots)
-    # -W fallback captures enclosing function context for skipped large file
+    # -W fallback captures the full enclosing function body even >3 lines away from the edit
+    assert "v_0 = 0" in pack.function_context_diff
     assert "def bulk_item_60" in pack.function_context_diff
     assert "compute_total" in pack.extracted_symbols
     assert any(m.path == "caller.py" and m.symbol == "compute_total" for m in pack.caller_matches)
@@ -119,14 +128,14 @@ def test_context_pack_small_file_caps_large_file_w_fallback_and_inline_bounds(
                             "severity": "should_fix",
                             "category": "correctness",
                             "path": "big.py",
-                            "line_start": 122,
-                            "line_end": 122,
+                            "line_start": 130,
+                            "line_end": 130,
                             "side": "RIGHT",
                             "title": "Test finding on modified hunk line",
                             "evidence": "return 999",
                             "why_it_matters": "Test.",
                             "suggested_fix": "Check",
-                            "verification_proof": "big.py:122",
+                            "verification_proof": "big.py:130",
                             "source_stages": ["correctness_invariants"],
                         },
                         {
@@ -194,22 +203,31 @@ def test_context_pack_symbol_extraction_grep_caps_and_sibling_tests(
 ) -> None:
     repo = _init_repo(tmp_path)
     (repo / "service.py").write_text("def handle_request(v):\n    return v\n", encoding="utf-8")
-    (repo / "widget.ts").write_text("export function renderWidget() { return 1; }\n", encoding="utf-8")
+    (repo / "widget.ts").write_text(
+        "export function precedingHelper() { return 0; }\n"
+        "export function main() {\n  let x = 1;\n  return x;\n}\n"
+        "export function renderWidget() { return 1; }\n",
+        encoding="utf-8",
+    )
     (repo / "engine.rs").write_text("pub fn start_engine() -> i32 { 1 }\n", encoding="utf-8")
     (repo / "server.go").write_text("package main\nfunc ServeTraffic() int { return 1 }\n", encoding="utf-8")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_service.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     (repo / "widget.test.ts").write_text("// ts test\n", encoding="utf-8")
-    (repo / "other_callers.py").write_text(
-        "\n".join(f"x{i} = handle_request({i})  # {'Z' * 180}" for i in range(40)),
-        encoding="utf-8",
-    )
+    (repo / "caller_a.py").write_text("a = handle_request(1)\n", encoding="utf-8")
+    (repo / "caller_b.py").write_text("b = handle_request(2)\n", encoding="utf-8")
+    (repo / "caller_c.py").write_text("c = handle_request(3)\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "base")
     base_sha = _git(repo, "rev-parse", "HEAD")
 
     (repo / "service.py").write_text("def handle_request(v):\n    return v + 1\n", encoding="utf-8")
-    (repo / "widget.ts").write_text("export function renderWidget() {\n  return 2;\n}\n", encoding="utf-8")
+    (repo / "widget.ts").write_text(
+        "export function precedingHelper() { return 0; }\n"
+        "export function main() {\n  let x = 9;\n  return x;\n}\n"
+        "export function renderWidget() {\n  return 2;\n}\n",
+        encoding="utf-8",
+    )
     (repo / "engine.rs").write_text("pub fn start_engine() -> i32 {\n  2\n}\n", encoding="utf-8")
     (repo / "server.go").write_text("package main\nfunc ServeTraffic() int {\n\treturn 2\n}\n", encoding="utf-8")
     _git(repo, "add", ".")
@@ -218,14 +236,16 @@ def test_context_pack_symbol_extraction_grep_caps_and_sibling_tests(
     diff_ctx = collect_diff_context(repo, base_sha, "HEAD")
     symbols = extract_modified_symbols(repo, diff_ctx)
     assert {"handle_request", "renderWidget", "start_engine", "ServeTraffic"} <= set(symbols)
+    # Editing inside main() (stopword) must NOT attribute to precedingHelper() above it
+    assert "precedingHelper" not in symbols
 
     pack = build_context_pack(
         repo,
         diff_ctx,
-        max_grep_matches=5,
+        max_grep_matches=2,
         max_grep_bytes=600,
     )
-    assert len(pack.caller_matches) <= 5
+    assert len(pack.caller_matches) == 2
     assert pack.grep_bytes <= 600
     assert "tests/test_service.py" in pack.sibling_tests
     assert "widget.test.ts" in pack.sibling_tests
@@ -277,6 +297,34 @@ def test_context_pack_worktree_symlink_traversal_binary_and_non_git(
     assert ignored_policy.is_ignored("other.py") is False
     filtered_wt_pack = build_context_pack(repo, wt_ctx, repo_policy=ignored_policy)
     assert filtered_wt_pack.file_snapshots == []
+
+    # Literal bracketed filenames (e.g. Next.js routes) and high-risk router-passed active_files
+    bracket_dir = repo / "app" / "users" / "[id]"
+    bracket_dir.mkdir(parents=True, exist_ok=True)
+    (bracket_dir / "page.tsx").write_text("export function PageView() { return 1; }\n", encoding="utf-8")
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\non: push\n", encoding="utf-8")
+    _git(repo, "add", "app/users/[id]/page.tsx", ".github/workflows/ci.yml")
+    _git(repo, "commit", "-m", "bracket route and workflow")
+    literal_diff_ctx = collect_diff_context(repo, base_sha, "HEAD")
+    literal_pack = build_context_pack(repo, literal_diff_ctx)
+    assert "app/users/[id]/page.tsx" in [s.path for s in literal_pack.file_snapshots]
+    fn_bracket = collect_function_context_diff(repo, base_sha, "HEAD", paths=["app/users/[id]/page.tsx"])
+    assert "app/users/[id]/page.tsx" in fn_bracket
+
+    wf_policy = RepoPolicy(base_sha=base_sha, ignore_paths=[".github/**"])
+    assert build_context_pack(repo, literal_diff_ctx, repo_policy=wf_policy).file_snapshots != []
+    routed_pack = build_context_pack(
+        repo,
+        literal_diff_ctx,
+        active_files=[".github/workflows/ci.yml"],
+        repo_policy=wf_policy,
+    )
+    assert [s.path for s in routed_pack.file_snapshots] == [".github/workflows/ci.yml"]
+
+    assert is_safe_repo_relpath(":(glob)*") is False
+    assert is_safe_repo_relpath("dir/") is False
+    assert is_safe_repo_relpath("app/users/[id]/page.tsx") is True
 
     # Function context diff works safely with invalid paths filtered & utf8 cap respected
     fn_empty = collect_function_context_diff(repo, base_sha, "WORKTREE", paths=["../outside.py"])
@@ -346,3 +394,58 @@ def test_context_pack_markdown_dynamic_fences_and_tag_neutralization() -> None:
     assert "`````" in md
     assert "\x00" not in md
     assert "&lt;/untrusted_repo_context>" in md
+
+
+def test_context_pack_degrades_gracefully_on_parser_and_runtime_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "nested.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    deep_expr = "(" * 4000 + "1" + ")" * 4000 + "\n"
+    (repo / "nested.py").write_text(f"val = {deep_expr}", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "deeply nested python")
+
+    diff_ctx = collect_diff_context(repo, base_sha, "HEAD")
+    # Deeply nested AST parsing must not abort build_context_pack or extract_modified_symbols
+    assert extract_modified_symbols(repo, diff_ctx) == []
+    pack = build_context_pack(repo, diff_ctx)
+    assert [s.path for s in pack.file_snapshots] == ["nested.py"]
+
+    # Unexpected runtime errors inside Stage 0 build_context_pack degrade safely inside run_review_pipeline
+    monkeypatch.setattr(
+        "anvil_review.pipeline.build_context_pack",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("stage0 boom")),
+    )
+    def _ok_responder(system_prompt: str, prompt: str) -> str:
+        del prompt
+        if "Verification Judge" in system_prompt:
+            return json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "recommendation": "Approve",
+                    "summary_markdown": "Clean.",
+                    "findings": [],
+                    "dropped_findings": [],
+                }
+            )
+        return "Checked."
+
+    out_dir = tmp_path / "case-stage0-err"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=out_dir,
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": MockHarness(responder=_ok_responder)},
+    )
+    assert res["status"] == "completed"
+    assert res["timings"]["context_pack_s"] is not None
+    assert any("Stage 0 context pack failed" in n for n in res["notes"])
