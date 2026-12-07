@@ -1217,7 +1217,15 @@ def test_dropped_fingerprint_prior_round_context_and_convergence_notice(
                 "line_start": 1,
                 "source_stage": "contracts_hygiene",
                 "reason": "Documented contract",
-            }
+            },
+            # A dropped twin matching a resolved finding should also be excluded.
+            {
+                "title": "Active issue",
+                "path": "mod.py",
+                "line_start": 2,
+                "source_stage": "simplicity_scope",
+                "reason": "Old duplicate",
+            },
         ],
         "dropped_deterministic": [],
     }
@@ -1225,8 +1233,12 @@ def test_dropped_fingerprint_prior_round_context_and_convergence_notice(
     assert isinstance(ctx, PriorRoundContext)
     assert ctx.prior_findings == []
     assert [f.finding_id for f in ctx.prior_resolved] == ["F1"]
-    assert len(ctx.prior_dropped) == 3
-    assert len(ctx.prior_decision_fingerprints) == 4
+    # Only judge-dropped claims (excluding resolved/active matches and deterministic drops) enter prior_dropped
+    assert len(ctx.prior_dropped) == 2
+    assert {d.title for d in ctx.prior_dropped} == {
+        "Speculative null check",
+        "Another disproved idea",
+    }
 
     # Re-raising a previously dropped claim triggers a deterministic convergence notice
     r3_verdict = _verdict_json(

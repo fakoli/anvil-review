@@ -505,7 +505,6 @@ def _format_context_pack_section(context_pack: ContextPack | str | None) -> str:
 _MAX_PRIOR_SUMMARY_ITEMS = 25
 _MAX_PRIOR_SUMMARY_CHARS = 8_000
 _MAX_CONVERGENCE_DROPPED_ITEMS = 25
-_MAX_CONVERGENCE_DECISION_ITEMS = 30
 _MAX_CONVERGENCE_GUARD_CHARS = 8_000
 _MAX_INLINE_FIELD_CHARS = 180
 _MAX_RATIONALE_CHARS = 240
@@ -690,12 +689,20 @@ def _format_incremental_delta_section(
         lines.append(f"### Delta Stat\n{stat_fence}\n{diff_ctx.delta_stat}\n{stat_fence}")
 
     if diff_ctx.delta_diff is not None or diff_ctx.delta_mode in {"direct", "rebased_fallback"}:
-        if diff_ctx.delta_diff:
+        if diff_ctx.delta_mode == "rebased_fallback":
+            # Never inject `git range-diff` output into the blind Stage 2/3 shared prefix:
+            # `range-diff` includes commit subjects and `## Commit message ##` blocks.
+            if diff_ctx.delta_diff:
+                delta_body = (
+                    "[rebased_fallback: range-diff omitted from blind prompt to exclude "
+                    "commit messages; verify against Full Diff Against Base]"
+                )
+            else:
+                delta_body = (
+                    "[rebased_fallback: range-diff unavailable; verify against Full Diff Against Base]"
+                )
+        elif diff_ctx.delta_diff:
             delta_body = diff_ctx.delta_diff
-        elif diff_ctx.delta_mode == "rebased_fallback":
-            delta_body = (
-                "[rebased_fallback: range-diff unavailable; verify against Full Diff Against Base]"
-            )
         else:
             delta_body = "(no code delta between prior head and current head)"
         delta_fence = markdown_code_fence(delta_body)
@@ -771,7 +778,7 @@ def _format_stage2_incremental_focus(diff_ctx: DiffContext) -> str:
     if diff_ctx.delta_mode == "rebased_fallback":
         lines.append(
             "- Because this round uses `rebased_fallback`, cross-check affected paths against "
-            "`## Full Diff Against Base` rather than relying solely on range-diff output."
+            "`## Full Diff Against Base`."
         )
     return "\n".join(lines) + "\n"
 
@@ -786,36 +793,16 @@ def _format_convergence_guard_section(
     if not active and not resolved and not suppressed and not prior_dropped:
         return ""
 
-    decision_lines: list[str] = []
-    for item in [*active, *resolved, *suppressed]:
-        if len(decision_lines) >= _MAX_CONVERGENCE_DECISION_ITEMS:
-            remaining = (len(active) + len(resolved) + len(suppressed)) - len(decision_lines)
-            decision_lines.append(f"... (+{remaining} more prior decisions omitted)")
-            break
-        status = _truncate_sanitized_inline(
-            _item_attr(item, "status", "") or "persisting",
-            max_chars=24,
-        )
-        finding_id = _truncate_sanitized_inline(
-            _item_attr(item, "finding_id", "") or "(no-id)",
-            max_chars=48,
-        )
-        fp = _truncate_sanitized_inline(
-            _item_attr(item, "fingerprint", "") or "-",
-            max_chars=40,
-        )
-        path = _truncate_sanitized_inline(
-            _item_attr(item, "path", "") or "(unknown)",
-            max_chars=_MAX_INLINE_FIELD_CHARS,
-        )
-        span = _format_line_span(item)
-        title = _truncate_sanitized_inline(
-            _item_attr(item, "title", "") or "(untitled)",
-            max_chars=120,
-        )
-        decision_lines.append(
-            f"- [{status}] {finding_id} (fp={fp}) {path}:{span} — {title}"
-        )
+    header = (
+        "## Convergence Guard (Prior Decisions & Disproved Claims)\n"
+        "Do NOT re-raise previously disproved suggestions or oscillate across rounds on "
+        "resolved, suppressed, or prior judge-dropped claims unless "
+        "`## Incremental Delta Since Previous Round` introduces new code at that site that "
+        "directly breaks the invariant. Keep unfixed prior verified findings listed in "
+        "`## Prior Round Findings & Resolved Summary` active until fixed by the delta"
+    )
+    if not prior_dropped:
+        return f"{header}.\n"
 
     dropped_lines: list[str] = []
     for item in prior_dropped:
@@ -845,32 +832,15 @@ def _format_convergence_guard_section(
             f"- [dropped] (fp={fp}) {loc} source={src} — {title} | reason: {reason}"
         )
 
-    combined_lines: list[str] = []
-    if decision_lines:
-        combined_lines.append("Prior verified/resolved/suppressed decisions:")
-        combined_lines.extend(decision_lines)
-    if dropped_lines:
-        combined_lines.append("Prior disproved/dropped claims (do not re-raise without new delta trigger):")
-        combined_lines.extend(
-            _bound_summary_lines(
-                dropped_lines,
-                max_items=_MAX_CONVERGENCE_DROPPED_ITEMS,
-                max_chars=_MAX_CONVERGENCE_GUARD_CHARS,
-            ).splitlines()
-        )
-
     bounded_text = _bound_summary_lines(
-        combined_lines,
-        max_items=_MAX_CONVERGENCE_DECISION_ITEMS + _MAX_CONVERGENCE_DROPPED_ITEMS + 4,
+        dropped_lines,
+        max_items=_MAX_CONVERGENCE_DROPPED_ITEMS,
         max_chars=_MAX_CONVERGENCE_GUARD_CHARS,
     )
     fence = markdown_code_fence(bounded_text)
     return (
-        "## Convergence Guard (Prior Decisions & Disproved Claims)\n"
-        "Do NOT re-raise previously disproved suggestions or oscillate across rounds on "
-        "resolved, suppressed, or prior dropped claims unless `## Incremental Delta Since Previous Round` "
-        "introduces new code at that site that directly breaks the invariant. Keep unfixed prior "
-        "verified findings active until fixed by the delta:\n"
+        f"{header}:\n"
+        f"Prior judge-disproved claims (do not re-raise without new delta trigger):\n"
         f"{fence}text\n{bounded_text}\n{fence}\n"
     )
 

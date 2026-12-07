@@ -1862,7 +1862,7 @@ def test_round2_standard_and_light_delta_first_and_convergence_guard(
     assert "## Convergence Guard (Prior Decisions & Disproved Claims)" in judge_r2_user
     assert r1_drop_fp in judge_r2_user
     assert "Speculative division guard" in judge_r2_user
-    assert "Phantom file claim" in judge_r2_user
+    assert "Phantom file claim" not in judge_r2_user
     assert secret_pr_body not in judge_r2_user
     assert secret_title not in judge_r2_user
 
@@ -1926,13 +1926,14 @@ def test_round2_rebased_fallback_light_and_standard(tmp_path: Path) -> None:
     )
     assert r1["status"] == "completed"
 
-    # Amend the PR commit so Round 1 head_sha is no longer an ancestor of HEAD
+    # Amend the PR commit with a unique subject so Round 1 head_sha is no longer an ancestor of HEAD
+    secret_commit_subject = "SECRET_AMENDED_COMMIT_SUBJECT_DO_NOT_LEAK"
     (repo / "lib.py").write_text(
         "def add(a: int, b: int) -> int:\n    return a + b + 1\n",
         encoding="utf-8",
     )
     _git(repo, "add", "lib.py")
-    _git(repo, "commit", "--amend", "-m", "amended pr commit")
+    _git(repo, "commit", "--amend", "-m", secret_commit_subject)
     seen.clear()
 
     r2 = run_review_pipeline(
@@ -1952,7 +1953,9 @@ def test_round2_rebased_fallback_light_and_standard(tmp_path: Path) -> None:
     for _, user_prompt in seen:
         assert "Delta mode: `rebased_fallback`" in user_prompt
         assert "not an ancestor of the current head" in user_prompt
+        assert "range-diff omitted from blind prompt to exclude commit messages" in user_prompt
         assert "REBASE_SECRET_PR_BODY" not in user_prompt
+        assert secret_commit_subject not in user_prompt
 
 
 

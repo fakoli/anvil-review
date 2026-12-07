@@ -322,7 +322,6 @@ class PriorRoundContext:
     prior_resolved: list[Finding] = field(default_factory=list)
     prior_suppressed: list[Finding] = field(default_factory=list)
     prior_dropped: list[DroppedFinding] = field(default_factory=list)
-    prior_decision_fingerprints: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1147,16 +1146,12 @@ def build_prior_round_context(
             seen_suppressed_fps.add(candidate.fingerprint)
             prior_suppressed.append(candidate)
 
-    prior_dropped: list[DroppedFinding] = []
-    seen_dropped_fps: set[str] = set()
+    raw_judge_dropped: list[DroppedFinding] = []
     if extra_dropped:
         for item in extra_dropped:
             df = _coerce_dropped_finding(item)
-            if df is None:
-                continue
-            if df.fingerprint not in active_claim_fps and df.fingerprint not in seen_dropped_fps:
-                seen_dropped_fps.add(df.fingerprint)
-                prior_dropped.append(df)
+            if df is not None:
+                raw_judge_dropped.append(df)
 
     for report in reversed(verification_reports):
         if not isinstance(report, Mapping):
@@ -1179,34 +1174,32 @@ def build_prior_round_context(
             ):
                 seen_suppressed_fps.add(pf.fingerprint)
                 prior_suppressed.append(pf)
-        for key in ("dropped_judge", "dropped_deterministic"):
-            for item in report.get(key, []) or ():
-                df = _coerce_dropped_finding(item)
-                if df is None:
-                    continue
-                if (
-                    df.fingerprint not in active_claim_fps
-                    and df.fingerprint not in seen_dropped_fps
-                ):
-                    seen_dropped_fps.add(df.fingerprint)
-                    prior_dropped.append(df)
+        # Only Stage 3 judge-disproved drops (`dropped_judge`) belong in the
+        # convergence guard; mechanical `dropped_deterministic` rejections
+        # (e.g. bad line bounds, missing path, duplicate) were never disproved.
+        for item in report.get("dropped_judge", []) or ():
+            df = _coerce_dropped_finding(item)
+            if df is not None:
+                raw_judge_dropped.append(df)
 
-    decision_fps = list(
-        dict.fromkeys(
-            [
-                *(f.fingerprint for f in prior_findings if f.fingerprint),
-                *(f.fingerprint for f in prior_resolved if f.fingerprint),
-                *(f.fingerprint for f in prior_suppressed if f.fingerprint),
-                *(d.fingerprint for d in prior_dropped if d.fingerprint),
-            ]
+    excluded_claim_fps = set(active_claim_fps)
+    for pf in (*prior_resolved, *prior_suppressed):
+        excluded_claim_fps.add(
+            compute_dropped_fingerprint({"path": pf.path, "title": pf.title})
         )
-    )
+
+    prior_dropped: list[DroppedFinding] = []
+    seen_dropped_fps: set[str] = set()
+    for df in raw_judge_dropped:
+        if df.fingerprint not in excluded_claim_fps and df.fingerprint not in seen_dropped_fps:
+            seen_dropped_fps.add(df.fingerprint)
+            prior_dropped.append(df)
+
     return PriorRoundContext(
         prior_findings=prior_findings,
         prior_resolved=prior_resolved,
         prior_suppressed=prior_suppressed,
         prior_dropped=prior_dropped,
-        prior_decision_fingerprints=decision_fps,
     )
 
 
