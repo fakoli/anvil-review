@@ -31,6 +31,7 @@ _STAGE_TITLES: dict[str, str] = {
     "correctness_invariants": "Code Correctness & Invariants",
     "contracts_gates": "Contracts, Docs & Gates",
     "code_correctness": "Code Correctness & Invariants",
+    "evidence_provenance": "Evidence & Claim Provenance",
     "verifier_judge": "Skeptical Verification Judge",
 }
 
