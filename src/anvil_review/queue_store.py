@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
+import logging
 import math
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,8 @@ import threading
 import time
 from typing import Any, Iterator
 import uuid
+
+_LOGGER = logging.getLogger(__name__)
 
 
 JOB_STATUSES: tuple[str, ...] = (
@@ -119,7 +122,9 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (repo_full_name, kind, item_number)
     )
     """,
-    """
+)
+
+_ISSUE_FTS_SCHEMA_STATEMENT: str = """
     CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING fts5(
         repo_full_name UNINDEXED,
         kind UNINDEXED,
@@ -127,8 +132,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         title,
         summary
     )
-    """,
-)
+"""
 
 
 def _utc_now_iso() -> str:
@@ -267,6 +271,7 @@ class QueueStore:
 
         self._lock = threading.RLock()
         self._closed = False
+        self.fts_available = False
         self._conn = sqlite3.connect(
             str(self.db_path),
             timeout=timeout_val,
@@ -303,6 +308,16 @@ class QueueStore:
                     conn.execute(
                         "ALTER TABLE review_jobs ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0"
                     )
+                try:
+                    conn.execute(_ISSUE_FTS_SCHEMA_STATEMENT)
+                except sqlite3.OperationalError as exc:
+                    self.fts_available = False
+                    _LOGGER.warning(
+                        "SQLite FTS5 unavailable for issue_fts; full-text search disabled (%s)",
+                        exc,
+                    )
+                else:
+                    self.fts_available = True
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:

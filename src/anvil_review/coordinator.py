@@ -19,7 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 import urllib.parse
 
 from .case_store import load_case, load_or_create_case, save_case
-from .git_context import _validate_git_ref, collect_changed_file_paths
+from .git_context import _validate_git_ref
 from .harnesses import (
     build_sanitized_env,
     reject_host_harness,
@@ -27,13 +27,7 @@ from .harnesses import (
     validate_model_name,
     validate_stage_value_map,
 )
-from .pipeline import (
-    _is_high_risk_path,
-    _is_non_executable_lockfile,
-    resolve_stage_model,
-    run_review_pipeline,
-)
-from .policy import _normalize_relpath, load_repo_policy
+from .pipeline import resolve_stage_model, run_review_pipeline
 from .queue_store import (
     ACTIVE_JOB_STATUSES,
     MAX_INTERRUPTED_CLEANUP_ATTEMPTS,
@@ -1179,63 +1173,6 @@ class ReviewCoordinator:
                 return raw_state
         return "open"
 
-    def _index_pr_and_build_activity(
-        self,
-        job: ReviewJob,
-        prepared: PreparedCheckout,
-        pr_title: str,
-    ) -> str | None:
-        pr_state = self._extract_pr_state(job)
-        try:
-            base_sha, changed_files = collect_changed_file_paths(
-                prepared.checkout_dir,
-                prepared.base_ref,
-                prepared.head_ref,
-            )
-        except (subprocess.SubprocessError, OSError, ValueError):
-            self.repo_index.upsert_pr(
-                job.repo_full_name,
-                job.pr_number,
-                state=pr_state,
-                title=pr_title,
-                head_sha=job.head_sha,
-                files=(),
-            )
-            return None
-
-        repo_policy = None
-        try:
-            repo_policy = load_repo_policy(prepared.checkout_dir, base_sha)
-        except (subprocess.SubprocessError, OSError, ValueError):
-            repo_policy = None
-
-        active_files: list[str] = []
-        for raw_path in changed_files:
-            norm = _normalize_relpath(raw_path)
-            is_high_risk = _is_high_risk_path(norm)
-            if not is_high_risk and repo_policy is not None and repo_policy.is_ignored(norm):
-                continue
-            if not is_high_risk and _is_non_executable_lockfile(norm):
-                continue
-            active_files.append(raw_path)
-
-        indexed_files = active_files if active_files else changed_files
-        self.repo_index.upsert_pr(
-            job.repo_full_name,
-            job.pr_number,
-            state=pr_state,
-            title=pr_title,
-            head_sha=job.head_sha,
-            files=indexed_files,
-        )
-        return self.repo_index.build_repo_activity_summary(
-            job.repo_full_name,
-            active_files,
-            repo_path=prepared.checkout_dir,
-            base_sha=base_sha,
-            exclude_pr_number=job.pr_number,
-        )
-
     def _ensure_case_record(
         self,
         case_dir: Path,
@@ -1545,7 +1482,7 @@ class ReviewCoordinator:
                     return self._superseded_outcome(job, case_id, details_url)
 
                 effective_tier = job.tier_override or self.config.tier
-                repo_activity = self._index_pr_and_build_activity(job, prepared, pr_title)
+                pr_state = self._extract_pr_state(job)
                 raw_result = self._review_runner(
                     repo=prepared.checkout_dir,
                     base_ref=prepared.base_ref,
@@ -1570,7 +1507,10 @@ class ReviewCoordinator:
                     include_language_hints=self.config.include_language_hints,
                     pr_body=pr_body,
                     strict_specialists=self.config.strict_specialists,
-                    repo_activity=repo_activity,
+                    repo_index=self.repo_index,
+                    repo_full_name=job.repo_full_name,
+                    pr_number=job.pr_number,
+                    pr_state=pr_state,
                 )
                 result = dict(raw_result)
 

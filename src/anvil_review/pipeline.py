@@ -75,7 +75,11 @@ from .prompts import (
 )
 from .redact import redact_text
 from .render import render_case_bundle
-from .repo_index import build_repo_activity_summary, sanitize_and_bound_repo_activity
+from .repo_index import (
+    RepoIndex,
+    build_repo_activity_summary,
+    sanitize_and_bound_repo_activity,
+)
 from .sandbox import (
     OpenShellExecutor,
     SandboxConfig,
@@ -1799,6 +1803,11 @@ def run_review_pipeline(
     host_dir: str | Path | None = None,
     trust: str = "trusted",
     repo_activity: str | None = None,
+    include_repo_activity: bool = False,
+    repo_index: RepoIndex | None = None,
+    repo_full_name: str | None = None,
+    pr_number: int | None = None,
+    pr_state: str = "open",
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
     normalized_tier = tier.strip().lower()
@@ -1963,19 +1972,35 @@ def run_review_pipeline(
         finally:
             context_pack_s = round(time.monotonic() - t_ctx, 3)
 
+    if repo_index is not None and repo_full_name and pr_number is not None and not _is_cancelled(cancel_event):
+        try:
+            repo_index.upsert_pr(
+                repo_full_name,
+                pr_number,
+                state=pr_state,
+                title=case.title,
+                head_sha=diff_ctx.head_sha,
+                files=active_files,
+            )
+        except Exception as exc:
+            notes.append(
+                f"Stage 0 repo index PR upsert failed; degraded ({type(exc).__name__})"
+            )
+
     effective_repo_activity: str | None = None
     if resolved_tier != "skip" and not _is_cancelled(cancel_event):
         if repo_activity is not None:
             normalized_activity = sanitize_and_bound_repo_activity(repo_activity)
             effective_repo_activity = normalized_activity or None
-        else:
+        elif include_repo_activity or repo_index is not None:
             try:
                 computed_activity = build_repo_activity_summary(
-                    repo_index=None,
-                    repo_full_name=None,
+                    repo_index=repo_index,
+                    repo_full_name=repo_full_name,
                     active_files=active_files,
                     repo_path=repo_path,
                     base_sha=diff_ctx.base_sha,
+                    exclude_pr_number=pr_number,
                 )
             except Exception as exc:
                 notes.append(
@@ -2211,7 +2236,7 @@ def run_review_pipeline(
                 clean_pr_fast_path=clean_pr_fast_path,
                 repo_activity=(
                     effective_repo_activity
-                    if stage in {"charter_gate", "explorer"}
+                    if stage == "explorer"
                     else None
                 ),
             )

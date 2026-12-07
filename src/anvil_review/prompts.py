@@ -1184,9 +1184,6 @@ def build_stage_prompt(
             parts.append(policy_section)
         if context_section:
             parts.append(context_section)
-        activity_section = _format_repo_activity_section(repo_activity)
-        if activity_section:
-            parts.append(activity_section)
         diff_fence = markdown_code_fence(diff_ctx.diff_text)
         parts.append(
             f"## Full Diff Against Base\n{diff_fence}diff\n{diff_ctx.diff_text}\n{diff_fence}\n"

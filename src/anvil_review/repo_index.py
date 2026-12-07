@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import subprocess
 from typing import Any
 
@@ -189,11 +190,7 @@ def _truncate_utf8_bytes(
     prefix = encoded[:target].decode("utf-8", errors="ignore").rstrip()
     if not prefix:
         return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
-    candidate = f"{prefix}{suffix}"
-    while len(candidate.encode("utf-8")) > max_bytes and prefix:
-        prefix = prefix[:-1].rstrip()
-        candidate = f"{prefix}{suffix}" if prefix else suffix.lstrip()
-    return candidate
+    return f"{prefix}{suffix}"
 
 
 def sanitize_and_bound_repo_activity(
@@ -308,6 +305,56 @@ class RepoIndex:
                     [(repo, pr_num, path) for path in clean_files],
                 )
 
+    def update_pr_state(
+        self,
+        repo_full_name: str,
+        pr_number: int,
+        *,
+        state: str,
+        title: str | None = None,
+        head_sha: str | None = None,
+        updated_at: str | None = None,
+    ) -> None:
+        """Update PR lifecycle state (e.g. ``merged``/``closed``) without clearing indexed files."""
+        repo = _validate_repo_full_name(repo_full_name)
+        pr_num = _validate_pr_number(pr_number)
+        if not isinstance(state, str) or not state.strip():
+            raise ValueError("state must be a non-empty string")
+        norm_state = state.strip().lower()
+        if norm_state not in VALID_PR_STATES:
+            valid = ", ".join(sorted(VALID_PR_STATES))
+            raise ValueError(f"Unsupported PR state {state!r}; expected one of: {valid}")
+        ts = updated_at.strip() if isinstance(updated_at, str) and updated_at.strip() else _utc_now_iso()
+
+        with self._store._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE pr_index
+                SET state = ?,
+                    title = COALESCE(?, title),
+                    head_sha = COALESCE(?, head_sha),
+                    updated_at = ?
+                WHERE repo_full_name = ? AND pr_number = ?
+                """,
+                (norm_state, title, head_sha, ts, repo, pr_num),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    """
+                    INSERT INTO pr_index (
+                        repo_full_name, pr_number, state, title, head_sha, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        repo,
+                        pr_num,
+                        norm_state,
+                        title if title is not None else "",
+                        head_sha if head_sha is not None else "",
+                        ts,
+                    ),
+                )
+
     def upsert_issue(
         self,
         repo_full_name: str,
@@ -351,21 +398,25 @@ class RepoIndex:
                 """,
                 (repo, item_num, norm_kind, norm_state, title, summary, ts),
             )
-            conn.execute(
-                """
-                DELETE FROM issue_fts
-                WHERE repo_full_name = ? AND kind = ? AND item_number = ?
-                """,
-                (repo, norm_kind, item_num),
-            )
-            conn.execute(
-                """
-                INSERT INTO issue_fts (
-                    repo_full_name, kind, item_number, title, summary
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (repo, norm_kind, item_num, title, summary),
-            )
+            if getattr(self._store, "fts_available", True):
+                try:
+                    conn.execute(
+                        """
+                        DELETE FROM issue_fts
+                        WHERE repo_full_name = ? AND kind = ? AND item_number = ?
+                        """,
+                        (repo, norm_kind, item_num),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO issue_fts (
+                            repo_full_name, kind, item_number, title, summary
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (repo, norm_kind, item_num, title, summary),
+                    )
+                except sqlite3.OperationalError:
+                    pass
 
     def find_overlapping_open_prs(
         self,
@@ -451,6 +502,8 @@ class RepoIndex:
         excl_pr: int | None = (
             _validate_pr_number(exclude_pr_number) if exclude_pr_number is not None else None
         )
+        if not getattr(self._store, "fts_available", True):
+            return []
         fts_query = format_fts5_or_query(terms)
         if not fts_query:
             return []
@@ -462,23 +515,26 @@ class RepoIndex:
             params.append(excl_pr)
         params.append(limit)
 
-        with self._store._read_tx() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT idx.item_number, idx.kind, idx.state, idx.title, idx.summary, idx.updated_at
-                FROM issue_fts
-                JOIN issue_index AS idx
-                  ON idx.repo_full_name = issue_fts.repo_full_name
-                 AND idx.kind = issue_fts.kind
-                 AND idx.item_number = issue_fts.item_number
-                WHERE issue_fts MATCH ?
-                  AND issue_fts.repo_full_name = ?
-                  {exclude_clause}
-                ORDER BY bm25(issue_fts) ASC, idx.updated_at DESC, idx.item_number ASC
-                LIMIT ?
-                """,
-                params,
-            ).fetchall()
+        try:
+            with self._store._read_tx() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT idx.item_number, idx.kind, idx.state, idx.title, idx.summary, idx.updated_at
+                    FROM issue_fts
+                    JOIN issue_index AS idx
+                      ON idx.repo_full_name = issue_fts.repo_full_name
+                     AND idx.kind = issue_fts.kind
+                     AND idx.item_number = issue_fts.item_number
+                    WHERE issue_fts MATCH ?
+                      AND issue_fts.repo_full_name = ?
+                      {exclude_clause}
+                    ORDER BY bm25(issue_fts) ASC, idx.updated_at DESC, idx.item_number ASC
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
 
         return [
             {

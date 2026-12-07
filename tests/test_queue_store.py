@@ -691,3 +691,32 @@ def test_repo_index_tables_initialized_and_migrated_on_legacy_db(tmp_path: Path)
             'SELECT item_number FROM issue_fts WHERE issue_fts MATCH \'"Migrated"\''
         ).fetchall()
         assert [int(r[0]) for r in hits] == [1]
+
+
+def test_queue_store_degrades_gracefully_without_fts5(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anvil_review import queue_store as qs_mod
+    from anvil_review.repo_index import RepoIndex
+
+    monkeypatch.setattr(
+        qs_mod,
+        "_ISSUE_FTS_SCHEMA_STATEMENT",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING nonexistent_fts5_module(title)",
+    )
+    db_path = tmp_path / "no-fts5.db"
+    with QueueStore(db_path) as store:
+        assert store.fts_available is False
+        idx = RepoIndex(store)
+        idx.upsert_pr("org/repo", 7, state="open", title="No FTS", head_sha="abc123", files=["a.py"])
+        assert len(idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=8)) == 1
+        idx.upsert_issue(
+            "org/repo",
+            12,
+            kind="issue",
+            state="open",
+            title="Issue works without FTS5",
+            summary="No crash",
+        )
+        assert idx.search_related_items("org/repo", ["Issue"]) == []

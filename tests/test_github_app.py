@@ -1106,3 +1106,60 @@ def test_review_hardening_regressions(
         srv.shutdown()
         srv.server_close()
         store.close()
+
+
+def test_closed_pr_webhook_updates_repo_index_state_without_enqueueing(tmp_path: Path) -> None:
+    from anvil_review.repo_index import RepoIndex
+
+    store = QueueStore(tmp_path / "closed-pr.db")
+    try:
+        idx = RepoIndex(store)
+        idx.upsert_pr(
+            "org/repo",
+            42,
+            state="open",
+            title="WIP feature",
+            head_sha="sha42",
+            files=["src/app.py"],
+        )
+        assert len(idx.find_overlapping_open_prs("org/repo", ["src/app.py"], exclude_pr_number=99)) == 1
+
+        cfg = GitHubAppConfig(
+            app_id="1",
+            webhook_secret="sec-closed",
+            bind_host="127.0.0.1",
+            bind_port=0,
+            cases_dir=tmp_path / "cases",
+        )
+        payload = {
+            "action": "closed",
+            "repository": {"full_name": "org/repo"},
+            "pull_request": {
+                "number": 42,
+                "state": "closed",
+                "merged": True,
+                "title": "WIP feature (merged)",
+                "body": "",
+                "head": {"sha": "sha42"},
+                "base": {"ref": "main"},
+                "user": {"login": "alice", "type": "User"},
+            },
+        }
+        raw_body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": "deliv-closed-42",
+            "X-Hub-Signature-256": _sign("sec-closed", raw_body),
+        }
+        status_code, resp = handle_webhook_request(cfg, headers, raw_body, queue_store=store)
+        assert status_code == 200
+        assert resp["action"] == "ignore"
+        assert store.list_jobs() == []
+        row = store._conn.execute(
+            "SELECT state, title FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/repo", 42),
+        ).fetchone()
+        assert row is not None and tuple(row) == ("merged", "WIP feature (merged)")
+        assert idx.find_overlapping_open_prs("org/repo", ["src/app.py"], exclude_pr_number=99) == []
+    finally:
+        store.close()

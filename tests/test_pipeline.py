@@ -3725,6 +3725,51 @@ def test_charter_gate_stopped_round_does_not_clobber_prior_findings_or_delta_bas
     assert "Unchecked whitespace input" in judge_calls[0]["user_prompt"]
 
 
+def test_default_pipeline_leaves_repo_activity_off_unless_requested(tmp_path: Path) -> None:
+    repo, base_sha = _setup_charter_repo(tmp_path, toml_text="")
+    calls: list[dict[str, Any]] = []
+
+    def respond(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve")
+        return "No issues."
+
+    h_claude = _RecordingHarness("claude", respond, calls)
+    out_off = tmp_path / "case-activity-off"
+    res_off = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=out_off,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        harness_instances={"claude": h_claude},
+    )
+    assert res_off["status"] == "completed"
+    assert "repo_activity" not in res_off["diff_summary"]
+    assert all("<untrusted_repo_activity>" not in c["user_prompt"] for c in calls)
+
+    calls.clear()
+    out_on = tmp_path / "case-activity-on"
+    res_on = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=out_on,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        include_repo_activity=True,
+        harness_instances={"claude": h_claude},
+    )
+    assert res_on["status"] == "completed"
+    assert "repo_activity" in res_on["diff_summary"]
+    explorer_calls = [c for c in calls if "Codebase Explorer" in c["system_prompt"]]
+    assert len(explorer_calls) == 1
+    assert "<untrusted_repo_activity>" in explorer_calls[0]["user_prompt"]
+
+
 
 
 

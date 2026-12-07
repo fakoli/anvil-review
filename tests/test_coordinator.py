@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -2019,5 +2020,21 @@ def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Pat
         res12 = coord.run_once()
         assert res12 is not None and res12["status"] == "completed"
         assert "Open PR #10" not in res12["result"]["diff_summary"].get("repo_activity", "")
+
+        # SQLite/repo-index error fails open without failing the review job
+        def _boom_upsert(*_args: Any, **_kwargs: Any) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+        coord.repo_index.upsert_pr = _boom_upsert  # type: ignore[method-assign]
+        coord.enqueue_pr_event(
+            "org/demo",
+            13,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 13 index error", "state": "open"}},
+        )
+        res13 = coord.run_once()
+        assert res13 is not None and res13["status"] == "completed"
+        assert any("repo index PR upsert failed" in n for n in res13["result"]["notes"])
     finally:
         store.close()
