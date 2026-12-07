@@ -2001,4 +2001,46 @@ def test_local_concurrency_preset_serialization_and_warning(tmp_path: Path) -> N
         )
 
 
+def test_stage3_cancel_between_spec_build_and_group_run_persists_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import anvil_review.pipeline as pipeline_mod
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    cancel_ev = threading.Event()
+    real_build_prompt = pipeline_mod.build_stage_prompt
+
+    def _cancel_on_judge_prompt(stage: str, *args: Any, **kwargs: Any) -> tuple[str, str]:
+        res = real_build_prompt(stage, *args, **kwargs)
+        if stage == "verifier_judge":
+            cancel_ev.set()
+        return res
+
+    monkeypatch.setattr(pipeline_mod, "build_stage_prompt", _cancel_on_judge_prompt)
+
+    out_dir = tmp_path / "case-stage3-late-cancel"
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=out_dir,
+        harness_name="mock",
+        tier="light",
+        cancel_event=cancel_ev,
+        harness_instances={
+            "mock": MockHarness(
+                responder=lambda sp, _up: _make_judge_payload() if "Verification Judge" in sp else "OK."
+            )
+        },
+    )
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["summary"]["recommendation"] == "Error"
+    assert "cancelled before Stage 3 verifier_judge" in res["status_reason"]
+    assert "verifier_judge" not in res["stages"]
+    assert (out_dir / "case.json").is_file()
+    assert (out_dir / "rounds/round-01/round.json").is_file()
+    assert Path(res["outputs"]["case_html"]).is_file()
+
+
 

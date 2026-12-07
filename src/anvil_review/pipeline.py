@@ -1666,11 +1666,7 @@ def run_review_pipeline(
                 elif "explorer" in exp_group.errors:
                     exp_art = exp_group.artifacts["explorer"]
                     status = "failed"
-                    status_reason = _stage_failure_reason(
-                        "Stage 1 explorer",
-                        exp_art,
-                        None if exp_art.exit_code == 0 else exp_group.errors["explorer"],
-                    )
+                    status_reason = exp_group.errors["explorer"]
                     _save_stage(
                         case_path,
                         round_number,
@@ -1785,25 +1781,29 @@ def run_review_pipeline(
                         save_outputs=False,
                         stage_label_prefix="Stage 3",
                     )
-                    j_art = judge_group.artifacts["verifier_judge"]
-                    j_raw = judge_group.raw_outputs["verifier_judge"]
-                    j_body = judge_group.bodies["verifier_judge"]
-
                     if judge_group.cancelled or _is_cancelled(cancel_event):
                         _trigger_executor_cancel()
-                        _save_stage(
-                            case_path,
-                            round_number,
-                            "verifier_judge",
-                            j_art,
-                            "> Stage 3 verifier_judge cancelled.\n",
-                            stage_artifacts,
-                        )
+                        j_art = judge_group.artifacts.get("verifier_judge")
+                        if j_art is not None:
+                            _save_stage(
+                                case_path,
+                                round_number,
+                                "verifier_judge",
+                                j_art,
+                                "> Stage 3 verifier_judge cancelled.\n",
+                                stage_artifacts,
+                            )
                         status = "failed"
-                        status_reason = "Review run cancelled during Stage 3 verifier_judge."
+                        status_reason = (
+                            "Review run cancelled before Stage 3 verifier_judge."
+                            if j_art is None
+                            else "Review run cancelled during Stage 3 verifier_judge."
+                        )
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                     elif "verifier_judge" in judge_group.errors:
+                        j_art = judge_group.artifacts["verifier_judge"]
+                        j_body = judge_group.bodies["verifier_judge"]
                         _save_stage(
                             case_path,
                             round_number,
@@ -1813,14 +1813,12 @@ def run_review_pipeline(
                             stage_artifacts,
                         )
                         status = "failed"
-                        status_reason = _stage_failure_reason(
-                            "Stage 3 verifier_judge",
-                            j_art,
-                            None if j_art.exit_code == 0 else judge_group.errors["verifier_judge"],
-                        )
+                        status_reason = judge_group.errors["verifier_judge"]
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                     else:
+                        j_art = judge_group.artifacts["verifier_judge"]
+                        j_raw = judge_group.raw_outputs["verifier_judge"]
                         t_verify = time.monotonic()
                         try:
                             judge_verdict = parse_judge_verdict(j_raw)
