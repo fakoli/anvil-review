@@ -2713,6 +2713,8 @@ def test_run_sigterm_cancels_real_pipeline_and_restores_sig_dfl(
     repo, base_sha = _init_sample_repo(tmp_path)
     out_dir = tmp_path / "case-sigterm-real"
     executor_cancel_calls = 0
+    signal_lock = threading.Lock()
+    sigterm_sent = False
 
     class CancelObservingLocalExecutor(sbx.LocalExecutor):
         def cancel(self) -> None:
@@ -2731,8 +2733,12 @@ def test_run_sigterm_cancels_real_pipeline_and_restores_sig_dfl(
             head_sha: str | None = None,
             cancel_token: Any = None,
         ) -> Any:
+            nonlocal sigterm_sent
             del cmd, cwd, stdin_text, env, timeout_s, head_sha
-            signal.raise_signal(signal.SIGTERM)
+            with signal_lock:
+                if not sigterm_sent:
+                    sigterm_sent = True
+                    signal.raise_signal(signal.SIGTERM)
             assert cancel_token is not None and cancel_token.wait(timeout=2.0)
             return sbx.SandboxReceipt(
                 backend="local",
