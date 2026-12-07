@@ -69,6 +69,7 @@ Set the GitHub App **Webhook URL** to `https://review.example.test/webhook` and 
   - Constant-time `hmac.compare_digest` verification of `X-Hub-Signature-256` (`sha256=<hex>`) over raw body bytes.
   - Atomic delivery idempotency via `X-GitHub-Delivery` stored in SQLite (`webhook_deliveries` table); duplicate deliveries return `200 OK` with `{"ok": true, "duplicate": true, ...}`.
   - Bounded request body reading capped at **1 MiB** (`1048576` bytes by default, configurable via `--max-webhook-body-bytes`), supporting `Content-Length` and `Transfer-Encoding: chunked` while rejecting conflicting framing headers.
+  - Requests rejected before their body is read (`413`, framing `400`, unknown paths) get a bounded lingering close: the server half-closes and discards up to 16 MiB or 2 s of the remaining upload, so clients receive the error response instead of a TCP reset.
 
 Validate configuration without binding ports or printing secret values (note that `--check-config` initializes the SQLite schema at `--db-path` inside `build_serve_runtime`; pass `--db-path :memory:` for a pure dry check without creating local files):
 
