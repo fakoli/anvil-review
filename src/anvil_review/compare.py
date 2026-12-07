@@ -23,6 +23,7 @@ from .eval_harness import (
     TARGET_STANDARD_P50_S,
     EvalCase,
     EvalConfigError,
+    CorpusManifest,
     load_corpus_manifest,
     run_evaluation,
     validate_judge_independence,
@@ -491,15 +492,48 @@ def load_candidate_matrix(
         seen_names.add(spec.name)
         candidates.append(spec)
 
+    baseline_receipt_raw = data.get("baseline_receipt")
+    resolved_baseline_receipt: str | None = None
+    if baseline_receipt_raw is not None:
+        if not isinstance(baseline_receipt_raw, str) or not baseline_receipt_raw.strip():
+            raise CompareConfigError("Matrix 'baseline_receipt' must be a non-empty string path")
+        cand_path = Path(baseline_receipt_raw.strip())
+        if cand_path.is_absolute():
+            resolved_baseline_receipt = str(cand_path)
+        else:
+            rel_to_matrix = (matrix_path.parent / cand_path).resolve()
+            rel_to_cwd = cand_path.resolve()
+            resolved_baseline_receipt = (
+                str(rel_to_matrix) if rel_to_matrix.is_file() or not rel_to_cwd.is_file() else str(rel_to_cwd)
+            )
+
+    baseline_profile_raw = data.get("baseline_profile")
+    resolved_baseline_profile: str | None = None
+    if baseline_profile_raw is not None:
+        if not isinstance(baseline_profile_raw, str) or not baseline_profile_raw.strip():
+            raise CompareConfigError("Matrix 'baseline_profile' must be a non-empty string")
+        resolved_baseline_profile = baseline_profile_raw.strip()
+
     baseline = data.get("baseline")
     if baseline is not None:
-        if not isinstance(baseline, str) or baseline.strip() not in seen_names:
-            raise CompareConfigError(
-                f"Matrix baseline {baseline!r} must match one of: {', '.join(sorted(seen_names))}"
-            )
-        baseline = baseline.strip()
+        if resolved_baseline_receipt is not None:
+            baseline = _validate_candidate_name(baseline)
+            if baseline in seen_names:
+                raise CompareConfigError(
+                    f"Matrix baseline {baseline!r} collides with challenger candidate name in matrix"
+                )
+        else:
+            if not isinstance(baseline, str) or baseline.strip() not in seen_names:
+                raise CompareConfigError(
+                    f"Matrix baseline {baseline!r} must match one of: {', '.join(sorted(seen_names))}"
+                )
+            baseline = baseline.strip()
 
     meta: dict[str, Any] = {}
+    if resolved_baseline_receipt is not None:
+        meta["baseline_receipt"] = resolved_baseline_receipt
+    if resolved_baseline_profile is not None:
+        meta["baseline_profile"] = resolved_baseline_profile
     if "title" in data and data["title"] is not None:
         meta["title"] = str(data["title"]).strip()
     if "thresholds" in data and data["thresholds"] is not None:
@@ -537,6 +571,182 @@ def _validate_candidate_list(
             )
         resolved_baseline = baseline
     return specs, resolved_baseline
+
+
+def load_baseline_receipt_row(
+    receipt_path: str | Path,
+    *,
+    manifest: CorpusManifest,
+    thresholds: ComparisonThresholds,
+    baseline_name: str | None = None,
+    baseline_profile: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
+    """Load a measured/eval receipt JSON as the frozen baseline row for corpus comparison."""
+    resolved_path = Path(receipt_path).resolve()
+    if not resolved_path.is_file():
+        raise CompareConfigError(f"Baseline receipt file not found: {resolved_path.name}")
+    try:
+        payload = json.loads(resolved_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CompareConfigError(
+            f"Failed to parse baseline receipt {resolved_path.name}: {exc}"
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise CompareConfigError(
+            f"Baseline receipt {resolved_path.name} JSON root must be an object"
+        )
+    if payload.get("schema_version") != "1.0":
+        raise CompareConfigError(
+            f"Baseline receipt {resolved_path.name} has unsupported schema_version "
+            f"{payload.get('schema_version')!r}; expected '1.0'"
+        )
+
+    corpus_info = payload.get("corpus")
+    receipt_digest = (
+        str(corpus_info.get("digest") or "") if isinstance(corpus_info, Mapping) else ""
+    )
+    if not receipt_digest:
+        raise CompareConfigError(
+            f"Baseline receipt {resolved_path.name} is missing corpus.digest"
+        )
+    if receipt_digest != manifest.corpus_digest:
+        raise CompareConfigError(
+            f"Baseline receipt corpus.digest {receipt_digest[:12]} does not match "
+            f"manifest corpus_digest {manifest.corpus_digest[:12]}"
+        )
+
+    summary: Mapping[str, Any] | None = None
+    cases: list[Any] = []
+    profiles_map = payload.get("profiles")
+    if baseline_profile is not None:
+        target_prof = baseline_profile.strip()
+        if not target_prof:
+            raise CompareConfigError("baseline_profile cannot be empty")
+        if (
+            isinstance(profiles_map, Mapping)
+            and target_prof in profiles_map
+            and isinstance(profiles_map[target_prof], Mapping)
+        ):
+            prof_entry = profiles_map[target_prof]
+            raw_sel = prof_entry.get("selected_profile")
+            if isinstance(raw_sel, Mapping):
+                summary = raw_sel
+            raw_cases = prof_entry.get("cases")
+            if isinstance(raw_cases, list):
+                cases = list(raw_cases)
+        elif (
+            isinstance(payload.get("selected_profile"), Mapping)
+            and str(payload["selected_profile"].get("profile") or "") == target_prof
+        ):
+            summary = payload["selected_profile"]
+            raw_cases = payload.get("cases")
+            if isinstance(raw_cases, list):
+                cases = list(raw_cases)
+        if summary is None:
+            raise CompareConfigError(
+                f"Baseline receipt {resolved_path.name} does not contain profile {target_prof!r}"
+            )
+    else:
+        raw_sel = payload.get("selected_profile")
+        if not isinstance(raw_sel, Mapping):
+            raise CompareConfigError(
+                f"Baseline receipt {resolved_path.name} is missing selected_profile"
+            )
+        summary = raw_sel
+        prof_name = str(summary.get("profile") or "").strip()
+        if (
+            isinstance(profiles_map, Mapping)
+            and prof_name in profiles_map
+            and isinstance(profiles_map[prof_name], Mapping)
+            and isinstance(profiles_map[prof_name].get("cases"), list)
+        ):
+            cases = list(profiles_map[prof_name]["cases"])
+        elif isinstance(payload.get("cases"), list):
+            cases = list(payload["cases"])
+
+    harness_val = str(summary.get("harness") or "unknown").strip().lower()
+    model_val = summary.get("model")
+    model_str = str(model_val).strip() if isinstance(model_val, str) and model_val.strip() else None
+    prof_str = str(summary.get("profile") or baseline_profile or "standard").strip()
+
+    if baseline_name is not None:
+        resolved_name = _validate_candidate_name(baseline_name)
+    else:
+        if model_str:
+            sanitized_model = re.sub(r"[^A-Za-z0-9._-]+", "-", model_str).strip(".-_")
+            raw_name = f"{harness_val}-{sanitized_model}" if sanitized_model else harness_val
+        elif prof_str:
+            sanitized_prof = re.sub(r"[^A-Za-z0-9._-]+", "-", prof_str).strip(".-_")
+            raw_name = f"{harness_val}-{sanitized_prof}" if sanitized_prof else "baseline-receipt"
+        else:
+            raw_name = "baseline-receipt"
+        resolved_name = _validate_candidate_name(raw_name[:64])
+
+    effort_val: str | None = None
+    if isinstance(summary.get("effort"), str) and summary["effort"].strip():
+        effort_val = summary["effort"].strip()
+    elif isinstance(summary.get("stage_efforts"), Mapping):
+        for v in summary["stage_efforts"].values():
+            if isinstance(v, str) and v.strip():
+                effort_val = v.strip()
+                break
+
+    degraded_cases = sum(
+        1
+        for c in cases
+        if isinstance(c, Mapping) and str(c.get("status") or "") not in {"completed", "skipped"}
+    )
+    adj_errs = summary.get("adjudication_errors") or []
+    adj_err_count = len(adj_errs) if isinstance(adj_errs, list) else int(adj_errs or 0)
+    summary_for_gate = dict(summary)
+    summary_for_gate["degraded_cases"] = degraded_cases
+    summary_for_gate["adjudication_errors"] = adj_err_count
+    gate_passed, gate_failures = _evaluate_candidate_gates(summary_for_gate, thresholds)
+
+    row = {
+        "name": resolved_name,
+        "source": "baseline_receipt",
+        "baseline_receipt_path": resolved_path.name,
+        "harness": harness_val,
+        "model": model_str,
+        "effort": effort_val,
+        "profile": prof_str,
+        "max_workers": None,
+        "timeout_s": None,
+        "precision_pct": int(summary["precision_pct"]),
+        "strict_precision_pct": int(summary["strict_precision_pct"]),
+        "recall_pct": int(summary["recall_pct"]),
+        "f1_pct": int(summary["f1_pct"]),
+        "clean_pr_fpr_pct": int(summary["clean_pr_fpr_pct"]),
+        "p50_latency_s": int(summary["p50_latency_s"]),
+        "p95_latency_s": int(summary["p95_latency_s"]),
+        "tp": int(summary["tp"]),
+        "adjudicated_valid_extra": int(summary.get("adjudicated_valid_extra", 0)),
+        "fp": int(summary["fp"]),
+        "raw_fp": int(summary.get("raw_fp", summary["fp"])),
+        "fn": int(summary["fn"]),
+        "failed_cases": int(summary.get("failed_cases", 0)),
+        "degraded_cases": degraded_cases,
+        "adjudication_errors": adj_err_count,
+        "stage_call_count": int(summary.get("stage_call_count", 0)),
+        "gate_passed": gate_passed,
+        "gate_failures": gate_failures,
+        "receipt_relpath": None,
+    }
+    receipt_status = str(payload.get("status") or "measured")
+    detail = {
+        "status": receipt_status,
+        "source": "baseline_receipt",
+        "baseline_receipt_path": resolved_path.name,
+        "selected_profile": dict(summary),
+        "cases": cases,
+    }
+    harness_versions = (
+        dict(payload.get("harness_versions") or {})
+        if isinstance(payload.get("harness_versions"), Mapping)
+        else {}
+    )
+    return row, detail, receipt_status, harness_versions
 
 
 def _spans_overlap(
@@ -1257,6 +1467,8 @@ def run_corpus_comparison(
     *,
     candidates: Sequence[CandidateSpec],
     baseline: str | None = None,
+    baseline_receipt: str | Path | None = None,
+    baseline_profile: str | None = None,
     title: str = "",
     thresholds: ComparisonThresholds | None = None,
     judge_harness: str | None = None,
@@ -1274,21 +1486,58 @@ def run_corpus_comparison(
     harness_versions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate all candidate models across a frozen corpus manifest and compare."""
-    specs, baseline_name = _validate_candidate_list(candidates, baseline=baseline)
     resolved_manifest = (
         load_corpus_manifest(manifest)
         if not hasattr(manifest, "corpus_digest")
         else manifest
     )
     active_thresholds = thresholds or ComparisonThresholds()
-    resolved_out = Path(out_dir).resolve() if out_dir is not None else None
-    if resolved_out is not None:
-        resolved_out.mkdir(parents=True, exist_ok=True)
 
     candidate_rows: list[dict[str, Any]] = []
     candidate_receipts: dict[str, dict[str, Any]] = {}
     statuses: set[str] = set()
     versions: dict[str, Any] = dict(harness_versions or {})
+    baseline_receipt_meta: dict[str, Any] | None = None
+
+    if baseline_receipt is not None:
+        specs = list(candidates)
+        if not specs:
+            raise CompareConfigError(
+                "Corpus comparison with --baseline-receipt requires at least 1 challenger candidate"
+            )
+        seen_names: set[str] = set()
+        for spec in specs:
+            if spec.name in seen_names:
+                raise CompareConfigError(f"Duplicate candidate name {spec.name!r}")
+            seen_names.add(spec.name)
+        base_row, base_detail, base_status, base_versions = load_baseline_receipt_row(
+            baseline_receipt,
+            manifest=resolved_manifest,
+            thresholds=active_thresholds,
+            baseline_name=baseline,
+            baseline_profile=baseline_profile,
+        )
+        baseline_name = str(base_row["name"])
+        if baseline_name in seen_names:
+            raise CompareConfigError(
+                f"Challenger candidate name {baseline_name!r} collides with frozen baseline"
+            )
+        candidate_rows.append(base_row)
+        candidate_receipts[baseline_name] = base_detail
+        statuses.add(base_status)
+        for k, v in base_versions.items():
+            versions.setdefault(k, v)
+        baseline_receipt_meta = {
+            "path": Path(baseline_receipt).name,
+            "profile": base_row["profile"],
+            "corpus_digest": resolved_manifest.corpus_digest,
+        }
+    else:
+        specs, baseline_name = _validate_candidate_list(candidates, baseline=baseline)
+
+    resolved_out = Path(out_dir).resolve() if out_dir is not None else None
+    if resolved_out is not None:
+        resolved_out.mkdir(parents=True, exist_ok=True)
 
     for spec in specs:
         cand_dir = (resolved_out / "candidates" / spec.name) if resolved_out is not None else None
@@ -1343,6 +1592,7 @@ def run_corpus_comparison(
         )
         row = {
             "name": spec.name,
+            "source": "live",
             "harness": spec.harness,
             "model": spec.model,
             "effort": spec.effort,
@@ -1419,6 +1669,8 @@ def run_corpus_comparison(
         "decision": decision,
         "candidate_details": candidate_receipts,
     }
+    if baseline_receipt_meta is not None:
+        receipt["baseline_receipt"] = baseline_receipt_meta
     return redact_data(receipt)
 
 
@@ -1487,18 +1739,25 @@ def _render_diff_markdown(receipt: Mapping[str, Any]) -> str:
 def _render_corpus_markdown(receipt: Mapping[str, Any]) -> str:
     corpus = receipt.get("corpus") or {}
     decision = receipt.get("decision") or {}
+    base_rec = receipt.get("baseline_receipt")
     lines = [
         f"# {receipt.get('title') or 'Model Corpus Comparison'}",
         "",
         f"- **Kind:** `corpus_comparison` · **Status:** `{receipt.get('status')}` · **Decision:** `{decision.get('status')}`",
         f"- **Corpus:** `{corpus.get('corpus_id')}` v`{corpus.get('version')}` (`{corpus.get('defect_pr_count')}` defect / `{corpus.get('clean_control_count')}` clean)",
         f"- **Baseline:** `{receipt.get('baseline')}` · **Recommended:** `{decision.get('recommended_candidate')}` · **Gate Passed:** `{decision.get('gate_passed')}`",
+    ]
+    if isinstance(base_rec, Mapping):
+        lines.append(
+            f"- **Baseline Receipt:** `{base_rec.get('path')}` (`profile={base_rec.get('profile')}`)"
+        )
+    lines.extend([
         "",
         "## Metrics Comparison",
         "",
         "| Candidate | Harness / Model | Effort | Prec (%) | Strict (%) | Recall (%) | F1 (%) | Clean FPR (%) | p50 (s) | p95 (s) | Delta F1 | Delta p50 | Gate |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
-    ]
+    ])
     for row in receipt.get("candidates") or []:
         deltas = row.get("deltas_vs_baseline") or {}
         gate_str = "PASS" if row.get("gate_passed") else "FAIL"
@@ -1575,6 +1834,14 @@ def render_comparison_html(receipt: Mapping[str, Any]) -> str:
                 "</tr>"
             )
 
+    base_rec = redacted.get("baseline_receipt")
+    base_rec_html = ""
+    if isinstance(base_rec, Mapping):
+        base_rec_html = (
+            f" &middot; <strong>Baseline Receipt:</strong> <code>{html.escape(str(base_rec.get('path') or ''))}</code> "
+            f"(<code>{html.escape(str(base_rec.get('profile') or ''))}</code>)"
+        )
+
     md_preview = html.escape(render_comparison_markdown(redacted))
     return (
         "<!doctype html>\n<html lang='en'>\n<head>\n"
@@ -1590,7 +1857,7 @@ def render_comparison_html(receipt: Mapping[str, Any]) -> str:
         f"<p><strong>Kind:</strong> <code>{html.escape(kind)}</code> &middot; "
         f"<strong>Status:</strong> <code>{status}</code> &middot; "
         f"<strong>Decision:</strong> <code>{decision_status}</code> &middot; "
-        f"<strong>Baseline:</strong> <code>{baseline}</code> &middot; "
+        f"<strong>Baseline:</strong> <code>{baseline}</code>{base_rec_html} &middot; "
         f"<span class='badge {gate_cls}'>Gate: {gate_badge}</span></p>\n"
         f"<table><thead>{headers}</thead><tbody>{''.join(rows_html)}</tbody></table>\n"
         "<h2>Markdown Report</h2>\n"

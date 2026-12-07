@@ -45,7 +45,17 @@ PYTHONPATH=src python3 -m anvil_review compare \
   --json
 ```
 
-Corpus matrix example:
+Frozen Opus 5.5 baseline matrix example (avoids re-running Claude Opus 5.5):
+```bash
+PYTHONPATH=src python3 -m anvil_review compare \
+  --manifest benchmarks/corpus.json \
+  --matrix benchmarks/opus-baseline-matrix.example.toml \
+  --out-dir ./compare-vs-opus \
+  --strict \
+  --json
+```
+
+Full live multi-candidate corpus matrix example:
 ```bash
 PYTHONPATH=src python3 -m anvil_review compare \
   --manifest benchmarks/corpus.json \

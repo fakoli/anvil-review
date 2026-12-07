@@ -1635,3 +1635,66 @@ def test_cli_compare_and_validate_subcommands(
     assert rc_strict == 1
     capsys.readouterr()
 
+    # --baseline-receipt in diff mode fails cleanly with exit 2
+    rc_bad_diff = main(
+        [
+            "compare",
+            "--repo",
+            str(tmp_path),
+            "--base",
+            "main",
+            "--baseline-receipt",
+            str(receipt_path),
+            "--candidate",
+            "name=chal,harness=mock",
+        ]
+    )
+    assert rc_bad_diff == 2
+    assert json.loads(capsys.readouterr().err)["ok"] is False
+
+    # --baseline-receipt forwarding in corpus mode passes through to run_corpus_comparison
+    captured_corpus: dict[str, Any] = {}
+
+    def fake_corpus_cmp(manifest: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_corpus["manifest"] = str(manifest)
+        captured_corpus.update(kwargs)
+        return {
+            "schema_version": "1.0",
+            "kind": "corpus_comparison",
+            "status": "mock",
+            "title": "Corpus vs Frozen Opus",
+            "corpus": {"corpus_id": "anvil-family-public-v2.1", "version": "2.1", "defect_pr_count": 15, "clean_control_count": 6, "digest": "a" * 64},
+            "baseline": kwargs["baseline"] or "opus-frozen",
+            "baseline_receipt": {"path": "v1-ablation-receipt.json", "profile": "no_explorer_ablation", "corpus_digest": "a" * 64},
+            "candidates": [
+                {"name": "opus-frozen", "harness": "claude", "model": "claude-opus-5-5", "effort": "medium", "precision_pct": 96, "strict_precision_pct": 61, "recall_pct": 61, "f1_pct": 74, "clean_pr_fpr_pct": 0, "p50_latency_s": 130, "p95_latency_s": 277, "gate_passed": True, "deltas_vs_baseline": {"f1_pct": 0, "p50_latency_s": 0}},
+                {"name": "mock-chal", "harness": "mock", "model": None, "effort": None, "precision_pct": 80, "strict_precision_pct": 80, "recall_pct": 55, "f1_pct": 65, "clean_pr_fpr_pct": 0, "p50_latency_s": 20, "p95_latency_s": 40, "gate_passed": True, "deltas_vs_baseline": {"f1_pct": -9, "p50_latency_s": -110}},
+            ],
+            "decision": {"status": "baseline_retains", "recommended_candidate": "opus-frozen", "gate_passed": True, "reasons": ["Baseline leads."]},
+        }
+
+    monkeypatch.setattr(cli, "run_corpus_comparison", fake_corpus_cmp)
+    rc_corpus = main(
+        [
+            "compare",
+            "--manifest",
+            str(corpus_path),
+            "--baseline-receipt",
+            str(receipt_path),
+            "--baseline-profile",
+            "no_explorer_ablation",
+            "--baseline",
+            "opus-frozen",
+            "--candidate",
+            "name=mock-chal,harness=mock",
+            "--strict",
+            "--json",
+        ]
+    )
+    assert rc_corpus == 0
+    corpus_out = json.loads(capsys.readouterr().out)
+    assert corpus_out["baseline_receipt"]["path"] == "v1-ablation-receipt.json"
+    assert Path(captured_corpus["baseline_receipt"]).resolve() == receipt_path.resolve()
+    assert captured_corpus["baseline_profile"] == "no_explorer_ablation"
+
+

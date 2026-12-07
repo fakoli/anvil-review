@@ -1,0 +1,45 @@
+# Frozen Claude Opus 5.5 Baseline Matrix for `anvil-review compare`
+#
+# Evaluates new challenger models directly against the measured v2.1
+# Claude Opus 5.5 (`medium`, `no_explorer_ablation`) baseline recorded in
+# `benchmarks/v1-ablation-receipt.json` (P=96%, R=61%, F1=74%, FPR=0%, p50=130s)
+# without spending quota re-running Opus 5.5.
+#
+# Run:
+#   PYTHONPATH=src python3 -m anvil_review compare \
+#     --manifest benchmarks/corpus.json \
+#     --matrix benchmarks/opus-baseline-matrix.example.toml \
+#     --out-dir ./compare-vs-opus \
+#     --strict --json
+
+title = "Challenger Evaluation vs Frozen Claude Opus 5.5 Baseline (v2.1)"
+baseline = "claude-opus-5-5-medium"
+baseline_receipt = "v1-ablation-receipt.json"
+baseline_profile = "no_explorer_ablation"
+
+[thresholds]
+min_precision_pct = 75
+min_recall_pct = 50
+max_clean_fpr_pct = 10
+max_p50_latency_s = 360
+max_failed_cases = 0
+require_no_degraded = true
+
+[judge]
+# Independent cross-family adjudicator when --adjudicate is enabled (never
+# adjudicate a challenger from the same family as the judge).
+adjudicate = false
+harness = "codex"
+model = "gpt-6-astra"
+effort = "medium"
+
+[[candidates]]
+name = "pi-local-primary-seq"
+harness = "pi"
+model = "anvil/llm.primary"
+effort = "high"
+tier = "standard"
+profile = "no_explorer_ablation"
+max_workers = 1
+timeout_s = 900
+notes = "Local Anvil Primary endpoint serialized to avoid Stage 2 KV-cache contention"

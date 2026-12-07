@@ -81,13 +81,22 @@ PYTHONPATH=src python3 -m anvil_review compare \
   --out-dir ./compare-corpus-out \
   --strict --json
 
-# 5. Run deterministic zero-LLM validation gates
+# 5. Compare a new challenger model directly against the frozen Opus 5.5 baseline receipt
+PYTHONPATH=src python3 -m anvil_review compare \
+  --manifest benchmarks/corpus.json \
+  --baseline-receipt benchmarks/v1-ablation-receipt.json \
+  --baseline claude-opus-5-5-medium \
+  --candidate name=pi-local,harness=pi,model=anvil/llm.primary,effort=high,max_workers=1,timeout=900 \
+  --out-dir ./compare-vs-opus \
+  --strict --json
+
+# 6. Run deterministic zero-LLM validation gates
 PYTHONPATH=src python3 -m anvil_review validate \
   --manifest benchmarks/corpus.json \
   --eval-receipt benchmarks/v1-ablation-receipt.json \
   --json
 
-# 6. Run inside a disposable NVIDIA OpenShell sandbox
+# 7. Run inside a disposable NVIDIA OpenShell sandbox
 PYTHONPATH=src python3 -m anvil_review run \
   --repo /path/to/repo \
   --base origin/main \
@@ -97,7 +106,7 @@ PYTHONPATH=src python3 -m anvil_review run \
   --sandbox-backend openshell \
   --out ./case-out
 
-# 7. Run empirical corpus evaluation or multi-profile stage ablation
+# 8. Run empirical corpus evaluation or multi-profile stage ablation
 PYTHONPATH=src python3 -m anvil_review eval \
   --manifest benchmarks/corpus.json \
   --ablation \
@@ -122,6 +131,8 @@ PYTHONPATH=src python3 -m anvil_review eval \
 ## Documentation
 
 - [Core Architecture, Policy Schema & Confinement](docs/architecture.md)
+- [System Contracts & Invariants](docs/contracts.md)
+- [Research Foundations & Implementation Attribution](docs/research-and-references.md)
 - [Model Comparison & Validation Suite Playbook](docs/model-comparison.md)
 - [CLI & Python API Reference](docs/api-reference.md)
 - [Empirical Evaluation & Stage-Count Ablation Guide](docs/evaluation.md)

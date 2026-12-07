@@ -555,6 +555,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Candidate key=value spec (e.g. name=base,harness=claude,model=claude-opus-5-5,effort=medium)",
     )
     p_cmp.add_argument("--baseline", default=None, help="Baseline candidate name")
+    p_cmp.add_argument(
+        "--baseline-receipt",
+        default=None,
+        help="Optional measured eval receipt JSON to load as frozen baseline (--manifest mode only)",
+    )
+    p_cmp.add_argument(
+        "--baseline-profile",
+        default=None,
+        help="Optional profile name inside --baseline-receipt",
+    )
     p_cmp.add_argument("--title", default="", help="Comparison report title")
     p_cmp.add_argument("--out-dir", default=None, help="Output directory for candidate Case Files & comparison.{json,md,html}")
     p_cmp.add_argument("--out", default=None, help="Optional output comparison receipt JSON path")
@@ -1129,16 +1139,31 @@ def _handle_compare(args: argparse.Namespace) -> int:
 
     candidates = []
     baseline = args.baseline
+    baseline_receipt = args.baseline_receipt
+    baseline_profile = args.baseline_profile
     matrix_meta: dict[str, Any] = {}
     if args.matrix:
         candidates, matrix_baseline, matrix_meta = load_candidate_matrix(args.matrix)
         if baseline is None:
             baseline = matrix_baseline
+        if baseline_receipt is None:
+            baseline_receipt = matrix_meta.get("baseline_receipt")
+        if baseline_profile is None:
+            baseline_profile = matrix_meta.get("baseline_profile")
     for raw_spec in args.candidate:
         candidates.append(parse_candidate_spec(raw_spec))
 
     if not candidates:
-        raise ValueError("compare requires at least 2 candidates via --matrix or --candidate")
+        min_msg = (
+            "compare with --baseline-receipt requires at least 1 challenger candidate"
+            if baseline_receipt
+            else "compare requires at least 2 candidates via --matrix or --candidate"
+        )
+        raise ValueError(min_msg)
+    if has_repo and (baseline_receipt or baseline_profile):
+        raise ValueError(
+            "--baseline-receipt and --baseline-profile are only supported in --manifest corpus mode"
+        )
 
     title = args.title or str(matrix_meta.get("title") or "")
     judge_cfg = matrix_meta.get("judge") or {}
@@ -1191,6 +1216,8 @@ def _handle_compare(args: argparse.Namespace) -> int:
             args.manifest,
             candidates=candidates,
             baseline=baseline,
+            baseline_receipt=baseline_receipt,
+            baseline_profile=baseline_profile,
             title=title,
             thresholds=thresholds,
             judge_harness=judge_harness,

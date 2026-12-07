@@ -14,6 +14,7 @@ from anvil_review.compare import (
     CompareConfigError,
     ComparisonThresholds,
     build_finding_overlap_matrix,
+    load_baseline_receipt_row,
     load_candidate_matrix,
     parse_candidate_spec,
     render_comparison_html,
@@ -23,8 +24,10 @@ from anvil_review.compare import (
     select_comparison_winner,
     write_comparison_bundle,
 )
+from anvil_review.eval_harness import load_corpus_manifest
 from anvil_review.harnesses import MockHarness
 from anvil_review.models import HarnessResult
+from anvil_review.validate import validate_comparison_receipt
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -408,3 +411,181 @@ def test_run_corpus_comparison_end_to_end_with_mock_harness(tmp_path: Path) -> N
     assert by_name["chal"]["precision_pct"] == 100
     assert by_name["chal"]["deltas_vs_baseline"]["f1_pct"] == 100
     assert (out_dir / "candidates" / "chal" / "eval-receipt.json").is_file()
+
+
+def test_load_baseline_receipt_row_and_opus_matrix() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    manifest = load_corpus_manifest(repo_root / "benchmarks" / "corpus.json")
+    receipt_path = repo_root / "benchmarks" / "v1-ablation-receipt.json"
+
+    row, detail, status, versions = load_baseline_receipt_row(
+        receipt_path,
+        manifest=manifest,
+        thresholds=ComparisonThresholds(),
+        baseline_name="claude-opus-5-5-medium",
+        baseline_profile="no_explorer_ablation",
+    )
+    assert status == "measured"
+    assert row["name"] == "claude-opus-5-5-medium"
+    assert row["source"] == "baseline_receipt"
+    assert row["baseline_receipt_path"] == "v1-ablation-receipt.json"
+    assert "/" not in row["baseline_receipt_path"]
+    assert row["harness"] == "claude"
+    assert row["model"] == "claude-opus-5-5"
+    assert row["precision_pct"] == 96
+    assert row["recall_pct"] == 61
+    assert row["f1_pct"] == 74
+    assert row["clean_pr_fpr_pct"] == 0
+    assert row["p50_latency_s"] == 130
+    assert row["gate_passed"] is True
+    assert detail["selected_profile"]["profile"] == "no_explorer_ablation"
+    assert "claude" in versions
+
+    # Checked-in Opus baseline matrix must parse with external baseline receipt intact.
+    matrix_path = repo_root / "benchmarks" / "opus-baseline-matrix.example.toml"
+    specs, base_name, meta = load_candidate_matrix(matrix_path)
+    assert base_name == "claude-opus-5-5-medium"
+    assert len(specs) == 1
+    assert Path(meta["baseline_receipt"]).resolve() == receipt_path.resolve()
+    assert meta["baseline_profile"] == "no_explorer_ablation"
+
+    with pytest.raises(CompareConfigError, match="does not contain profile"):
+        load_baseline_receipt_row(
+            receipt_path,
+            manifest=manifest,
+            thresholds=ComparisonThresholds(),
+            baseline_profile="nonexistent_profile",
+        )
+
+
+def test_run_corpus_comparison_against_baseline_receipt(tmp_path: Path) -> None:
+    repo, base_sha, head_sha = _init_sample_repo(tmp_path)
+    manifest_path = tmp_path / "corpus.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "corpus_id": "base-receipt-cmp",
+                "version": "1.0",
+                "cases": [
+                    {
+                        "case_id": "def-1",
+                        "is_clean_control": False,
+                        "source": "local",
+                        "repo_path": str(repo),
+                        "base_ref": base_sha,
+                        "head_ref": head_sha,
+                        "expected_defects": [
+                            {"id": "D1", "path": "auth.py", "line_start": 2, "line_end": 3, "severity": "should_fix"}
+                        ],
+                    },
+                    {
+                        "case_id": "clean-1",
+                        "is_clean_control": True,
+                        "source": "local",
+                        "repo_path": str(repo),
+                        "base_ref": base_sha,
+                        "head_ref": base_sha,
+                        "expected_defects": [],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = load_corpus_manifest(manifest_path)
+
+    baseline_receipt_path = tmp_path / "frozen-baseline.json"
+    baseline_receipt_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "status": "measured",
+                "independent_judge": True,
+                "corpus": {"digest": manifest.corpus_digest},
+                "selected_profile": {
+                    "profile": "no_explorer_ablation",
+                    "harness": "claude",
+                    "model": "claude-opus-5-5",
+                    "stage_efforts": {"verifier_judge": "medium"},
+                    "precision_pct": 80,
+                    "strict_precision_pct": 80,
+                    "recall_pct": 60,
+                    "f1_pct": 69,
+                    "clean_pr_fpr_pct": 0,
+                    "p50_latency_s": 130,
+                    "p95_latency_s": 180,
+                    "tp": 3,
+                    "adjudicated_valid_extra": 0,
+                    "fp": 1,
+                    "raw_fp": 1,
+                    "fn": 2,
+                    "failed_cases": 0,
+                    "adjudication_errors": [],
+                    "stage_call_count": 8,
+                },
+                "cases": [{"case_id": "def-1", "status": "completed"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Mismatched corpus digest must fail closed.
+    bad_digest_path = tmp_path / "bad-digest.json"
+    bad_payload = json.loads(baseline_receipt_path.read_text(encoding="utf-8"))
+    bad_payload["corpus"]["digest"] = "0" * 64
+    bad_digest_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+    with pytest.raises(CompareConfigError, match="corpus.digest"):
+        load_baseline_receipt_row(
+            bad_digest_path,
+            manifest=manifest,
+            thresholds=ComparisonThresholds(),
+        )
+
+    def responder(system_prompt: str, _prompt: str) -> str:
+        if "verification judge" in system_prompt.lower():
+            return json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "recommendation": "Approve",
+                    "summary_markdown": "Clean",
+                    "findings": [],
+                    "dropped_findings": [],
+                }
+            )
+        return json.dumps(
+            {
+                "schema_version": "1.0",
+                "recommendation": "Approve",
+                "summary_markdown": "Clean",
+                "findings": [],
+                "dropped_findings": [],
+            }
+        )
+
+    receipt = run_corpus_comparison(
+        manifest_path,
+        candidates=[CandidateSpec(name="mock-challenger", harness="mock", profile="single_pass")],
+        baseline="opus-frozen",
+        baseline_receipt=baseline_receipt_path,
+        thresholds=ComparisonThresholds(min_precision_pct=75, min_recall_pct=50, max_clean_fpr_pct=10, max_p50_latency_s=360),
+        harness_instances={"mock": MockHarness(responder=responder)},
+        out_dir=tmp_path / "out",
+    )
+    assert receipt["baseline"] == "opus-frozen"
+    assert receipt["baseline_receipt"]["path"] == "frozen-baseline.json"
+    assert receipt["status"] == "mock"
+    assert len(receipt["candidates"]) == 2
+    assert receipt["decision"]["recommended_candidate"] == "opus-frozen"
+    assert receipt["decision"]["status"] == "baseline_retains"
+    md = render_comparison_markdown(receipt)
+    assert "Baseline Receipt" in md
+    assert "frozen-baseline.json" in md
+    html_out = render_comparison_html(receipt)
+    assert "frozen-baseline.json" in html_out
+
+    comp_json = tmp_path / "comp.json"
+    write_comparison_bundle(receipt, json_path=comp_json)
+    val = validate_comparison_receipt(comp_json, candidate="opus-frozen")
+    assert val["ok"] is True
+

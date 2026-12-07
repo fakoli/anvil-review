@@ -1,6 +1,6 @@
 # Anvil Review — CLI & Python API Reference
 
-This document specifies the stable CLI surface, public Python APIs, and versioned artifact schemas for both pillars of `anvil-review`:
+This document specifies the stable CLI surface, public Python APIs, and versioned artifact schemas for both pillars of `anvil-review` (see [contracts.md](contracts.md) for invariants and [research-and-references.md](research-and-references.md) for research citations):
 
 1. **Adversarial Review Engine & GitHub Publisher** (`harnesses`, `run`, `render`, `webhook-check`, `serve`)
 2. **Evaluation, Model Comparison & Validation Suite** (`eval`, `compare`, `validate`)
@@ -51,7 +51,7 @@ Run side-by-side model/harness comparisons on either a single PR diff (`--repo` 
 
 - Target (choose one): `--repo` + `--base` (+ optional `--head`) OR `--manifest`
 - Candidates: `--matrix <.toml|.json>` and/or repeatable `--candidate name=...,harness=...,model=...,effort=...,max_workers=...,timeout=...`
-- Baseline & judging: `--baseline`, `--adjudicate`, `--judge-harness`, `--judge-model`, `--judge-effort`, `--allow-default-model`, `--no-independent-judge`, `--line-tolerance`
+- Baseline & judging: `--baseline`, `--baseline-receipt`, `--baseline-profile`, `--adjudicate`, `--judge-harness`, `--judge-model`, `--judge-effort`, `--allow-default-model`, `--no-independent-judge`, `--line-tolerance`
 - Outputs & gates: `--out-dir`, `--out`, `--markdown-out`, `--html-out`, `--min-precision` (`75`), `--min-recall` (`50`), `--max-clean-fpr` (`10`), `--max-p50-latency` (`360`), `--max-failed-cases` (`0`), `--allow-degraded`, `--strict`, `--json`
 - Exit codes: `0` when no candidate failed completely (and gate passed if `--strict`), `1` if overall status is `"failed"` or `--strict` gate failed, `2` on invalid flags/matrix config.
 
@@ -78,8 +78,9 @@ Zero-LLM deterministic validation gate returning exit `0` when all checks pass a
 - `run_ablation(manifest, *, profiles=..., ...) -> dict[str, Any]` (`anvil_review.eval_harness`)
 - `parse_candidate_spec(raw: str) -> CandidateSpec` (`anvil_review.compare`)
 - `load_candidate_matrix(path: str | Path) -> tuple[list[CandidateSpec], str | None, dict[str, Any]]` (`anvil_review.compare`)
+- `load_baseline_receipt_row(receipt_path, *, manifest, thresholds, baseline_name=None, baseline_profile=None)` (`anvil_review.compare`)
 - `run_diff_comparison(*, repo, base_ref, head_ref="HEAD", candidates, baseline=None, adjudicate=False, judge_harness=None, judge_model=None, ...) -> dict[str, Any]` (`anvil_review.compare`)
-- `run_corpus_comparison(manifest, *, candidates, baseline=None, thresholds=None, adjudicate_unmatched=False, judge_harness=None, judge_model=None, ...) -> dict[str, Any]` (`anvil_review.compare`)
+- `run_corpus_comparison(manifest, *, candidates, baseline=None, baseline_receipt=None, baseline_profile=None, thresholds=None, adjudicate_unmatched=False, judge_harness=None, judge_model=None, ...) -> dict[str, Any]` (`anvil_review.compare`)
 - `build_finding_overlap_matrix(candidate_findings, *, baseline, line_tolerance=5) -> dict[str, Any]` (`anvil_review.compare`)
 - `select_comparison_winner(rows, *, baseline, thresholds) -> dict[str, Any]` (`anvil_review.compare`)
 - `render_comparison_markdown(receipt) -> str` / `render_comparison_html(receipt) -> str` / `write_comparison_bundle(...) -> dict[str, str]` (`anvil_review.compare`)

@@ -45,14 +45,40 @@ Promotion decision rules (`select_comparison_winner`):
 3. On an exact tie, the baseline retains incumbency (`status = "tie"`).
 4. If no candidate clears every gate, `decision.status = "no_passing_candidate"` and `--strict` exits `1`.
 
+### C. Comparing New Models Against the Frozen Claude Opus 5.5 Baseline (`--baseline-receipt`)
+Instead of re-running `claude-opus-5-5` (`medium`, `no_explorer_ablation`) on every challenger evaluation, anchor comparisons directly to our measured `v2.1` receipt at [benchmarks/v1-ablation-receipt.json](../benchmarks/v1-ablation-receipt.json) (`P=96%`, `R=61%`, `F1=74%`, `Clean FPR=0%`, `p50=130s`):
+
+```bash
+# Option 1: Explicit CLI baseline receipt + challenger candidate
+PYTHONPATH=src python3 -m anvil_review compare \
+  --manifest benchmarks/corpus.json \
+  --baseline-receipt benchmarks/v1-ablation-receipt.json \
+  --baseline claude-opus-5-5-medium \
+  --candidate name=pi-local,harness=pi,model=anvil/llm.primary,effort=high,max_workers=1,timeout=900 \
+  --out-dir ./compare-vs-opus \
+  --strict \
+  --json
+
+# Option 2: Checked-in Opus baseline matrix template
+PYTHONPATH=src python3 -m anvil_review compare \
+  --manifest benchmarks/corpus.json \
+  --matrix benchmarks/opus-baseline-matrix.example.toml \
+  --out-dir ./compare-vs-opus \
+  --strict \
+  --json
+```
+
+`load_baseline_receipt_row` verifies `schema_version == "1.0"` and fail-closes if `corpus.digest` in the baseline receipt differs from `--manifest`. See [contracts.md](contracts.md) and [research-and-references.md](research-and-references.md) for the underlying contracts and academic benchmarks.
+
 ---
 
 ## 2. Declarative Matrix File (`model-matrix.toml`)
 
-See [benchmarks/model-matrix.example.toml](../benchmarks/model-matrix.example.toml) for a checked-in template supporting TOML (`.toml`) and JSON (`.json`).
+See [benchmarks/model-matrix.example.toml](../benchmarks/model-matrix.example.toml) and [benchmarks/opus-baseline-matrix.example.toml](../benchmarks/opus-baseline-matrix.example.toml) for checked-in TOML templates (`.toml` and `.json` supported).
 
 Key fields:
 - `title`, `baseline` (candidate `name` to compute deltas against)
+- Optional `baseline_receipt` and `baseline_profile` (to load an immutable measured receipt as `baseline` instead of re-running it)
 - `[thresholds]`: `min_precision_pct`, `min_recall_pct`, `max_clean_fpr_pct`, `max_p50_latency_s`, `max_failed_cases`, `require_no_degraded`
 - `[judge]`: optional `adjudicate`, `harness`, `model`, `effort` (enforces non-self judging against every evaluated candidate)
 - `[[candidates]]`: `name`, `harness`, `model`, `effort`, `tier` (diff mode), `profile` (corpus mode), `max_workers`, `timeout_s`, `sandbox_backend`, optional `stage_harnesses`, `stage_models`, `stage_efforts`, `notes`
