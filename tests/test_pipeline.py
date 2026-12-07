@@ -1276,13 +1276,15 @@ def test_sandbox_error_fails_closed_and_degraded_downgrades_approve(tmp_path: Pa
     assert res_deg["verification_report"]["recommendation"] == "Comment"
     assert any("downgraded" in n.lower() for n in res_deg["notes"])
 
-    # 3. Codex + openshell omits --output-schema host path and embeds schema in prompt
+    # 3. Codex + openshell omits --output-schema host path, embeds schema in prompt,
+    # and passes --skip-git-repo-check -C <workspace_dir> across all stages while
+    # preserving host cwd for git-archive staging.
     codex = CodexHarness()
-    captured_codex_cmds: list[tuple[list[str], str | None]] = []
+    captured_codex_cmds: list[tuple[list[str], str | None, Path]] = []
 
     class _CodexOpenShellStub(SandboxExecutor):
         def __init__(self) -> None:
-            self.config = SandboxConfig(backend="openshell")
+            self.config = SandboxConfig(backend="openshell", workspace_dir="/sandbox/custom-ws")
 
         def execute(
             self,
@@ -1295,7 +1297,7 @@ def test_sandbox_error_fails_closed_and_degraded_downgrades_approve(tmp_path: Pa
             head_sha: str | None = None,
             cancel_token: Any = None,
         ) -> SandboxReceipt:
-            captured_codex_cmds.append((list(cmd), stdin_text))
+            captured_codex_cmds.append((list(cmd), stdin_text, Path(cwd)))
             out = _make_judge_payload(recommendation="Approve") if "Verification Judge" in (stdin_text or "") else "OK."
             return SandboxReceipt(
                 backend="openshell",
@@ -1318,15 +1320,44 @@ def test_sandbox_error_fails_closed_and_degraded_downgrades_approve(tmp_path: Pa
         harness_name="codex",
         model="codex-test-model",
         tier="light",
+        run_explorer=True,
         executor=_CodexOpenShellStub(),
         harness_instances={"codex": codex},
     )
     assert res_codex_os["status"] == "completed"
-    assert len(captured_codex_cmds) == 3
-    for cmd_argv, stdin_payload in captured_codex_cmds:
+    assert len(captured_codex_cmds) == 4
+    for cmd_argv, stdin_payload, host_cwd in captured_codex_cmds:
         assert "--output-schema" not in cmd_argv
+        assert "--skip-git-repo-check" in cmd_argv
+        assert cmd_argv[cmd_argv.index("-C") + 1] == "/sandbox/custom-ws"
+        assert host_cwd == repo.resolve()
         if "Verification Judge" in (stdin_payload or ""):
             assert "JSON Schema:" in (stdin_payload or "")
+
+    # Non-CodexHarness fake named "codex" under openshell must not receive CodexHarness-only kwargs
+    fake_codex_calls: list[dict[str, Any]] = []
+    fake_codex = _RecordingHarness(
+        "codex",
+        lambda sp, _up, _schema: (
+            _make_judge_payload(recommendation="Approve")
+            if "Verification Judge" in sp
+            else "OK."
+        ),
+        fake_codex_calls,
+    )
+    res_fake_codex_os = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        out_dir=tmp_path / "case-fake-codex-os",
+        harness_name="codex",
+        model="codex-test-model",
+        tier="light",
+        run_explorer=True,
+        executor=_CodexOpenShellStub(),
+        harness_instances={"codex": fake_codex},
+    )
+    assert res_fake_codex_os["status"] == "completed"
+    assert len(fake_codex_calls) == 4
 
 
 def test_midrun_cancel_during_stage2_and_prebuilt_diffctx_across_skipped_round(

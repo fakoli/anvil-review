@@ -23,6 +23,7 @@ from .harnesses import (
     ReviewHarness,
     build_sanitized_env,
     get_harness,
+    reject_host_harness,
     validate_effort_name,
     validate_model_name,
     validate_stage_value_map,
@@ -1884,6 +1885,7 @@ def _validate_adjudication_config(
             f"judge_harness={judge_harness!r} conflicts with judge_harness_instance.name={instance_judge_name!r}"
         )
     resolved_judge_name = judge_harness or instance_judge_name
+    reject_host_harness(resolved_judge_name, exc_type=EvalConfigError)
     if adjudicate_unmatched and not resolved_judge_name:
         raise EvalConfigError(
             "adjudicate_unmatched=True requires judge_harness (or judge_harness_instance)"
@@ -1952,6 +1954,13 @@ def run_evaluation(
     harness_versions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one named pipeline profile over a frozen corpus manifest."""
+    reject_host_harness(
+        review_harness,
+        judge_harness,
+        stage_harnesses=stage_harnesses,
+        harness_models=harness_models,
+        exc_type=EvalConfigError,
+    )
     resolved_manifest = (
         load_corpus_manifest(manifest)
         if isinstance(manifest, (str, Path))
@@ -2540,6 +2549,13 @@ def run_ablation(
     harness_versions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate multiple named profiles over the same frozen corpus and compare results."""
+    reject_host_harness(
+        review_harness,
+        judge_harness,
+        stage_harnesses=stage_harnesses,
+        harness_models=harness_models,
+        exc_type=EvalConfigError,
+    )
     if not profiles:
         raise EvalConfigError("profiles must be a non-empty sequence of profile names")
 

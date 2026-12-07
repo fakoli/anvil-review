@@ -18,6 +18,13 @@ Zero third-party runtime dependencies are required for any API below except `RS2
 - `anvil_review.verify.verify_judge_verdict(...) -> tuple[VerificationReport, list[Finding]]`
 - `anvil_review.render.render_case_bundle(case_dir, case, *, public_base_url=None) -> dict[str, str]`
 - `anvil_review.harnesses.probe_harnesses() -> dict[str, dict[str, Any]]`
+- `anvil_review.harnesses.HOST_HARNESS_RUN_ONLY_ERROR` & `reject_host_harness(*harness_names, stage_harnesses=None, harness_models=None, exc_type=ValueError) -> None`
+- `anvil_review.sandbox.SandboxConfig(backend="local", openshell_binary="openshell", gateway=None, template=None, from_image=None, policy_path=None, providers=(), protected_sandboxes=(...), cpu=None, memory=None, workspace_dir="/sandbox/workspace")` & `OpenShellExecutor(config=None, *, sandbox_name=None, ..., teardown_max_polls=11, teardown_poll_interval_s=0.25)`
+- `anvil_review.queue_store.QueueStore`: `fail_interrupted_jobs() -> list[ReviewJob]`, `list_pending_interrupted_cleanups(*, limit=100) -> list[ReviewJob]`, `record_interrupted_cleanup_attempt(job_id, *, max_attempts=3) -> tuple[int, bool]`, `clear_interrupted_cleanup_pending(job_id) -> bool`, `set_job_check_run_id(job_id, check_run_id) -> bool`, `get_job_check_run_id(job_id) -> int | None` (`MAX_INTERRUPTED_CLEANUP_ATTEMPTS = 3`)
+- `anvil_review.coordinator.CoordinatorConfig(..., allow_unsandboxed_reviews=False, ...)` & `CoordinatorStats(..., rejected_unsandboxed=0, ...)`
+- `anvil_review.coordinator.ReviewCoordinator.recover_interrupted(*, max_cleanup_attempts=3, should_stop=None) -> list[ReviewJob]`
+- `anvil_review.coordinator.ReviewPublisher.on_interrupted(job) -> dict[str, Any] | None` / `anvil_review.github_publisher.GitHubReviewPublisher.on_interrupted(job) -> dict[str, Any]` (`VALID_CHECK_CONCLUSIONS` includes `"cancelled"`)
+- `anvil_review.github_client.GitHubAppClient.list_check_runs(installation_id, repo_full_name, head_sha, *, check_name=None, app_id=None, filter_mode="all", per_page=100, max_pages=10) -> list[dict[str, Any]]`
 
 ### Pillar 2 — Evaluation, Comparison & Validation (`import anvil_review`)
 - `run_evaluation(manifest, *, profile="standard_3spec", review_harness="claude", review_model=None, effort=None, adjudicate_unmatched=False, judge_harness=None, judge_model=None, judge_effort=None, ...) -> dict[str, Any]` (`anvil_review.eval_harness`)

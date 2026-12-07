@@ -27,6 +27,7 @@ from .git_context import (
     parse_unified_diff,
 )
 from .harnesses import (
+    CodexHarness,
     CommandExecutor,
     HarnessError,
     MockHarness,
@@ -672,6 +673,8 @@ def _run_stage(
     json_schema: dict[str, Any] | str | None = None,
     cmd_executor: CommandExecutor | None = None,
     cancel_event: Any = None,
+    sandbox_backend: str = "local",
+    sandbox_workspace_dir: str = "/sandbox/workspace",
 ) -> tuple[str, StageArtifact, str, str, str | None]:
     if _is_cancelled(cancel_event):
         err_text = f"Stage {stage} cancelled before start."
@@ -689,6 +692,10 @@ def _run_stage(
         return stage, artifact, "", f"> Stage cancelled before start.\n", err_text
 
     try:
+        run_kwargs: dict[str, Any] = {}
+        if sandbox_backend == "openshell" and isinstance(harness, CodexHarness):
+            run_kwargs["container_cwd"] = sandbox_workspace_dir
+            run_kwargs["skip_git_repo_check"] = True
         res = harness.run(
             prompt=user_prompt,
             system_prompt=sys_prompt,
@@ -698,6 +705,7 @@ def _run_stage(
             effort=effort,
             json_schema=json_schema,
             executor=cmd_executor,
+            **run_kwargs,
         )
     except SandboxError:
         raise
@@ -1048,6 +1056,10 @@ def run_review_pipeline(
             instances=instances,
         )
         explicit_exec = executor is not None
+        sandbox_workspace_dir = (
+            getattr(getattr(active_executor, "config", None), "workspace_dir", None)
+            or "/sandbox/workspace"
+        )
         aborted = False
         failed_specialists: list[str] = []
         unexpected_exc = False
@@ -1133,6 +1145,8 @@ def run_review_pipeline(
                     exp_effort,
                     cmd_executor=exp_cmd_exec,
                     cancel_event=cancel_event,
+                    sandbox_backend=effective_sandbox_backend,
+                    sandbox_workspace_dir=sandbox_workspace_dir,
                 )
 
                 if _is_cancelled(cancel_event):
@@ -1249,6 +1263,8 @@ def run_review_pipeline(
                                 spec_effort,
                                 cmd_executor=s_cmd_exec,
                                 cancel_event=cancel_event,
+                                sandbox_backend=effective_sandbox_backend,
+                                sandbox_workspace_dir=sandbox_workspace_dir,
                             )
                             pending[fut] = spec
 
@@ -1401,6 +1417,8 @@ def run_review_pipeline(
                         json_schema=judge_schema,
                         cmd_executor=j_cmd_exec,
                         cancel_event=cancel_event,
+                        sandbox_backend=effective_sandbox_backend,
+                        sandbox_workspace_dir=sandbox_workspace_dir,
                     )
 
                     if _is_cancelled(cancel_event):

@@ -21,7 +21,7 @@ import urllib.request
 _LOGGER = logging.getLogger(__name__)
 
 _API_VERSION = "2022-11-28"
-_USER_AGENT = "anvil-review/0.1.0"
+_USER_AGENT = "anvil-review/0.2.0"
 _TOKEN_REFRESH_MARGIN_S = 60.0
 _MAX_JWT_TTL_S = 600
 _JWT_CLOCK_SKEW_S = 60
@@ -166,6 +166,16 @@ def _validate_repo_full_name(repo_full_name: str) -> str:
         if not seg or seg in (".", "..") or not _REPO_SEGMENT_RE.fullmatch(seg):
             raise ValueError(f"Invalid repository path segment in {repo_full_name!r}")
     return f"{parts[0]}/{parts[1]}"
+
+
+def _validate_ref_segment(ref: str, name: str = "head_sha") -> str:
+    if not isinstance(ref, str) or not ref:
+        raise ValueError(f"{name} must be a non-empty string")
+    if _has_control_or_whitespace(ref) or any(ch in ref for ch in "/?#%\\"):
+        raise ValueError(f"Invalid characters in {name}")
+    if ref in (".", "..") or ".." in ref:
+        raise ValueError(f"{name} must not contain '..' segments")
+    return ref
 
 
 def _validate_request_path(path: str) -> str:
@@ -317,6 +327,15 @@ class GitHubAppClient:
         self._lock = threading.Lock()
         self._refresh_locks: dict[int, threading.Lock] = {}
         self._tokens: dict[int, _CachedToken] = {}
+
+    @property
+    def numeric_app_id(self) -> int | None:
+        """Return positive integer GitHub App ID when ``self.app_id`` is numeric."""
+        if self.app_id.isascii() and self.app_id.isdigit():
+            parsed = int(self.app_id)
+            if parsed > 0:
+                return parsed
+        return None
 
     def __repr__(self) -> str:
         with self._lock:
@@ -623,6 +642,80 @@ class GitHubAppClient:
             installation_id=installation_id,
             json_body=payload,
         )
+
+    def list_check_runs(
+        self,
+        installation_id: int,
+        repo_full_name: str,
+        head_sha: str,
+        *,
+        check_name: str | None = None,
+        app_id: int | None = None,
+        filter_mode: str = "all",
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List GitHub Check Runs for ``head_sha`` with optional filtering and pagination."""
+        repo = _validate_repo_full_name(repo_full_name)
+        ref = _validate_ref_segment(head_sha, "head_sha")
+        if filter_mode not in {"all", "latest"}:
+            raise ValueError("filter_mode must be 'all' or 'latest'")
+        pp = _validate_positive_int(per_page, "per_page")
+        if pp > 100:
+            raise ValueError("per_page must be <= 100")
+        mp = _validate_positive_int(max_pages, "max_pages")
+
+        validated_app_id: int | None = None
+        if app_id is not None:
+            validated_app_id = _validate_positive_int(app_id, "app_id")
+
+        encoded_check_name: str | None = None
+        if check_name is not None:
+            if (
+                not isinstance(check_name, str)
+                or not check_name.strip()
+                or _CONTROL_CHAR_RE.search(check_name)
+            ):
+                raise ValueError(
+                    "check_name must be a non-empty string without control characters"
+                )
+            encoded_check_name = urllib.parse.quote(check_name, safe="")
+
+        base_query_parts: list[str] = []
+        if encoded_check_name is not None:
+            base_query_parts.append(f"check_name={encoded_check_name}")
+        if validated_app_id is not None:
+            base_query_parts.append(f"app_id={validated_app_id}")
+        base_query_parts.append(f"filter={filter_mode}")
+        base_query_parts.append(f"per_page={pp}")
+        query_prefix = "&".join(base_query_parts)
+
+        encoded_ref = urllib.parse.quote(ref, safe="")
+        collected: list[dict[str, Any]] = []
+        for page in range(1, mp + 1):
+            data = self.request(
+                "GET",
+                f"/repos/{repo}/commits/{encoded_ref}/check-runs?{query_prefix}&page={page}",
+                installation_id=installation_id,
+            )
+            if not isinstance(data, dict):
+                raise GitHubAPIError(
+                    502, "GitHub check-runs response must be a JSON object"
+                )
+            raw_runs = data.get("check_runs")
+            if not isinstance(raw_runs, list):
+                raise GitHubAPIError(
+                    502, "GitHub check-runs response field 'check_runs' must be a list"
+                )
+            for item in raw_runs:
+                if not isinstance(item, dict):
+                    raise GitHubAPIError(
+                        502, "GitHub check-runs response entries must be JSON objects"
+                    )
+                collected.append(item)
+            if len(raw_runs) < pp:
+                break
+        return collected
 
     def create_issue_comment(
         self,

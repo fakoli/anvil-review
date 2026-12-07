@@ -1,0 +1,11 @@
+{
+  "auth_mode": "chatgpt",
+  "OPENAI_API_KEY": null,
+  "tokens": {
+    "id_token": "<OPENSHELL_PLACEHOLDER_ID_TOKEN>",
+    "access_token": "<OPENSHELL_L7_PROXY_REPLACED_ACCESS_TOKEN>",
+    "refresh_token": "",
+    "account_id": "<REPLACE_WITH_NON_SECRET_ACCOUNT_ID>"
+  },
+  "last_refresh": "<SET_AT_SANDBOX_STARTUP_UTC_ISO8601>"
+}

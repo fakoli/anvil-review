@@ -26,7 +26,7 @@
 
 **Anvil Review** is a code-review engine that puts every AI-generated finding on trial before it reaches a pull request. Independent specialist reviewers look for defects without seeing the author's description, a skeptical judge tries to disprove each claim against the actual code, and a deterministic gate checks every cited file and line against git. Only findings that survive all three are reported.
 
-It drives the agent CLIs you already have installed and signed in to (**Claude Code**, **Codex CLI**, **Antigravity CLI**, or **Pi**) in read-only mode. It can run as a local CLI, as a self-hosted GitHub App, or inside disposable **NVIDIA OpenShell** sandboxes for untrusted forks. The core is pure Python standard library, with zero runtime dependencies.
+It drives the agent CLIs you already have installed and signed in to (**Claude Code**, **Codex CLI**, **Antigravity CLI**, or **Pi**) in read-only mode. It can run as a local CLI, as a self-hosted GitHub App, or inside disposable **NVIDIA OpenShell** sandboxes for untrusted PR reviews. The core is pure Python standard library, with zero runtime dependencies.
 
 ## Why Anvil Review
 
@@ -36,7 +36,7 @@ AI code review is easy to turn on and hard to trust. Single-pass reviewers tend 
 | --- | --- | --- |
 | **Noise** | Speculative comments, invented line numbers, and walls of nits. Teams learn to ignore the bot, and verbose review comments have been [measured to slow merges](docs/research-and-references.md). | Findings must survive a skeptical judge **and** a zero-LLM verification gate. At most 5 verified `blocker`/`should_fix` comments are posted inline; everything else goes to a linked report. |
 | **Persuasion** | A reviewer that reads the PR description can be talked out of seeing a bug. Persuasive framing has [bypassed LLM reviewers in 32 of 33 CVE scenarios](docs/research-and-references.md). | **Blind review.** Specialists and the judge never see the PR title, description, or commit messages, only the code. |
-| **Untrusted input** | Reviewing a fork means pointing an agent at attacker-controlled files that can carry prompt injections or try to read secrets. | Repository policy is read only from the **base** commit. Agents run read-only with an allowlisted environment, and external forks fail closed unless they run in a disposable OpenShell sandbox. |
+| **Untrusted input** | Reviewing a PR means pointing an agent at attacker-controlled files that can carry prompt injections or try to read secrets. | Repository policy is read only from the **base** commit. Agents run read-only with an allowlisted environment, and PR reviews in `serve` fail closed unless they run in a disposable OpenShell sandbox. |
 | **Unmeasured quality** | Few tools can tell you their precision on real code, or let you swap models without guessing. | Built-in `eval`, `compare`, and `validate` commands, plus a [committed public benchmark](docs/evaluation-results.md) you can re-verify offline. |
 
 ## How It Works
@@ -100,7 +100,7 @@ anvil-review validate --manifest benchmarks/corpus.json --eval-receipt benchmark
   | Pi | `pi` | `read`/`grep`/`find`/`ls` tools only, no extensions |
 
   Anvil Review uses each CLI's own authentication and never asks for model API keys. A built-in `mock` harness is available for offline testing.
-- *Optional:* the [NVIDIA OpenShell](docs/github-app.md#7-nvidia-openshell-sandbox--external-fork-policy) CLI for sandboxed reviews.
+- *Optional:* the [NVIDIA OpenShell](docs/github-app.md#7-nvidia-openshell-sandbox--review-isolation-policy) CLI for sandboxed reviews.
 
 **Install from GitHub**
 
@@ -175,7 +175,7 @@ Open `./anvil-case/case.html` in a browser. It contains:
 | [Architecture](docs/architecture.md) | Pipeline stages, tier routing, verification gate, confinement layers, serving |
 | [Configuration](docs/configuration.md) | `.anvil-review.toml` schema, model and effort pinning, environment variables |
 | [CLI Reference](docs/cli.md) | Every subcommand, flag, default, and exit code |
-| [GitHub App Deployment](docs/github-app.md) | App permissions, secrets, Cloudflare Tunnel/Access topologies, OpenShell fork isolation |
+| [GitHub App Deployment](docs/github-app.md) | App permissions, secrets, Cloudflare Tunnel/Access topologies, OpenShell sandbox isolation |
 | [Model Comparison & Validation](docs/model-comparison.md) | Head-to-head model bakeoffs and promotion gates |
 | [Evaluation Guide](docs/evaluation.md) | Corpus format, metrics, ablation profiles, independent judging |
 | [Evaluation Results](docs/evaluation-results.md) | Measured benchmark, per-PR outcomes, calibration history |
@@ -186,7 +186,7 @@ Open `./anvil-case/case.html` in a browser. It contains:
 
 ## Project Status
 
-Anvil Review is **pre-1.0** (`0.1.0`). The review pipeline, GitHub App service, and evaluation suite are functional and covered by an offline test suite, but CLI flags and artifact schemas may still change between minor versions. It is not yet published to PyPI.
+Anvil Review is **pre-1.0** (`0.2.0`). The review pipeline, GitHub App service, and evaluation suite are functional and covered by an offline test suite, but CLI flags and artifact schemas may still change between minor versions. It is not yet published to PyPI.
 
 ## Contributing
 

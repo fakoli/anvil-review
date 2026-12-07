@@ -20,6 +20,7 @@ from anvil_review.case_store import save_case
 from anvil_review.github_client import GitHubAPIError, GitHubAppClient, HTTPResponse
 from anvil_review.github_publisher import (
     GitHubReviewPublisher,
+    VALID_CHECK_CONCLUSIONS,
     map_check_run_conclusion,
     select_inline_findings,
 )
@@ -74,9 +75,37 @@ def _make_fake_github_transport(
         if method == "POST" and url.endswith("/check-runs"):
             cid = state["next_check_run_id"]
             state["next_check_run_id"] += 1
-            record = {"id": cid, **(payload or {})}
+            record = {"id": cid, "app": {"id": 42}, **(payload or {})}
             state["check_runs"][cid] = record
             return HTTPResponse(201, {}, json.dumps(record).encode("utf-8"))
+
+        m_list_cr = re.search(r"/commits/([^/?]+)/check-runs(?:\?(.*))?$", url)
+        if method == "GET" and m_list_cr:
+            import urllib.parse
+
+            params = urllib.parse.parse_qs(m_list_cr.group(2) or "")
+            want_name = params.get("check_name", [None])[0]
+            want_app_id = int(params["app_id"][0]) if "app_id" in params else None
+            filter_mode = params.get("filter", ["latest"])[0]
+            runs = list(state["check_runs"].values())
+            if want_name is not None:
+                runs = [r for r in runs if r.get("name") == want_name]
+            if want_app_id is not None:
+                runs = [
+                    r
+                    for r in runs
+                    if isinstance(r.get("app"), dict) and r["app"].get("id") == want_app_id
+                ]
+            if filter_mode == "latest":
+                latest_by_name: dict[Any, dict[str, Any]] = {}
+                for r in sorted(runs, key=lambda item: int(item.get("id", 0))):
+                    latest_by_name[r.get("name")] = r
+                runs = list(latest_by_name.values())
+            return HTTPResponse(
+                200,
+                {},
+                json.dumps({"total_count": len(runs), "check_runs": runs}).encode("utf-8"),
+            )
 
         m_cr = re.search(r"/check-runs/(\d+)$", url)
         if method == "PATCH" and m_cr:
@@ -1179,4 +1208,494 @@ def test_human_comment_spoofing_skipped_marker_fallback_and_case_id_url_redactio
     )
     posted_20 = [c for c in state["issue_comments"] if c["id"] == res3["comment_id"]][0]
     assert f"<!-- anvil-review:case={pr_case_20} -->" in posted_20["body"]
+    store.close()
+
+
+def test_on_interrupted_persisted_check_run_id_avoids_listing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "cancelled" in VALID_CHECK_CONCLUSIONS
+
+    transport, state = _make_fake_github_transport()
+    client = _make_client(monkeypatch, transport)
+    store = QueueStore(tmp_path / "queue.db")
+    pub1 = GitHubReviewPublisher(client, store)
+
+    job, _ = store.enqueue_job(
+        "acme/widget",
+        17,
+        "deadbeef00001111222233334444555566667777",
+        payload={"installation": {"id": 999}},
+    )
+    in_prog = pub1.on_in_progress(job)
+    cr_id = in_prog["check_run_id"]
+    assert store.get_job_check_run_id(job.job_id) == cr_id
+
+    # Simulate process restart with a fresh GitHubReviewPublisher (empty in-memory cache)
+    state["calls"].clear()
+    claimed = store.claim_next_ready_job()
+    assert claimed is not None
+    recovered = store.fail_interrupted_jobs()
+    assert len(recovered) == 1 and recovered[0].check_run_id == cr_id
+
+    pub2 = GitHubReviewPublisher(_make_client(monkeypatch, transport), store)
+    out = pub2.on_interrupted(recovered[0])
+    assert out is not None
+    assert out["conclusion"] == "cancelled"
+    assert out["source"] == "persisted"
+    assert out["closed_check_run_ids"] == [cr_id]
+
+    # Fast path MUST NOT call GET .../check-runs
+    get_cr_calls = [c for c in state["calls"] if c[0] == "GET" and "/check-runs" in c[1]]
+    assert get_cr_calls == []
+
+    updated_run = state["check_runs"][cr_id]
+    assert updated_run["status"] == "completed"
+    assert updated_run["conclusion"] == "cancelled"
+    assert updated_run["output"]["title"] == "Review interrupted"
+    assert updated_run["output"]["summary"] == (
+        "Interrupted by a server restart. Comment `@anvil-review` to re-run."
+    )
+    store.close()
+
+
+def test_on_interrupted_fallback_filters_strictly_and_never_touches_foreign_apps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport, state = _make_fake_github_transport()
+    client = _make_client(monkeypatch, transport)
+    store = QueueStore(tmp_path / "queue.db")
+    pub = GitHubReviewPublisher(client, store)
+
+    job = _make_job(store)
+    # Seed 5 Check Runs directly in fake GitHub state (no persisted check_run_id):
+    # 201: own app + matching external_id -> SHOULD close
+    state["check_runs"][201] = {
+        "id": 201,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": job.job_id,
+        "app": {"id": 42},
+    }
+    # 202: own app + absent external_id -> SHOULD close
+    state["check_runs"][202] = {
+        "id": 202,
+        "name": "Anvil Review",
+        "status": "queued",
+        "external_id": None,
+        "app": {"id": 42},
+    }
+    # 203: own app + different job's external_id -> MUST NOT touch
+    state["check_runs"][203] = {
+        "id": 203,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": "other-job-id",
+        "app": {"id": 42},
+    }
+    # 204: own app + matching external_id but already completed -> MUST NOT touch
+    state["check_runs"][204] = {
+        "id": 204,
+        "name": "Anvil Review",
+        "status": "completed",
+        "conclusion": "success",
+        "external_id": job.job_id,
+        "app": {"id": 42},
+    }
+    # 205: FOREIGN app + absent external_id -> MUST NOT touch
+    state["check_runs"][205] = {
+        "id": 205,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": None,
+        "app": {"id": 99999},
+    }
+    # 206: FOREIGN app even with colliding external_id -> MUST NOT touch
+    state["check_runs"][206] = {
+        "id": 206,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": job.job_id,
+        "app": {"id": 99999},
+    }
+
+    res = pub.on_interrupted(job)
+    assert res is not None
+    assert res["source"] == "fallback"
+    assert res["closed_check_run_ids"] == [201, 202]
+
+    assert state["check_runs"][201]["status"] == "completed"
+    assert state["check_runs"][201]["conclusion"] == "cancelled"
+    assert state["check_runs"][202]["status"] == "completed"
+    assert state["check_runs"][202]["conclusion"] == "cancelled"
+
+    assert state["check_runs"][203]["status"] == "in_progress"
+    assert state["check_runs"][204]["conclusion"] == "success"
+    assert state["check_runs"][205]["status"] == "in_progress"
+    assert state["check_runs"][206]["status"] == "in_progress"
+    store.close()
+
+
+def test_on_interrupted_catches_and_redacts_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def failing_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        del headers, body
+        if method == "POST" and url.endswith("/access_tokens"):
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"token": "ghs_tok", "expires_at": "2099-01-01T00:00:00Z"}).encode(
+                    "utf-8"
+                ),
+            )
+        return HTTPResponse(
+            500,
+            {},
+            json.dumps({"message": "Internal error Bearer ghp_secret_token_999"}).encode("utf-8"),
+        )
+
+    client = _make_client(monkeypatch, failing_transport)
+    store = QueueStore(tmp_path / "queue.db")
+    pub = GitHubReviewPublisher(client, store)
+    job = _make_job(store)
+    store.set_job_check_run_id(job.job_id, 555)
+    job.check_run_id = 555
+
+    with caplog.at_level("WARNING"):
+        result = pub.on_interrupted(job)
+    assert result is not None
+    assert result["status"] == "error"
+    assert result["cleanup_complete"] is False
+    assert "ghp_secret_token_999" not in str(result["error"])
+    assert "REDACTED" in str(result["error"])
+    assert any("Failed to close interrupted Check Run" in r.message for r in caplog.records)
+    assert all("ghp_secret_token_999" not in r.message for r in caplog.records)
+    assert any("REDACTED" in r.message for r in caplog.records)
+
+    # HTTP 403 on persisted PATCH (e.g., GitHub rate limit) is retryable, NOT terminal
+    def rate_limit_403_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        del headers, body
+        if method == "POST" and url.endswith("/access_tokens"):
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"token": "ghs_tok", "expires_at": "2099-01-01T00:00:00Z"}).encode(
+                    "utf-8"
+                ),
+            )
+        return HTTPResponse(
+            403,
+            {"Retry-After": "60", "X-RateLimit-Remaining": "0"},
+            json.dumps({"message": "API rate limit exceeded"}).encode("utf-8"),
+        )
+
+    rl_pub = GitHubReviewPublisher(_make_client(monkeypatch, rate_limit_403_transport), store)
+    rl_out = rl_pub.on_interrupted(job)
+    assert rl_out["status"] == "error"
+    assert rl_out["cleanup_complete"] is False
+
+    # HTTP 403 on per-run fallback PATCH is retryable (in failed_check_run_ids, cleanup_complete=False)
+    fb_403_job = _make_job(store, pr_number=58)
+
+    def fallback_403_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        del headers, body
+        if method == "POST" and url.endswith("/access_tokens"):
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"token": "ghs_tok", "expires_at": "2099-01-01T00:00:00Z"}).encode(
+                    "utf-8"
+                ),
+            )
+        if method == "GET" and "/check-runs" in url:
+            return HTTPResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "total_count": 1,
+                        "check_runs": [
+                            {
+                                "id": 701,
+                                "name": "Anvil Review",
+                                "status": "in_progress",
+                                "external_id": fb_403_job.job_id,
+                                "app": {"id": 42},
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+        if method == "PATCH" and url.endswith("/check-runs/701"):
+            return HTTPResponse(
+                403,
+                {},
+                json.dumps({"message": "Secondary rate limit"}).encode("utf-8"),
+            )
+        return HTTPResponse(404, {}, json.dumps({"message": "Not Found"}).encode("utf-8"))
+
+    fb_403_pub = GitHubReviewPublisher(_make_client(monkeypatch, fallback_403_transport), store)
+    fb_403_out = fb_403_pub.on_interrupted(fb_403_job)
+    assert fb_403_out["failed_check_run_ids"] == [701]
+    assert fb_403_out["cleanup_complete"] is False
+
+    # Terminal HTTP 404/410/422 errors & invalid job ValueError set cleanup_complete=True so retries stop
+    for status_code in (404, 410, 422):
+        def terminal_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            *,
+            code: int = status_code,
+        ) -> HTTPResponse:
+            del headers, body
+            if method == "POST" and url.endswith("/access_tokens"):
+                return HTTPResponse(
+                    201,
+                    {},
+                    json.dumps({"token": "ghs_tok", "expires_at": "2099-01-01T00:00:00Z"}).encode(
+                        "utf-8"
+                    ),
+                )
+            return HTTPResponse(
+                code,
+                {},
+                json.dumps({"message": f"Terminal HTTP {code} Bearer ghp_term_secret"}).encode("utf-8"),
+            )
+
+        term_pub = GitHubReviewPublisher(_make_client(monkeypatch, terminal_transport), store)
+        term_job = _make_job(store, pr_number=60 + status_code)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            term_out = term_pub.on_interrupted(term_job)
+        assert term_out is not None
+        assert term_out["status"] == "terminal_error"
+        assert term_out["cleanup_complete"] is True
+        assert "ghp_term_secret" not in str(term_out["error"])
+
+    # Per-run fallback HTTP 410 with zero closed runs reports status="terminal_error", conclusion=None
+    def fallback_410_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        del headers, body
+        if method == "POST" and url.endswith("/access_tokens"):
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"token": "ghs_tok", "expires_at": "2099-01-01T00:00:00Z"}).encode(
+                    "utf-8"
+                ),
+            )
+        if method == "GET" and "/check-runs" in url:
+            return HTTPResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "total_count": 1,
+                        "check_runs": [
+                            {
+                                "id": 702,
+                                "name": "Anvil Review",
+                                "status": "in_progress",
+                                "external_id": fb_403_job.job_id,
+                                "app": {"id": 42},
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+        if method == "PATCH" and url.endswith("/check-runs/702"):
+            return HTTPResponse(410, {}, json.dumps({"message": "Gone"}).encode("utf-8"))
+        return HTTPResponse(404, {}, json.dumps({"message": "Not Found"}).encode("utf-8"))
+
+    fb_410_pub = GitHubReviewPublisher(_make_client(monkeypatch, fallback_410_transport), store)
+    fb_410_out = fb_410_pub.on_interrupted(fb_403_job)
+    assert fb_410_out["status"] == "terminal_error"
+    assert fb_410_out["conclusion"] is None
+    assert fb_410_out["closed_check_run_ids"] == []
+    assert fb_410_out["terminal_failed_check_run_ids"] == [702]
+    assert fb_410_out["cleanup_complete"] is True
+
+    # Missing installation_id raises ValueError inside on_interrupted -> terminal_error / cleanup_complete=True
+    bad_job = _make_job(store, pr_number=99)
+    bad_job.payload_json = "{}"
+    bad_out = pub.on_interrupted(bad_job)
+    assert bad_out is not None
+    assert bad_out["status"] == "terminal_error"
+    assert bad_out["cleanup_complete"] is True
+    store.close()
+
+
+def test_on_interrupted_edge_paths_cache_miss_404_fallback_non_numeric_app_and_partial_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transport, state = _make_fake_github_transport()
+    client = _make_client(monkeypatch, transport)
+    store = QueueStore(tmp_path / "queue.db")
+    pub1 = GitHubReviewPublisher(client, store)
+
+    # 1. _publish_check_run consults QueueStore on cache miss across publisher instances
+    job, _ = store.enqueue_job(
+        "acme/widget",
+        30,
+        "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+        payload={"installation": {"id": 999}},
+    )
+    q = pub1.on_queued(job)
+    cr_id = q["check_run_id"]
+    pub2 = GitHubReviewPublisher(_make_client(monkeypatch, transport), store)
+    in_prog = pub2.on_in_progress(job)
+    assert in_prog["check_run_id"] == cr_id
+    post_count = sum(1 for c in state["calls"] if c[0] == "POST" and c[1].endswith("/check-runs"))
+    assert post_count == 1
+
+    # 2. on_interrupted reads QueueStore when job.check_run_id is None
+    assert job.check_run_id is None
+    out_from_db = pub2.on_interrupted(job)
+    assert out_from_db is not None
+    assert out_from_db["source"] == "persisted"
+    assert out_from_db["closed_check_run_ids"] == [cr_id]
+    assert not any(c[0] == "GET" and "/check-runs" in c[1] for c in state["calls"])
+
+    # 3. Persisted ID returning HTTP 404 falls back to list_check_runs & continues past partial 500
+    state["stale_check_run_ids"].add(cr_id)
+    state["check_runs"][401] = {
+        "id": 401,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": job.job_id,
+        "app": {"id": 42},
+    }
+    state["check_runs"][402] = {
+        "id": 402,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": None,
+        "app": {"id": 42},
+    }
+    # Different check name from same app with external_id=None must be ignored client-side
+    state["check_runs"][403] = {
+        "id": 403,
+        "name": "Other Check",
+        "status": "in_progress",
+        "external_id": None,
+        "app": {"id": 42},
+    }
+    # Force PATCH 401 to fail with 500 while 402 succeeds
+    def partial_fail_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        if method == "PATCH" and url.endswith("/check-runs/401"):
+            return HTTPResponse(
+                500,
+                {},
+                json.dumps({"message": "Transient error Bearer ghp_partial_secret_1"}).encode("utf-8"),
+            )
+        return transport(method, url, headers, body)
+
+    pub_partial = GitHubReviewPublisher(_make_client(monkeypatch, partial_fail_transport), store)
+    with caplog.at_level("WARNING"):
+        out_404 = pub_partial.on_interrupted(job)
+    assert out_404 is not None
+    assert out_404["source"] == "fallback"
+    assert out_404["closed_check_run_ids"] == [402]
+    assert out_404["failed_check_run_ids"] == [401]
+    assert out_404["cleanup_complete"] is False
+    assert state["check_runs"][402]["conclusion"] == "cancelled"
+    assert state["check_runs"][403]["status"] == "in_progress"
+    assert all("ghp_partial_secret_1" not in r.message for r in caplog.records)
+
+    # 3b. Two same-name runs on one commit: older orphan is found via filter=all even when newer run exists,
+    #     and custom bot_mention appears in cancelled Check Run output
+    job_multi_old = _make_job(store, pr_number=32, head_sha="deadbeef00001111222233334444555566669999")
+    state["check_runs"].clear()
+    state["check_runs"][610] = {
+        "id": 610,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": job_multi_old.job_id,
+        "app": {"id": 42},
+    }
+    state["check_runs"][620] = {
+        "id": 620,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": "newer-other-job",
+        "app": {"id": 42},
+    }
+    pub_custom_mention = GitHubReviewPublisher(
+        _make_client(monkeypatch, transport),
+        store,
+        bot_mention="@custom-bot",
+    )
+    out_multi = pub_custom_mention.on_interrupted(job_multi_old)
+    assert out_multi is not None
+    assert out_multi["closed_check_run_ids"] == [610]
+    assert out_multi["cleanup_complete"] is True
+    assert state["check_runs"][610]["conclusion"] == "cancelled"
+    assert "`@custom-bot`" in state["check_runs"][610]["output"]["summary"]
+    assert state["check_runs"][620]["status"] == "in_progress"
+
+    # 4. Non-numeric app_id -> own_app_id is None: skips external_id=None, closes exact external_id match
+    slug_client = GitHubAppClient(
+        app_id="non-numeric-app",
+        private_key_pem="FAKE-PEM-NOT-REAL",
+        transport=transport,
+        max_retries=0,
+    )
+    job_slug = _make_job(store, pr_number=31)
+    state["check_runs"].clear()
+    state["check_runs"][501] = {
+        "id": 501,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": job_slug.job_id,
+        "app": {"id": 777},
+    }
+    state["check_runs"][502] = {
+        "id": 502,
+        "name": "Anvil Review",
+        "status": "in_progress",
+        "external_id": None,
+        "app": {"id": 777},
+    }
+    pub_slug = GitHubReviewPublisher(slug_client, store)
+    out_slug = pub_slug.on_interrupted(job_slug)
+    assert out_slug is not None
+    assert out_slug["source"] == "fallback"
+    assert out_slug["closed_check_run_ids"] == [501]
+    assert state["check_runs"][501]["conclusion"] == "cancelled"
+    assert state["check_runs"][502]["status"] == "in_progress"
+    list_urls = [c[1] for c in state["calls"] if c[0] == "GET" and "/check-runs" in c[1]]
+    assert list_urls and "app_id=" not in list_urls[-1]
     store.close()

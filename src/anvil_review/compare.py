@@ -32,6 +32,7 @@ from .git_context import collect_diff_context
 from .harnesses import (
     ReviewHarness,
     get_harness,
+    reject_host_harness,
     validate_effort_name,
     validate_model_name,
     validate_stage_value_map,
@@ -151,6 +152,12 @@ class CandidateSpec:
         if not isinstance(self.harness, str) or not self.harness.strip():
             raise CompareConfigError(f"Candidate {self.name!r} requires a non-empty harness")
         self.harness = self.harness.strip().lower()
+        reject_host_harness(
+            self.harness,
+            stage_harnesses=self.stage_harnesses,
+            harness_models=self.harness_models,
+            exc_type=CompareConfigError,
+        )
         if self.harness not in _KNOWN_HARNESSES:
             valid = ", ".join(sorted(_KNOWN_HARNESSES))
             raise CompareConfigError(
@@ -543,6 +550,7 @@ def load_candidate_matrix(
     if "judge" in data and data["judge"] is not None:
         if not isinstance(data["judge"], Mapping):
             raise CompareConfigError("Matrix 'judge' must be a table/object")
+        reject_host_harness(data["judge"].get("harness"), exc_type=CompareConfigError)
         meta["judge"] = dict(data["judge"])
     return candidates, baseline, meta
 
@@ -1133,6 +1141,11 @@ def run_diff_comparison(
     include_language_hints: bool = True,
 ) -> dict[str, Any]:
     """Run all candidates against the same git diff and produce a structured comparison."""
+    reject_host_harness(
+        judge_harness,
+        getattr(judge_harness_instance, "name", None),
+        exc_type=CompareConfigError,
+    )
     specs, baseline_name = _validate_candidate_list(candidates, baseline=baseline)
     repo_path = Path(repo).resolve()
     if not repo_path.exists():
@@ -1486,6 +1499,11 @@ def run_corpus_comparison(
     harness_versions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate all candidate models across a frozen corpus manifest and compare."""
+    reject_host_harness(
+        judge_harness,
+        getattr(judge_harness_instance, "name", None),
+        exc_type=CompareConfigError,
+    )
     resolved_manifest = (
         load_corpus_manifest(manifest)
         if not hasattr(manifest, "corpus_digest")

@@ -121,6 +121,32 @@ def validate_stage_value_map(
     return cleaned_map
 
 
+HOST_HARNESS_RUN_ONLY_ERROR = (
+    "host harness is reserved for 'anvil-review run' "
+    "and is not available in this release"
+)
+
+
+def reject_host_harness(
+    *harness_names: str | None,
+    stage_harnesses: Mapping[str, Any] | None = None,
+    harness_models: Mapping[str, Any] | None = None,
+    exc_type: type[Exception] = ValueError,
+) -> None:
+    """Fail closed with ``HOST_HARNESS_RUN_ONLY_ERROR`` if ``host`` is selected."""
+    for raw in harness_names:
+        if isinstance(raw, str) and raw.strip().lower() == "host":
+            raise exc_type(HOST_HARNESS_RUN_ONLY_ERROR)
+    if isinstance(stage_harnesses, Mapping):
+        for raw in stage_harnesses.values():
+            if isinstance(raw, str) and raw.strip().lower() == "host":
+                raise exc_type(HOST_HARNESS_RUN_ONLY_ERROR)
+    if isinstance(harness_models, Mapping):
+        for raw in harness_models.keys():
+            if isinstance(raw, str) and raw.strip().lower() == "host":
+                raise exc_type(HOST_HARNESS_RUN_ONLY_ERROR)
+
+
 def _select_primary_model_from_usage(model_usage: Mapping[str, Any]) -> str | None:
     """Select the primary resolved model ID deterministically from a ``modelUsage`` map."""
     candidates: list[tuple[int, str]] = []
@@ -579,6 +605,7 @@ class CodexHarness(ReviewHarness):
         output_file: str | None = None,
         json_schema: dict[str, Any] | str | None = None,
         schema_file: str | None = None,
+        skip_git_repo_check: bool = False,
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -595,6 +622,7 @@ class CodexHarness(ReviewHarness):
             "features.hooks=false",
             "-c",
             "features.plugins=false",
+            *(["--skip-git-repo-check"] if skip_git_repo_check else []),
             "-C",
             str(cwd),
         ]
@@ -625,11 +653,14 @@ class CodexHarness(ReviewHarness):
         effort: str | None = None,
         json_schema: dict[str, Any] | str | None = None,
         executor: CommandExecutor | None = None,
+        container_cwd: str | None = None,
+        skip_git_repo_check: bool = False,
     ) -> HarnessResult:
         started = time.monotonic()
         validated_model = validate_model_name(model)
         validated_effort = validate_effort_name(effort)
         cwd_path = Path(cwd).resolve()
+        command_cwd: str | Path = container_cwd if container_cwd is not None else cwd_path
 
         existing_schema_file: str | None = None
         schema_str: str | None = None
@@ -669,12 +700,13 @@ class CodexHarness(ReviewHarness):
             cmd = self.build_command(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                cwd=cwd_path,
+                cwd=command_cwd,
                 model=validated_model,
                 effort=validated_effort,
                 output_file=str(out_path) if out_path is not None else None,
                 json_schema=json_schema,
                 schema_file=effective_schema_file,
+                skip_git_repo_check=skip_git_repo_check,
             )
             stdin_text = self._stdin_payload(
                 prompt, system_prompt, json_schema=json_schema

@@ -22,12 +22,18 @@ from .case_store import load_case, load_or_create_case, save_case
 from .git_context import _validate_git_ref
 from .harnesses import (
     build_sanitized_env,
+    reject_host_harness,
     validate_effort_name,
     validate_model_name,
     validate_stage_value_map,
 )
 from .pipeline import resolve_stage_model, run_review_pipeline
-from .queue_store import ACTIVE_JOB_STATUSES, QueueStore, ReviewJob
+from .queue_store import (
+    ACTIVE_JOB_STATUSES,
+    MAX_INTERRUPTED_CLEANUP_ATTEMPTS,
+    QueueStore,
+    ReviewJob,
+)
 from .redact import redact_text
 from .render import _sanitize_public_base_url, render_case_bundle
 from .sandbox import SandboxConfig, SandboxExecutor, create_executor
@@ -77,6 +83,23 @@ class ReviewPublisher(Protocol):
         details_url: str | None = None,
     ) -> dict[str, Any] | None: ...
 
+    def on_interrupted(
+        self,
+        job: ReviewJob,
+    ) -> dict[str, Any] | None:
+        """Close orphaned external Check Runs for an interrupted job.
+
+        Return contract consumed by :meth:`ReviewCoordinator.recover_interrupted`:
+        - Returning ``None`` indicates no external Check Run cleanup is needed
+          (for example, :class:`NoOpPublisher`) and clears the pending marker.
+        - Returning a ``Mapping`` with ``cleanup_complete is True`` indicates
+          cleanup completed (or terminated permanently) and clears the marker.
+        - Any other return value (including a ``Mapping`` omitting
+          ``cleanup_complete`` or setting it to ``False``), raising an exception,
+          or omitting this method keeps the pending marker for bounded retry.
+        """
+        ...
+
 
 class NoOpPublisher:
     """Default no-op :class:`ReviewPublisher` implementation."""
@@ -124,6 +147,14 @@ class NoOpPublisher:
         del job, error, result, details_url
         return None
 
+    def on_interrupted(
+        self,
+        job: ReviewJob,
+    ) -> dict[str, Any] | None:
+        """Ignore interrupted notification."""
+        del job
+        return None
+
 
 @dataclass(slots=True)
 class PreparedCheckout:
@@ -142,7 +173,7 @@ class CoordinatorConfig:
     cases_dir: str | Path = ".anvil-review/cases"
     sandbox_backend: str = "local"
     sandbox_config: SandboxConfig | None = None
-    allow_unsandboxed_forks: bool = False
+    allow_unsandboxed_reviews: bool = False
     max_workers: int = 2
     debounce_seconds: float = 0.0
     poll_interval_s: float = 0.25
@@ -166,6 +197,11 @@ class CoordinatorConfig:
     strict_specialists: bool = False
 
     def __post_init__(self) -> None:
+        reject_host_harness(
+            self.harness_name,
+            stage_harnesses=self.stage_harnesses,
+            harness_models=self.harness_models,
+        )
         if self.sandbox_backend not in {"local", "openshell"}:
             raise ValueError(
                 f"Unsupported sandbox_backend {self.sandbox_backend!r}; expected 'local' or 'openshell'."
@@ -269,6 +305,27 @@ def validate_coordinator_models(config: CoordinatorConfig) -> None:
         )
 
 
+def all_stage_harnesses_mock(config: CoordinatorConfig) -> bool:
+    """Return True only when the default harness and every stage override are 'mock'."""
+    if config.harness_name != "mock":
+        return False
+    return all(h_name == "mock" for h_name in (config.stage_harnesses or {}).values())
+
+
+def validate_coordinator_sandbox(config: CoordinatorConfig) -> None:
+    """Fail closed when PR serving in ``serve`` lacks OpenShell without override or all-mock."""
+    if (
+        config.sandbox_backend != "openshell"
+        and not config.allow_unsandboxed_reviews
+        and not all_stage_harnesses_mock(config)
+    ):
+        raise ValueError(
+            "external_review_requires_openshell: PR reviews in 'serve' require "
+            "--sandbox-backend openshell unless --allow-unsandboxed-reviews is set "
+            "(all-mock configurations are exempt)."
+        )
+
+
 @dataclass(slots=True)
 class CoordinatorStats:
     """Operational counters maintained by :class:`ReviewCoordinator`."""
@@ -278,7 +335,7 @@ class CoordinatorStats:
     completed: int = 0
     failed: int = 0
     superseded: int = 0
-    rejected_forks: int = 0
+    rejected_unsandboxed: int = 0
     cancelled: int = 0
     publish_errors: int = 0
 
@@ -861,6 +918,7 @@ class ReviewCoordinator:
         self.config = config or CoordinatorConfig()
         if review_runner is None:
             validate_coordinator_models(self.config)
+            validate_coordinator_sandbox(self.config)
         self.publisher: ReviewPublisher = publisher or NoOpPublisher()
         self._checkout_manager = checkout_manager or DefaultGitCheckoutManager(
             repos_dir=self.config.repos_dir,
@@ -937,15 +995,26 @@ class ReviewCoordinator:
                     self._counted_superseded.add(jid)
                     self._stats.superseded += 1
 
-    def _safe_publish(self, method_name: str, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
-        fn = getattr(self.publisher, method_name)
+    def _safe_publish_with_status(
+        self, method_name: str, *args: Any, **kwargs: Any
+    ) -> tuple[bool, dict[str, Any] | None]:
+        fn = getattr(self.publisher, method_name, None)
+        if not callable(fn):
+            _LOGGER.warning("Publisher.%s missing or not callable", method_name)
+            with self._lock:
+                self._stats.publish_errors += 1
+            return False, None
         try:
-            return fn(*args, **kwargs)
+            return True, fn(*args, **kwargs)
         except Exception as exc:
             _LOGGER.warning("Publisher.%s failed: %s", method_name, redact_text(str(exc)))
             with self._lock:
                 self._stats.publish_errors += 1
-            return None
+            return False, None
+
+    def _safe_publish(self, method_name: str, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        _, result = self._safe_publish_with_status(method_name, *args, **kwargs)
+        return result
 
     def _cancel_job_ids(self, job_ids: Sequence[str]) -> list[str]:
         if not job_ids:
@@ -1261,7 +1330,7 @@ class ReviewCoordinator:
         details_url: str | None,
         result: dict[str, Any] | None = None,
         publish_lock: threading.RLock,
-        count_fork_reject: bool = False,
+        count_unsandboxed_reject: bool = False,
     ) -> dict[str, Any]:
         clean_error = redact_text(raw_error)
         with publish_lock:
@@ -1276,8 +1345,8 @@ class ReviewCoordinator:
 
             run.mark_finalized()
             with self._lock:
-                if count_fork_reject:
-                    self._stats.rejected_forks += 1
+                if count_unsandboxed_reject:
+                    self._stats.rejected_unsandboxed += 1
                 if run.cancel_event.is_set():
                     self._stats.cancelled += 1
                 self._stats.failed += 1
@@ -1329,17 +1398,14 @@ class ReviewCoordinator:
             run.case_id = case_id
             run.details_url = details_url
 
-            effective_is_fork = bool(job.is_fork) or _payload_indicates_fork(
-                job.payload_json, job.repo_full_name
-            )
             if (
-                effective_is_fork
-                and self.config.sandbox_backend != "openshell"
-                and not self.config.allow_unsandboxed_forks
+                self.config.sandbox_backend != "openshell"
+                and not self.config.allow_unsandboxed_reviews
+                and not all_stage_harnesses_mock(self.config)
             ):
                 reason = (
-                    "external_fork_requires_openshell: External fork PRs require "
-                    "sandbox_backend='openshell' unless allow_unsandboxed_forks=True."
+                    "external_review_requires_openshell: PR reviews in 'serve' require "
+                    "sandbox_backend='openshell' unless allow_unsandboxed_reviews=True."
                 )
                 return self._finalize_failure(
                     run,
@@ -1348,7 +1414,7 @@ class ReviewCoordinator:
                     case_id=case_id,
                     details_url=details_url,
                     publish_lock=publish_lock,
-                    count_fork_reject=True,
+                    count_unsandboxed_reject=True,
                 )
 
             with publish_lock:
@@ -1618,6 +1684,79 @@ class ReviewCoordinator:
         finally:
             if pending:
                 wait(pending, timeout=None if self._stop_event.is_set() else 0.0)
+
+    def recover_interrupted(
+        self,
+        *,
+        max_cleanup_attempts: int = MAX_INTERRUPTED_CLEANUP_ATTEMPTS,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> list[ReviewJob]:
+        """Fail leftover ``running`` jobs and run bounded Check Run cleanup retries."""
+        with self._lifecycle_lock:
+            if self._loop_thread is not None and self._loop_thread.is_alive():
+                raise CoordinatorError(
+                    "recover_interrupted() cannot run while ReviewCoordinator is active"
+                )
+            try:
+                newly_failed = self.store.fail_interrupted_jobs()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Startup crash recovery failed to mark interrupted jobs: %s",
+                    redact_text(str(exc)),
+                )
+                return []
+
+            if newly_failed:
+                with self._lock:
+                    self._stats.failed += len(newly_failed)
+
+            try:
+                targets = self.store.list_pending_interrupted_cleanups()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Startup crash recovery failed to list pending cleanups: %s",
+                    redact_text(str(exc)),
+                )
+                targets = newly_failed
+
+            for job in targets:
+                if should_stop is not None and should_stop():
+                    break
+                called_ok, outcome = self._safe_publish_with_status("on_interrupted", job)
+                if not called_ok:
+                    cleanup_done = False
+                elif outcome is None:
+                    cleanup_done = True
+                elif isinstance(outcome, Mapping):
+                    cleanup_done = outcome.get("cleanup_complete") is True
+                else:
+                    cleanup_done = False
+
+                if cleanup_done:
+                    try:
+                        self.store.clear_interrupted_cleanup_pending(job.job_id)
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "Failed to clear interrupted cleanup marker: %s",
+                            redact_text(str(exc)),
+                        )
+                else:
+                    try:
+                        attempts, exhausted = self.store.record_interrupted_cleanup_attempt(
+                            job.job_id, max_attempts=max_cleanup_attempts
+                        )
+                        if exhausted:
+                            _LOGGER.warning(
+                                "Interrupted Check Run cleanup exhausted %d attempt(s) for job %s; clearing pending marker.",
+                                attempts,
+                                redact_text(job.job_id),
+                            )
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "Failed to record interrupted cleanup attempt: %s",
+                            redact_text(str(exc)),
+                        )
+            return targets
 
     def start(self) -> None:
         """Start the background polling loop and bounded worker pool."""

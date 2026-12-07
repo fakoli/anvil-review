@@ -435,3 +435,193 @@ def test_init_validation_and_corrupt_db_cleanup(tmp_path: Path) -> None:
 
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
     assert resource_warnings == []
+
+
+def test_check_run_id_schema_migration_and_accessors(tmp_path: Path) -> None:
+    # 1. Legacy database created without check_run_id migrates cleanly and preserves rows
+    legacy_db = tmp_path / "legacy_queue.db"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE webhook_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                event_name TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            );
+            CREATE TABLE review_jobs (
+                job_id TEXT PRIMARY KEY,
+                repo_full_name TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL,
+                base_ref TEXT NOT NULL,
+                action_reason TEXT NOT NULL,
+                requester TEXT,
+                is_fork INTEGER NOT NULL DEFAULT 0,
+                tier_override TEXT,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                debounce_until REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                error TEXT
+            );
+            CREATE TABLE pr_state (
+                repo_full_name TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                case_id TEXT NOT NULL,
+                living_comment_id INTEGER,
+                last_head_sha TEXT,
+                PRIMARY KEY (repo_full_name, pr_number)
+            );
+            INSERT INTO review_jobs (
+                job_id, repo_full_name, pr_number, head_sha, base_ref,
+                action_reason, requester, is_fork, tier_override, payload_json,
+                status, debounce_until, created_at, updated_at, error
+            ) VALUES (
+                'legacy-job-1', 'org/repo', 7, 'sha-legacy', 'main',
+                'pull_request.opened', 'alice', 0, NULL, '{}',
+                'running', 0.0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', NULL
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with QueueStore(legacy_db) as store:
+        legacy_job = store.get_job("legacy-job-1")
+        assert legacy_job is not None
+        assert legacy_job.check_run_id is None
+        assert legacy_job.cleanup_pending is False
+        assert legacy_job.cleanup_attempts == 0
+        assert store.get_job_check_run_id("legacy-job-1") is None
+        assert store.set_job_check_run_id("legacy-job-1", 43210) is True
+        assert store.get_job_check_run_id("legacy-job-1") == 43210
+        updated_job = store.get_job("legacy-job-1")
+        assert updated_job is not None and updated_job.check_run_id == 43210
+
+    # Reopening again is idempotent and retains migrated column/data
+    with QueueStore(legacy_db) as reopened:
+        assert reopened.get_job_check_run_id("legacy-job-1") == 43210
+        assert reopened.set_job_check_run_id("missing-job", 99) is False
+        assert reopened.get_job_check_run_id("missing-job") is None
+        for bad_id in (0, -5, True):
+            with pytest.raises(ValueError, match="check_run_id"):
+                reopened.set_job_check_run_id("legacy-job-1", bad_id)  # type: ignore[arg-type]
+        for bad_job_id in ("", "   "):
+            with pytest.raises(ValueError, match="job_id"):
+                reopened.set_job_check_run_id(bad_job_id, 12)
+            with pytest.raises(ValueError, match="job_id"):
+                reopened.get_job_check_run_id(bad_job_id)
+
+    # 2. Fresh database has check_run_id column and survives reopen
+    fresh_db = tmp_path / "fresh.db"
+    with QueueStore(fresh_db) as fresh:
+        job, _ = fresh.enqueue_job("org/repo", 1, "sha-fresh")
+        assert job.check_run_id is None
+        assert fresh.set_job_check_run_id(job.job_id, 888) is True
+        assert fresh.get_job_check_run_id(job.job_id) == 888
+    with QueueStore(fresh_db) as fresh_reopen:
+        listed = fresh_reopen.list_jobs(repo_full_name="org/repo", pr_number=1)
+        assert len(listed) == 1
+        assert listed[0].check_run_id == 888
+
+
+def test_fail_interrupted_jobs_transitions_only_running_and_allows_redelivery(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "queue.db"
+    with QueueStore(db_path) as store:
+        # Prepare all 6 statuses:
+        # 1) running WITH persisted check_run_id
+        r1, _ = store.enqueue_job("org/repo", 10, "sha-run-1", now_ts=100.0)
+        claimed_r1 = store.claim_next_ready_job(now_ts=100.0)
+        assert claimed_r1 is not None and claimed_r1.job_id == r1.job_id
+        assert store.set_job_check_run_id(r1.job_id, 7001) is True
+
+        # 2) running WITHOUT persisted check_run_id
+        r2, _ = store.enqueue_job("org/repo", 11, "sha-run-2", now_ts=101.0)
+        claimed_r2 = store.claim_next_ready_job(now_ts=101.0)
+        assert claimed_r2 is not None and claimed_r2.job_id == r2.job_id
+
+        # 3) completed
+        j_comp, _ = store.enqueue_job("org/repo", 12, "sha-comp", now_ts=102.0)
+        assert store.claim_next_ready_job(now_ts=102.0) is not None
+        assert store.complete_job(j_comp.job_id, status="completed") is True
+
+        # 4) previously failed with custom error
+        j_fail, _ = store.enqueue_job("org/repo", 13, "sha-fail", now_ts=103.0)
+        assert store.claim_next_ready_job(now_ts=103.0) is not None
+        assert store.complete_job(j_fail.job_id, status="failed", error="original boom") is True
+
+        # 5) superseded
+        j_old, _ = store.enqueue_job("org/repo", 14, "sha-old", now_ts=104.0)
+        j_queued, sup_ids = store.enqueue_job("org/repo", 14, "sha-new", now_ts=105.0)
+        assert sup_ids == [j_old.job_id]
+
+        # 6) debouncing
+        j_debounce, _ = store.enqueue_job(
+            "org/repo", 15, "sha-deb", debounce_seconds=60.0, now_ts=106.0
+        )
+
+    with QueueStore(db_path) as restarted:
+        recovered = restarted.fail_interrupted_jobs()
+        assert [j.job_id for j in recovered] == [r1.job_id, r2.job_id]
+        assert recovered[0].status == "failed"
+        assert recovered[0].error == "interrupted: server restarted"
+        assert recovered[0].check_run_id == 7001
+        assert recovered[0].cleanup_pending is True
+        assert recovered[1].status == "failed"
+        assert recovered[1].error == "interrupted: server restarted"
+        assert recovered[1].check_run_id is None
+        assert recovered[1].cleanup_pending is True
+
+        # Bounded pending cleanup list & attempt-cap exhaustion
+        pending = restarted.list_pending_interrupted_cleanups()
+        assert [j.job_id for j in pending] == [r1.job_id, r2.job_id]
+        assert [j.job_id for j in restarted.list_pending_interrupted_cleanups(limit=1)] == [r1.job_id]
+        with pytest.raises(ValueError, match="limit"):
+            restarted.list_pending_interrupted_cleanups(limit=0)
+
+        assert restarted.record_interrupted_cleanup_attempt(r1.job_id, max_attempts=3) == (1, False)
+        assert restarted.record_interrupted_cleanup_attempt(r1.job_id, max_attempts=3) == (2, False)
+        assert restarted.get_job(r1.job_id).cleanup_pending is True  # type: ignore[union-attr]
+        assert restarted.record_interrupted_cleanup_attempt(r1.job_id, max_attempts=3) == (3, True)
+        r1_exhausted = restarted.get_job(r1.job_id)
+        assert r1_exhausted is not None and r1_exhausted.cleanup_pending is False
+        assert r1_exhausted.cleanup_attempts == 3
+        assert restarted.record_interrupted_cleanup_attempt("missing-job") == (0, False)
+
+        assert restarted.clear_interrupted_cleanup_pending(r2.job_id) is True
+        assert restarted.clear_interrupted_cleanup_pending(r2.job_id) is False
+        assert restarted.list_pending_interrupted_cleanups() == []
+        assert restarted.get_job(r2.job_id).cleanup_pending is False  # type: ignore[union-attr]
+        with pytest.raises(ValueError, match="job_id"):
+            restarted.clear_interrupted_cleanup_pending("   ")
+
+        # Non-running rows are untouched (and never marked cleanup_pending)
+        assert restarted.get_job(j_comp.job_id).status == "completed"  # type: ignore[union-attr]
+        assert restarted.get_job(j_comp.job_id).cleanup_pending is False  # type: ignore[union-attr]
+        fail_row = restarted.get_job(j_fail.job_id)
+        assert fail_row is not None and fail_row.status == "failed"
+        assert fail_row.error == "original boom"
+        assert fail_row.cleanup_pending is False
+        assert restarted.get_job(j_old.job_id).status == "superseded"  # type: ignore[union-attr]
+        assert restarted.get_job(j_queued.job_id).status == "queued"  # type: ignore[union-attr]
+        assert restarted.get_job(j_debounce.job_id).status == "debouncing"  # type: ignore[union-attr]
+
+        # Never auto-requeued; second call is a no-op
+        assert restarted.fail_interrupted_jobs() == []
+        stats = restarted.stats()
+        assert stats["running"] == 0
+        assert stats["queued"] == 1
+        assert stats["debouncing"] == 1
+
+        # Subsequent same-SHA webhook redelivery creates a fresh queued job
+        redelivery, sup_redeliv = restarted.enqueue_job(
+            "org/repo", 10, "sha-run-1", action_reason="pull_request.synchronize", now_ts=200.0
+        )
+        assert redelivery.job_id != r1.job_id
+        assert redelivery.status == "queued"
+        assert sup_redeliv == []

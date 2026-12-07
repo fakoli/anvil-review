@@ -726,3 +726,209 @@ def test_default_urllib_transport_loopback_and_redirect_rejection(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_list_check_runs_single_page_pagination_validation_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(github_client, "_sign_rs256", lambda _in, _pem: b"sig")
+
+    seen_urls: list[str] = []
+    seen_auth_headers: list[str | None] = []
+    mode = {"case": "single"}
+
+    def fake_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        del body
+        seen_urls.append(f"{method} {url}")
+        if method == "GET":
+            seen_auth_headers.append(headers.get("Authorization"))
+        if method == "POST" and url.endswith("/access_tokens"):
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps(
+                    {
+                        "token": "ghs_check_runs_token",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    }
+                ).encode("utf-8"),
+            )
+        if mode["case"] == "single":
+            return HTTPResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "total_count": 1,
+                        "check_runs": [
+                            {
+                                "id": 501,
+                                "name": "Anvil Review",
+                                "status": "in_progress",
+                                "external_id": "job-501",
+                                "app": {"id": 12345},
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+        if mode["case"] == "paged":
+            if url.endswith("&page=1"):
+                runs = [
+                    {"id": 1, "external_id": "j1", "status": "in_progress", "app": {"id": 12345}},
+                    {"id": 2, "external_id": "j2", "status": "completed", "app": {"id": 12345}},
+                ]
+            elif url.endswith("&page=2"):
+                runs = [
+                    {"id": 3, "external_id": "j3", "status": "queued", "app": {"id": 12345}},
+                    {"id": 4, "external_id": None, "status": "in_progress", "app": {"id": 12345}},
+                ]
+            else:
+                runs = [
+                    {"id": 5, "external_id": "j5", "status": "in_progress", "app": {"id": 99999}},
+                ]
+            return HTTPResponse(200, {}, json.dumps({"total_count": 5, "check_runs": runs}).encode("utf-8"))
+        if mode["case"] == "exact_multiple":
+            runs = (
+                [
+                    {"id": 10, "external_id": "j10", "status": "in_progress", "app": {"id": 12345}},
+                    {"id": 11, "external_id": "j11", "status": "in_progress", "app": {"id": 12345}},
+                ]
+                if url.endswith("&page=1")
+                else []
+            )
+            return HTTPResponse(200, {}, json.dumps({"total_count": 2, "check_runs": runs}).encode("utf-8"))
+        if mode["case"] == "error":
+            return HTTPResponse(
+                403,
+                {},
+                json.dumps(
+                    {"message": "Forbidden Bearer ghp_secret_leak_check_runs eyJabc.def.ghi"}
+                ).encode("utf-8"),
+            )
+        if mode["case"] == "malformed_missing":
+            return HTTPResponse(200, {}, json.dumps({"bad": "shape"}).encode("utf-8"))
+        if mode["case"] == "malformed_non_list":
+            return HTTPResponse(200, {}, json.dumps({"check_runs": "bad"}).encode("utf-8"))
+        if mode["case"] == "malformed_entry":
+            return HTTPResponse(200, {}, json.dumps({"check_runs": ["bad-entry"]}).encode("utf-8"))
+        return HTTPResponse(200, {}, json.dumps(["not-an-object"]).encode("utf-8"))
+
+    client = GitHubAppClient(
+        "12345",
+        "PEM",
+        api_base_url="https://api.github.example",
+        transport=fake_transport,
+        max_retries=0,
+    )
+    assert client.numeric_app_id == 12345
+    assert (
+        GitHubAppClient("0", "PEM", transport=fake_transport).numeric_app_id is None
+    )
+    assert (
+        GitHubAppClient("not-an-int", "PEM", transport=fake_transport).numeric_app_id
+        is None
+    )
+    assert (
+        GitHubAppClient("²", "PEM", transport=fake_transport).numeric_app_id is None
+    )
+
+    # 1. Single page with URL-encoded check_name and app_id + auth header
+    single = client.list_check_runs(
+        42,
+        "org/repo",
+        "abc123def",
+        check_name="Anvil Review",
+        app_id=12345,
+    )
+    assert single == [
+        {
+            "id": 501,
+            "name": "Anvil Review",
+            "status": "in_progress",
+            "external_id": "job-501",
+            "app": {"id": 12345},
+        }
+    ]
+    assert (
+        "GET https://api.github.example/repos/org/repo/commits/abc123def/check-runs"
+        "?check_name=Anvil%20Review&app_id=12345&filter=all&per_page=100&page=1"
+        in seen_urls
+    )
+    assert seen_auth_headers == ["Bearer ghs_check_runs_token"]
+
+    # Special characters in check_name are safely percent-encoded & filter_mode="latest" works
+    seen_urls.clear()
+    client.list_check_runs(
+        42,
+        "org/repo",
+        "abc123def",
+        check_name="Review #1?a=1&b=2/x%",
+        filter_mode="latest",
+    )
+    assert (
+        "GET https://api.github.example/repos/org/repo/commits/abc123def/check-runs"
+        "?check_name=Review%20%231%3Fa%3D1%26b%3D2%2Fx%25&filter=latest&per_page=100&page=1"
+        in seen_urls
+    )
+
+    # 2. Multi-page pagination, exact-multiple empty-page stop, & max_pages cap
+    seen_urls.clear()
+    mode["case"] = "paged"
+    all_pages = client.list_check_runs(42, "org/repo", "deadbeef", per_page=2, max_pages=10)
+    assert [r["id"] for r in all_pages] == [1, 2, 3, 4, 5]
+    assert len(seen_urls) == 3
+
+    seen_urls.clear()
+    capped = client.list_check_runs(42, "org/repo", "deadbeef", per_page=2, max_pages=2)
+    assert [r["id"] for r in capped] == [1, 2, 3, 4]
+    assert len(seen_urls) == 2
+
+    seen_urls.clear()
+    mode["case"] = "exact_multiple"
+    exact = client.list_check_runs(42, "org/repo", "deadbeef", per_page=2, max_pages=10)
+    assert [r["id"] for r in exact] == [10, 11]
+    assert len(seen_urls) == 2
+
+    # 3. Validation errors
+    with pytest.raises(ValueError, match="repo_full_name|owner/repo|repository path segment"):
+        client.list_check_runs(42, "../bad", "abc123")
+    with pytest.raises(ValueError, match="head_sha"):
+        client.list_check_runs(42, "org/repo", "../evil")
+    with pytest.raises(ValueError, match="head_sha"):
+        client.list_check_runs(42, "org/repo", "abc 123")
+    with pytest.raises(ValueError, match="filter_mode"):
+        client.list_check_runs(42, "org/repo", "abc123", filter_mode="bogus")
+    with pytest.raises(ValueError, match="check_name"):
+        client.list_check_runs(42, "org/repo", "abc123", check_name="   ")
+    with pytest.raises(ValueError, match="check_name"):
+        client.list_check_runs(42, "org/repo", "abc123", check_name="bad\nname")
+    with pytest.raises(ValueError, match="app_id"):
+        client.list_check_runs(42, "org/repo", "abc123", app_id=0)
+    with pytest.raises(ValueError, match="per_page"):
+        client.list_check_runs(42, "org/repo", "abc123", per_page=0)
+    with pytest.raises(ValueError, match="per_page"):
+        client.list_check_runs(42, "org/repo", "abc123", per_page=101)
+    with pytest.raises(ValueError, match="max_pages"):
+        client.list_check_runs(42, "org/repo", "abc123", max_pages=False)  # type: ignore[arg-type]
+
+    # 4. Redacted API error responses
+    mode["case"] = "error"
+    with pytest.raises(GitHubAPIError) as api_err:
+        client.list_check_runs(42, "org/repo", "abc123")
+    assert api_err.value.status_code == 403
+    assert "ghp_secret_leak_check_runs" not in api_err.value.message
+    assert "eyJabc.def.ghi" not in api_err.value.message
+    assert "[REDACTED" in api_err.value.message
+
+    # 5. Malformed response shapes fail closed with GitHubAPIError(502)
+    for bad_mode in ("malformed_missing", "malformed_non_list", "malformed_entry", "malformed_root"):
+        mode["case"] = bad_mode
+        with pytest.raises(GitHubAPIError) as bad_err:
+            client.list_check_runs(42, "org/repo", "abc123")
+        assert bad_err.value.status_code == 502

@@ -1,0 +1,50 @@
+# Public-safe OpenShell 0.1.6 L7 provider profile for Codex subscription auth.
+# The long-lived OAuth refresh token stays strictly on the OpenShell gateway via
+# `openshell provider refresh configure --strategy oauth2-refresh-token`; the
+# sandbox receives only a rendered non-secret `~/.codex/auth.json` stub and
+# cannot reach `auth.openai.com` directly.
+#
+# Leave `env_vars: []` so OpenShell does not inject `CODEX_ACCESS_TOKEN` into
+# the sandbox environment: recent `codex` CLIs reserve `CODEX_ACCESS_TOKEN` for
+# Agent Identity JWT auth and ignore `auth.json` whenever it is set. Enable
+# `websocket_credential_rewrite: true` so WebSocket and REST requests both
+# receive gateway-injected Authorization headers.
+id: anvil-review-codex-sub
+resource_version: 1
+display_name: Anvil Review Codex Subscription
+description: Gateway-owned L7 proxy profile for Codex subscription auth using oauth2-refresh-token
+category: inference
+credentials:
+  - name: CODEX_ACCESS_TOKEN
+    description: Short-lived Codex/ChatGPT OAuth access token refreshed on the OpenShell gateway
+    env_vars: []
+    required: true
+    auth_style: bearer
+    header_name: authorization
+    query_param: ""
+    refresh:
+      strategy: oauth2-refresh-token
+      token_url: https://auth.openai.com/oauth/token
+      refresh_before_seconds: 300
+      max_lifetime_seconds: 3600
+endpoints:
+  - host: chatgpt.com
+    port: 443
+    protocol: rest
+    websocket_credential_rewrite: true
+    allow_uninspected_credentials: false
+    access: read-write
+    enforcement: enforce
+  - host: api.openai.com
+    port: 443
+    protocol: rest
+    websocket_credential_rewrite: true
+    allow_uninspected_credentials: false
+    access: read-write
+    enforcement: enforce
+binaries:
+  - /usr/local/bin/codex
+inference_capable: true
+discovery:
+  credentials:
+    - CODEX_ACCESS_TOKEN
