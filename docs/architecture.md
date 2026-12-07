@@ -164,7 +164,7 @@ Prompts are passed on `stdin` (NDJSON envelope for `agy`, plain/formatted text f
 | `agy` | `agy` | `"plan-sandbox"` | Probed (`--json-schema` in `--help`) | `agy --mode plan --sandbox --input-format stream-json --output-format stream-json --disable-slash-commands --settings '{"enableTerminalSandbox":true}' [--json-schema <schema>] [--model <m>] [--effort <e>]` |
 | `pi` | `pi` | `"tools-allowlist"` | `False` (fenced JSON instructions in stdin) | `pi -p --no-session --mode text --tools read,grep,find,ls --no-extensions --no-skills --no-context-files --no-prompt-templates --no-approve [--model <m>] [--thinking <e>]` |
 | `mock` | `(builtin)` | `"in-memory"` | `False` | In-memory deterministic responder (or custom `executor` / `responder`) |
-| `host` | `(in-session)` | `"host-delegated"` | `True` (`tasks/*.json`) | Work-order pause/resume via `host_harness.HostSession` (`anvil-review run` + `--trust trusted` only; excluded from `_REGISTRY`; records `host-attested:<model>`) |
+| `host` | `(in-session)` | `"host-delegated"` | `False` (schema embedded in `tasks/<stage>.md`) | Work-order pause/resume via `host_harness.HostSession` (`anvil-review run` + `--trust trusted` only; excluded from `_REGISTRY`; records `host-attested:<model>`) |
 
 > Note: When running `codex` inside `--sandbox-backend openshell`, `pipeline.py` passes `--skip-git-repo-check -C <workspace_dir>` (`/sandbox/workspace` by default, matching the `.git`-free staged container tree) and appends `JUDGE_VERDICT_SCHEMA` instructions to the stdin prompt instead of passing a host `/tmp` `--output-schema` file path unreachable inside the container.
 

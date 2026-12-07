@@ -50,7 +50,7 @@ Pending stages returned in the same `awaiting_host` payload (such as parallel St
    - Instruct the subagent to read `prompt_abs_path` (`tasks/<stage>.md`) from line 1 to EOF using paginated `Read` calls so large diffs and trailing instructions/schemas are never truncated.
 3. Write the subagent's **exact, verbatim final output** to `answer_abs_path` (`answers/<stage>.md`). Never paraphrase, summarize, edit, or strip JSON/Markdown blocks.
 4. Write the attestation metadata JSON to `answer_meta_abs_path` (`answers/<stage>.json`) containing the exact `prompt_sha256` and `model` matching `required_model` from `tasks/<stage>.json` (plus matching `"effort"` whenever `effort` is non-null).
-5. Re-run the **exact same** `anvil-review run ...` command unchanged (`--repo`, `--base`, `--head`, `--out`, `--host-dir`, `--harness`, `--model`, `--tier`) to advance through the remaining stage groups until exit `0`.
+5. Re-run the **exact same** `anvil-review run ...` command with every flag unchanged (including `--repo`, `--base`, `--head`, `--out`, `--host-dir`, `--harness`, `--stage-harness`, `--model`, `--harness-model`, `--stage-model`, `--effort`, `--stage-effort`, and `--tier`) to advance through the remaining stage groups until exit `0`.
 
 ## 4. Prohibitions
 
