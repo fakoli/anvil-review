@@ -72,7 +72,12 @@ def _coerce_nonneg_float(
         raise ValueError(
             f"Expected non-negative number for {field_name}, got {type(value).__name__}"
         )
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"Expected non-negative finite number for {field_name}, got overflow"
+        ) from exc
     if not math.isfinite(fval) or fval < 0.0:
         raise ValueError(
             f"Expected non-negative finite number for {field_name}, got {value!r}"
@@ -142,23 +147,22 @@ def profile_case_dir(
         n: stage_2_durations[n]
         for n in specialist_names
         if rnd.stages[n].exit_code == 0
-        and (rnd.stages[n].duration_s > 0.0 or bool(rnd.stages[n].report_relpath))
     }
-    stage_2_failed = [n for n in specialist_names if n not in completed_stage_2_durations]
+    stage_2_failed = [n for n in specialist_names if rnd.stages[n].exit_code != 0]
 
+    stage_2_max_s = max(stage_2_durations.values()) if stage_2_durations else None
     if completed_stage_2_durations:
-        stage_2_max_s = max(completed_stage_2_durations.values())
+        completed_max_s = max(completed_stage_2_durations.values())
         stage_2_min_s = min(completed_stage_2_durations.values())
         stage_2_straggler = min(
             (-dur, name) for name, dur in completed_stage_2_durations.items()
         )[1]
         stage_2_barrier_skew_s = (
-            round(stage_2_max_s - stage_2_min_s, 3)
+            round(completed_max_s - stage_2_min_s, 3)
             if len(completed_stage_2_durations) >= 2
             else 0.0
         )
     else:
-        stage_2_max_s = None
         stage_2_min_s = None
         stage_2_straggler = None
         stage_2_barrier_skew_s = None

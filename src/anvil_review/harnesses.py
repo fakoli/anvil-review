@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -247,24 +248,13 @@ def _nonneg_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        val = float(value)
-        return val if val >= 0.0 and val != float("inf") else None
+        try:
+            val = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return val if math.isfinite(val) and val >= 0.0 else None
     return None
 
-
-_CODEX_EVENT_TYPES: frozenset[str] = frozenset(
-    {
-        "thread.started",
-        "turn.started",
-        "turn.completed",
-        "turn.failed",
-        "item.started",
-        "item.updated",
-        "item.completed",
-        "result",
-        "error",
-    }
-)
 
 _AGY_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -1004,7 +994,6 @@ class CodexHarness(ReviewHarness):
                 stderr,
                 prompt_chars=prompt_chars,
                 output_chars=len(message),
-                json_output=self._uses_json_output(cmd),
             )
             return HarnessResult(
                 harness=self.name,
@@ -1032,92 +1021,6 @@ class CodexHarness(ReviewHarness):
                 if match:
                     return match.group(1)
         return None
-
-    def _uses_json_output(self, cmd: Sequence[str]) -> bool:
-        return "--json" in cmd
-
-    def _extract_telemetry(
-        self,
-        raw_stdout: str,
-        stderr: str = "",
-        *,
-        prompt_chars: int = 0,
-        output_chars: int = 0,
-        json_output: bool = True,
-    ) -> StageTelemetry:
-        del stderr
-        if not json_output:
-            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
-        objs = _iter_json_objects(raw_stdout)
-        turn_count = 0
-        tool_calls = 0
-        saw_events = False
-        total_in = 0
-        total_cached = 0
-        total_out = 0
-        saw_in = False
-        saw_cached = False
-        saw_out = False
-        ttft_s: float | None = None
-
-        for obj in objs:
-            ev_type = obj.get("type")
-            if isinstance(ev_type, str) and ev_type in _CODEX_EVENT_TYPES:
-                saw_events = True
-            if ttft_s is None:
-                ttft_s = _extract_ttft_seconds(obj)
-            if ev_type == "turn.completed":
-                turn_count += 1
-                usage = obj.get("usage")
-                if isinstance(usage, Mapping):
-                    ui, uc, uo = _extract_usage_tokens(usage)
-                    if ui is not None:
-                        total_in += ui
-                        saw_in = True
-                    if uc is not None:
-                        total_cached += uc
-                        saw_cached = True
-                    if uo is not None:
-                        total_out += uo
-                        saw_out = True
-            elif ev_type == "item.completed":
-                item = obj.get("item")
-                item_type = item.get("type") if isinstance(item, Mapping) else None
-                if isinstance(item_type, str) and item_type in {
-                    "command_execution",
-                    "mcp_tool_call",
-                    "file_change",
-                    "web_search",
-                    "tool_call",
-                }:
-                    tool_calls += 1
-            elif ev_type == "result" or ("usage" in obj and ev_type is None):
-                usage = obj.get("usage")
-                if isinstance(usage, Mapping):
-                    saw_events = True
-                    ui, uc, uo = _extract_usage_tokens(usage)
-                    if ui is not None:
-                        total_in += ui
-                        saw_in = True
-                    if uc is not None:
-                        total_cached += uc
-                        saw_cached = True
-                    if uo is not None:
-                        total_out += uo
-                        saw_out = True
-
-        if not saw_events:
-            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
-        return StageTelemetry(
-            prompt_chars=prompt_chars,
-            output_chars=output_chars,
-            ttft_s=ttft_s,
-            turn_count=turn_count if turn_count > 0 else None,
-            tool_call_count=tool_calls,
-            input_tokens=total_in if saw_in else None,
-            cached_input_tokens=total_cached if saw_cached else None,
-            output_tokens=total_out if saw_out else None,
-        )
 
 
 class AgyHarness(ReviewHarness):
@@ -1249,6 +1152,12 @@ class AgyHarness(ReviewHarness):
                             break
         return resolved
 
+    def _uses_json_output(self, cmd: Sequence[str]) -> bool:
+        for idx, token in enumerate(cmd):
+            if token == "--output-format" and idx + 1 < len(cmd):
+                return cmd[idx + 1] in {"stream-json", "json"}
+        return False
+
     def _extract_telemetry(
         self,
         raw_stdout: str,
@@ -1258,7 +1167,9 @@ class AgyHarness(ReviewHarness):
         output_chars: int = 0,
         json_output: bool = True,
     ) -> StageTelemetry:
-        del stderr, json_output
+        del stderr
+        if not json_output:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
         objs = _iter_json_objects(raw_stdout)
         if not objs:
             return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)

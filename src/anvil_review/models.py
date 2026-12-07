@@ -70,7 +70,7 @@ def _opt_float_or_none(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
 
@@ -162,7 +162,10 @@ class StageArtifact:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StageArtifact:
         """Reconstruct a StageArtifact from serialized JSON data."""
-        raw_dur = float(data["duration_s"])
+        try:
+            raw_dur = float(data["duration_s"])
+        except OverflowError:
+            raw_dur = float("inf")
         duration_s = raw_dur if math.isfinite(raw_dur) and raw_dur >= 0.0 else 0.0
         return cls(
             stage=str(data["stage"]),

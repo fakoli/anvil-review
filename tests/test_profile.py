@@ -101,6 +101,23 @@ def test_stage_telemetry_and_legacy_round_backwards_compatibility() -> None:
     )
     assert nan_art.duration_s == 0.0
 
+    # Huge integer overflow in StageTelemetry / StageArtifact / eval receipt fails safe to None or ValueError (exit 2)
+    overflow_tel = StageTelemetry.from_dict({"ttft_s": 10**400, "sandbox_setup_s": 10**400})
+    assert overflow_tel is not None
+    assert overflow_tel.ttft_s is None
+    assert overflow_tel.sandbox_setup_s is None
+    overflow_art = StageArtifact.from_dict(
+        {
+            "stage": "explorer",
+            "harness": "claude",
+            "model": "m",
+            "exit_code": 0,
+            "duration_s": 10**400,
+            "report_relpath": "rounds/round-01/explorer.md",
+        }
+    )
+    assert overflow_art.duration_s == 0.0
+
     # Legacy round.json / case.json without telemetry or Stage 0/4 timing fields loads cleanly
     legacy_case = CaseRecord.from_dict(
         {
@@ -670,7 +687,8 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
     err_payload = json.loads(capsys.readouterr().err)
     assert err_payload["ok"] is False
 
-    # 5. Failed Stage 2 specialists (exit_code != 0, duration 0.0) do not skew stage_2_min_s / skew
+    # 5. Timed-out Stage 2 specialist (exit_code=124, duration_s=300.0) stays in stage_2_max_s / critical_path_s
+    #    while stage_2_min_s, barrier skew, and straggler summarize completed specialists only.
     degraded_dir = tmp_path / "case-degraded-skew"
     degraded_dir.mkdir()
     degraded_case = CaseRecord(
@@ -713,9 +731,9 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
                         stage="simplicity_scope",
                         harness="claude",
                         model="m",
-                        exit_code=1,
-                        duration_s=0.0,
-                        report_relpath="",
+                        exit_code=124,
+                        duration_s=300.0,
+                        report_relpath="rounds/round-01/simplicity_scope.md",
                     ),
                     "verifier_judge": StageArtifact(
                         stage="verifier_judge",
@@ -732,9 +750,27 @@ def test_profile_cache_rate_paired_and_eval_reconciliation_edge_cases(
     (degraded_dir / "case.json").write_text(json.dumps(degraded_case.to_dict()), encoding="utf-8")
     deg_prof = profile_case_dir(degraded_dir)
     assert deg_prof["waterfall"]["stage_2_min_s"] == 2.0
-    assert deg_prof["waterfall"]["stage_2_max_s"] == 5.0
+    assert deg_prof["waterfall"]["stage_2_max_s"] == 300.0
+    assert deg_prof["waterfall"]["critical_path_s"] == 303.0
     assert deg_prof["waterfall"]["stage_2_barrier_skew_s"] == 3.0
+    assert deg_prof["waterfall"]["stage_2_straggler"] == "contracts_hygiene"
     assert deg_prof["waterfall"]["stage_2_failed"] == ["simplicity_scope"]
+
+    # Huge integer latency_s in eval receipt fails closed with ValueError / exit 2 (not OverflowError traceback)
+    overflow_receipt = tmp_path / "overflow-receipt.json"
+    overflow_receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "cases": [{"case_id": "ov", "latency_s": 10**400}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="overflow"):
+        profile_eval_receipt(overflow_receipt)
+    assert main(["profile", "--eval-receipt", str(overflow_receipt), "--json"]) == 2
+    capsys.readouterr()
 
     # 6. Empty latency groups return None (not 0/0.0) and skipped cases are excluded from slowest_cases
     no_clean_receipt = tmp_path / "no-clean.json"
