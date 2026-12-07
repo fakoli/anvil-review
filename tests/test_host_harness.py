@@ -212,7 +212,7 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
     assert not sym_owned.is_symlink()
     assert not owned_target.exists()
 
-    # Foreign session.json marker with unrelated cache/ survives both initialize() and cleanup().
+    # Foreign session.json marker with unrelated cache/ is refused by both initialize() and cleanup().
     foreign_session = tmp_path / "foreign-session"
     (foreign_session / "cache").mkdir(parents=True)
     (foreign_session / "session.json").write_text(
@@ -226,6 +226,14 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
     )
     foreign_cache_file = foreign_session / "cache" / "other-tool.bin"
     foreign_cache_file.write_text("precious", encoding="utf-8")
+    with pytest.raises(HostProtocolError):
+        HostSession(
+            host_dir=foreign_session,
+            repo=repo,
+            out_dir=out_dir,
+            binding=_make_binding(repo, out_dir, "0" * 40, "1" * 40),
+        ).initialize()
+    assert foreign_cache_file.is_file()
     with pytest.raises(HostProtocolError, match="session.json"):
         cleanup_host_dir(foreign_session, repo=repo, out_dir=out_dir)
     assert foreign_cache_file.is_file()
@@ -466,9 +474,12 @@ def test_session_binding_mismatches_and_unsafe_stage_names(tmp_path: Path) -> No
         with pytest.raises(HostProtocolError, match=match):
             resumed.resolve_stage(system_prompt="s", user_prompt="u", **kwargs)
 
-    # Corrupted session.json fails closed.
+    # Corrupted and wrong-schema session.json fail closed with specific diagnostics.
+    (host_dir / "session.json").write_text(json.dumps({"schema_version": "9.9"}), encoding="utf-8")
+    with pytest.raises(HostProtocolError, match="Unsupported session.json schema_version"):
+        HostSession(host_dir=host_dir, repo=repo, out_dir=out_dir, binding=binding).initialize()
     (host_dir / "session.json").write_text("[]", encoding="utf-8")
-    with pytest.raises(HostProtocolError):
+    with pytest.raises(HostProtocolError, match="JSON object"):
         HostSession(host_dir=host_dir, repo=repo, out_dir=out_dir, binding=binding).initialize()
 
     # Unsafe stage names fail closed.
@@ -830,6 +841,7 @@ def test_cleanup_removes_host_dir_and_preserves_case_out_dir(tmp_path: Path) -> 
     assert sym_session.cleanup() is True
     assert not sym_link.is_symlink()
     assert not sym_target.exists()
+    assert sym_session.cleanup() is False
 
     # Terminal failure in initialize() through a symlink also removes empty skeleton dirs & unlinks link.
     sym_fail_target = tmp_path / "sym-fail-target"
