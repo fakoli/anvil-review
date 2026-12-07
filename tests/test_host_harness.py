@@ -201,6 +201,29 @@ def test_resolve_host_dir_guards_in_repo_and_enclosing_paths(tmp_path: Path) -> 
     assert not sym_owned.is_symlink()
     assert not owned_target.exists()
 
+    # Unmarked directory containing a populated cache/ subdir is refused both directly and via symlink.
+    unmarked_cache = tmp_path / "unmarked-cache"
+    (unmarked_cache / "cache").mkdir(parents=True)
+    unrelated_cache_file = unmarked_cache / "cache" / "tool.bin"
+    unrelated_cache_file.write_text("tool", encoding="utf-8")
+    with pytest.raises(HostProtocolError, match="session.json"):
+        cleanup_host_dir(unmarked_cache, repo=repo, out_dir=out_dir)
+    assert unrelated_cache_file.is_file()
+    sym_unmarked = tmp_path / "sym-unmarked"
+    sym_unmarked.symlink_to(unmarked_cache)
+    assert cleanup_host_dir(sym_unmarked, repo=repo, out_dir=out_dir) is True
+    assert not sym_unmarked.is_symlink()
+    assert unrelated_cache_file.is_file()
+
+    # Existing regular file passed as --host-dir is refused by resolve and cleanup.
+    regular_file = tmp_path / "host-file.txt"
+    regular_file.write_text("operator-data", encoding="utf-8")
+    with pytest.raises(HostProtocolError, match="directory"):
+        resolve_host_dir(repo=repo, out_dir=out_dir, host_dir=regular_file)
+    with pytest.raises(HostProtocolError, match="non-directory"):
+        cleanup_host_dir(regular_file, repo=repo, out_dir=out_dir)
+    assert regular_file.read_text(encoding="utf-8") == "operator-data"
+
     # Empty / whitespace / NUL paths are refused.
     for bad in ("", "   ", "bad\x00path"):
         with pytest.raises(HostProtocolError):
@@ -756,3 +779,20 @@ def test_cleanup_removes_host_dir_and_preserves_case_out_dir(tmp_path: Path) -> 
     assert not (failing_host / "session.json").exists()
     assert failing_session.cleanup() is True
     assert not failing_host.exists()
+
+    # HostSession initialized via a symlink cleans both the target artifacts and the symlink itself.
+    sym_target = tmp_path / "sym-session-target"
+    sym_target.mkdir()
+    sym_link = tmp_path / "sym-session-link"
+    sym_link.symlink_to(sym_target)
+    sym_session = HostSession(
+        host_dir=sym_link,
+        repo=repo,
+        out_dir=out_dir,
+        binding=binding,
+    )
+    sym_session.initialize()
+    assert (sym_target / "session.json").is_file()
+    assert sym_session.cleanup() is True
+    assert not sym_link.is_symlink()
+    assert not sym_target.exists()
