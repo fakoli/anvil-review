@@ -38,7 +38,7 @@ pytest -q
 
 ## Required Checks
 
-CI runs the test suite twice, once **without** and once **with** the optional `cryptography` dependency, on Python 3.12 and 3.13. Run both modes locally before opening a pull request:
+CI runs the test suite twice, once **without** and once **with** the optional `cryptography` dependency, on Python 3.12 and 3.13, then validates the committed benchmark receipt. Run the same checks locally before opening a pull request:
 
 ```bash
 # Core install: must pass without cryptography
@@ -49,7 +49,12 @@ PYTHONPATH=src uv run --no-project --with pytest --with 'cryptography>=42' pytes
 
 # CLI smoke test (required when you touch cli.py)
 PYTHONPATH=src python3 -m anvil_review --help
+
+# Deterministic re-check of the committed benchmark receipt (zero LLM calls)
+PYTHONPATH=src python3 -m anvil_review validate --manifest benchmarks/corpus.json --eval-receipt benchmarks/v1-ablation-receipt.json
 ```
+
+Always pass `--no-project` to `uv run` so it does not create a stray `.venv/` or `uv.lock` in this stdlib-only repository.
 
 New behavior needs tests. Tests are offline and deterministic: they must not call real model APIs, require network access, or depend on a specific installed harness CLI.
 
