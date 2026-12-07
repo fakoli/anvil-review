@@ -43,13 +43,13 @@ Branch on the process exit code:
 
 Pending stages returned in the same `awaiting_host` payload (such as parallel Stage 2 specialists) may run concurrently. For each pending stage:
 
-1. Read the work-order JSON (`tasks/<stage>.json`) to get `prompt_abs_path`, `prompt_lines`, `prompt_bytes`, `prompt_sha256`, `required_model`, `answer_abs_path`, and `answer_meta_abs_path`.
+1. Read the work-order JSON (`tasks/<stage>.json`) to get `prompt_abs_path`, `prompt_lines`, `prompt_bytes`, `prompt_sha256`, `required_model`, `effort`, `answer_abs_path`, and `answer_meta_abs_path`.
 2. Spawn a **fresh, non-forked**, read-only `anvil-reviewer` subagent (`.claude/agents/anvil-reviewer.md`) using `required_model`:
    - Never fork from the parent session or reuse a subagent across stages.
    - Pass ONLY the work-order prompt path and pagination bounds (`prompt_abs_path`, `prompt_lines`, `prompt_bytes`). Do NOT pass PR titles, PR descriptions, commit rationale, or parent-session hypotheses.
    - Instruct the subagent to read `prompt_abs_path` (`tasks/<stage>.md`) from line 1 to EOF using paginated `Read` calls so large diffs and trailing instructions/schemas are never truncated.
 3. Write the subagent's **exact, verbatim final output** to `answer_abs_path` (`answers/<stage>.md`). Never paraphrase, summarize, edit, or strip JSON/Markdown blocks.
-4. Write the attestation metadata JSON to `answer_meta_abs_path` (`answers/<stage>.json`) containing the exact `prompt_sha256` and `model` matching `required_model` from `tasks/<stage>.json` (plus any additional fields specified by the work order).
+4. Write the attestation metadata JSON to `answer_meta_abs_path` (`answers/<stage>.json`) containing the exact `prompt_sha256` and `model` matching `required_model` from `tasks/<stage>.json` (plus matching `"effort"` whenever `effort` is non-null).
 5. Re-run the **exact same** `anvil-review run ...` command unchanged (`--repo`, `--base`, `--head`, `--out`, `--host-dir`, `--harness`, `--model`, `--tier`) to advance through the remaining stage groups until exit `0`.
 
 ## 4. Prohibitions

@@ -186,7 +186,7 @@ Open `./anvil-case/case.html` in a browser. It contains:
 
 ## Project Status
 
-Anvil Review is at **`2.0.0`** (`schema_version = "1.0"`). The v2.0 latency optimizations (M1–M5), GitHub App service, and evaluation/validation suite are implemented and verified by the offline test suite, deterministic receipt validation, and incremental `anvil-review` dogfood reviews; full 21-PR live corpus re-benchmarking against the frozen Opus 5.5 baseline receipt remains an operator-run measurement gate. It is not yet published to PyPI.
+Anvil Review is at **`2.1.0`** (`schema_version = "1.0"`). The v2.0 latency optimizations (M1–M5), v2.1 host-delegated review protocol (`--harness host` on `run`, `--allow-host-delegated` in `validate`, and [`.agents/skills/anvil-review`](.agents/skills/anvil-review/SKILL.md)), GitHub App service, and evaluation/validation suite are implemented and verified by the offline test suite, deterministic receipt validation, and incremental `anvil-review` dogfood reviews; full 21-PR live corpus re-benchmarking against the frozen Opus 5.5 baseline receipt remains an operator-run measurement gate. It is not yet published to PyPI.
 
 ## Contributing
 

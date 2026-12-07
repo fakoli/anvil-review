@@ -24,7 +24,8 @@ All subcommands share one exit-code contract:
 | --- | --- |
 | `0` | Success. |
 | `1` | Execution or gate failure: a failed review round, a failed webhook check, an eval receipt with `status == "failed"`, a failed `compare --strict` gate, a failed `validate` check, or a runtime error (git, sandbox, harness, GitHub API). |
-| `2` | Invalid arguments or configuration, including a missing explicit model pin (see [Model pinning](configuration.md#model-and-effort-pinning)). |
+| `2` | Invalid arguments or configuration, including a missing explicit model pin (see [Model pinning](configuration.md#model-and-effort-pinning)) or a `HostProtocolError` / `--trust untrusted` / `openshell` guard failure. |
+| `3` | Host-delegated pause (`run` only): missing or stale host answers emitted `"status": "awaiting_host"` JSON with work-order paths before persisting `case.json`/`round.json` or running `--public-base-url` render. |
 
 Errors are printed to stderr as a redacted JSON envelope: `{"ok": false, "error": "..."}`.
 
@@ -56,15 +57,15 @@ Inspect available local CLI harnesses.
 
 Run adversarial review and render Case File.
 
-> Note: The `host` harness is reserved for `anvil-review run` and is not available in this release (exits `2`). On `run`, main-thread `SIGINT`/`SIGTERM` handlers forward cancellation for cooperative process-group or OpenShell teardown; the first `SIGINT` or `SIGTERM` restores its prior handler (so a second Ctrl-C unwinds via `KeyboardInterrupt` preserving `finally` cleanup, while a second `SIGTERM` with the default handler terminates immediately if OpenShell teardown hangs).
+> Note: The `host` harness is supported on `anvil-review run` only (for operator-trusted sessions; rejected with exit `2` on `serve`, `eval`, and `compare`, with `--trust untrusted`, with `--sandbox-backend openshell`, or with in-repo `--out`/`--host-dir`). On `run`, main-thread `SIGINT`/`SIGTERM` handlers forward cancellation for cooperative process-group or OpenShell teardown; the first `SIGINT` or `SIGTERM` restores its prior handler (so a second Ctrl-C unwinds via `KeyboardInterrupt` preserving `finally` cleanup, while a second `SIGTERM` with the default handler terminates immediately if OpenShell teardown hangs).
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--repo REPO` | *(required)* | Target git repository path. |
 | `--base BASE` | *(required)* | Base git ref/SHA to diff against. |
 | `--head HEAD` | `"HEAD"` | Head git ref/SHA or `WORKTREE`. |
-| `--out OUT` | *(required)* | Output Case File directory. |
-| `--harness HARNESS` | `"claude"` | Default CLI harness (`claude`, `codex`, `agy`, `pi`, `mock`). |
+| `--out OUT` | *(required)* | Output Case File directory (must be outside `--repo` when `host` is used). |
+| `--harness HARNESS` | `"claude"` | Default harness (`claude`, `codex`, `agy`, `pi`, `mock`, `host`). |
 | `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
@@ -90,6 +91,8 @@ Run adversarial review and render Case File.
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
 | `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
 | `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
+| `--host-dir HOST_DIR` | `None` | Work-order directory for `host`-delegated stages (default: `<out>/.host`; must be outside `--repo` and must not equal or enclose `--repo` or `--out`). |
+| `--trust {trusted,untrusted}` | `"trusted"` | Input trust classification (`untrusted` rejects `--harness host` with exit `2`). |
 | `--json` | `False` | Emit JSON summary. |
 
 ### `anvil-review render`
@@ -261,6 +264,7 @@ Zero-LLM deterministic validation. Pass one or more targets; exits `0` only when
 | `--allow-simulated` | `False` | Allow mock/simulated eval receipts. |
 | `--allow-non-independent` | `False` | Allow receipts recorded without independent judging. |
 | `--allow-degraded` | `False` | Allow degraded rounds in Case Files and comparisons. |
+| `--allow-host-delegated` | `False` | Allow host-delegated or mixed rounds in Case Files. |
 | `--require-winner` | `False` | Require a selected winner in a corpus comparison. |
 | `--skip-redaction-check` | `False` | Skip the secret-redaction scan on Case Files. |
 | `--out OUT` | `None` | Optional output validation report JSON path. |
