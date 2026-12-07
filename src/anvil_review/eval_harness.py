@@ -1460,19 +1460,21 @@ def _extract_case_latency_s(
                 if isinstance(stages, Mapping):
                     cg_raw = (stages.get("charter_gate") or {}).get("duration_s", 0.0)
                     exp_raw = (stages.get("explorer") or {}).get("duration_s", 0.0)
+                    prov_raw = (stages.get("evidence_provenance") or {}).get("duration_s", 0.0)
                     judge_raw = (stages.get("verifier_judge") or {}).get("duration_s", 0.0)
                     cg_s = float(cg_raw) if _is_finite_number(cg_raw) else 0.0
                     exp_s = float(exp_raw) if _is_finite_number(exp_raw) else 0.0
+                    prov_s = float(prov_raw) if _is_finite_number(prov_raw) else 0.0
                     judge_s = float(judge_raw) if _is_finite_number(judge_raw) else 0.0
                     spec_durs = [
                         float(art.get("duration_s", 0.0))
                         for name, art in stages.items()
-                        if name not in {"charter_gate", "explorer", "verifier_judge"}
+                        if name not in {"charter_gate", "explorer", "evidence_provenance", "verifier_judge"}
                         and isinstance(art, Mapping)
                         and _is_finite_number(art.get("duration_s", 0.0))
                     ]
                     spec_s = max(spec_durs) if spec_durs else 0.0
-                    stage_critical_s = cg_s + exp_s + spec_s + judge_s
+                    stage_critical_s = cg_s + exp_s + spec_s + prov_s + judge_s
             except (OSError, ValueError, TypeError):
                 stage_critical_s = 0.0
     return max(0.0, wall_elapsed_s, stage_critical_s)

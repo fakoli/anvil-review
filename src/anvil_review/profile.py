@@ -141,6 +141,11 @@ def profile_case_dir(
         else None
     )
     stage_1_s = round(rnd.stages["explorer"].duration_s, 3) if "explorer" in rnd.stages else None
+    stage_2_provenance_s = (
+        round(rnd.stages["evidence_provenance"].duration_s, 3)
+        if "evidence_provenance" in rnd.stages
+        else None
+    )
     stage_3_s = (
         round(rnd.stages["verifier_judge"].duration_s, 3)
         if "verifier_judge" in rnd.stages
@@ -154,7 +159,9 @@ def profile_case_dir(
         return False
 
     specialist_names = [
-        n for n in ordered_names if n not in {"charter_gate", "explorer", "verifier_judge"}
+        n
+        for n in ordered_names
+        if n not in {"charter_gate", "explorer", "evidence_provenance", "verifier_judge"}
     ]
     stage_2_durations = {n: round(rnd.stages[n].duration_s, 3) for n in specialist_names}
     completed_stage_2_durations = {
@@ -192,6 +199,7 @@ def profile_case_dir(
         + (stage_0_5_s or 0.0)
         + (stage_1_s or 0.0)
         + (stage_2_max_s or 0.0)
+        + (stage_2_provenance_s or 0.0)
         + (stage_3_s or 0.0)
         + (stage_4_total_s or 0.0),
         3,
@@ -263,6 +271,7 @@ def profile_case_dir(
             "stage_2_straggler": stage_2_straggler,
             "stage_2_barrier_skew_s": stage_2_barrier_skew_s,
             "stage_2_failed": stage_2_failed,
+            "stage_2_provenance_s": stage_2_provenance_s,
             "stage_3_s": stage_3_s,
             "verify_s": rnd.verify_s,
             "render_s": rnd.render_s,
@@ -645,10 +654,15 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
             if wf.get("stage_0_5_s") is not None
             else ""
         )
+        prov_part = (
+            f"stage_2_provenance={wf.get('stage_2_provenance_s')}s, "
+            if wf.get("stage_2_provenance_s") is not None
+            else ""
+        )
         lines.append(
             f"  Critical path: {wf.get('critical_path_s')}s "
             f"(stage_0={wf.get('stage_0_total_s')}s, {stage_0_5_part}stage_1={wf.get('stage_1_s')}s, "
-            f"stage_2_max={wf.get('stage_2_max_s')}s, stage_3={wf.get('stage_3_s')}s, "
+            f"stage_2_max={wf.get('stage_2_max_s')}s, {prov_part}stage_3={wf.get('stage_3_s')}s, "
             f"stage_4={wf.get('stage_4_total_s')}s)"
         )
         failed_stage_2 = wf.get("stage_2_failed") or []

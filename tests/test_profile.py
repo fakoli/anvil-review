@@ -982,6 +982,15 @@ def test_profile_excludes_charter_gate_from_stage_2_specialists_and_tracks_stage
                 report_relpath="rounds/round-01/contracts_hygiene.md",
                 telemetry=StageTelemetry(prompt_chars=600, output_chars=220),
             ),
+            "evidence_provenance": StageArtifact(
+                stage="evidence_provenance",
+                harness="claude",
+                model="claude-test",
+                duration_s=1.2,
+                exit_code=0,
+                report_relpath="rounds/round-01/evidence_provenance.md",
+                telemetry=StageTelemetry(prompt_chars=500, output_chars=150),
+            ),
             "verifier_judge": StageArtifact(
                 stage="verifier_judge",
                 harness="claude",
@@ -1020,13 +1029,16 @@ def test_profile_excludes_charter_gate_from_stage_2_specialists_and_tracks_stage
     assert wf["stage_2_min_s"] == 3.0
     assert wf["stage_2_straggler"] == "correctness_invariants"
     assert wf["stage_2_failed"] == []
-    # 1.0 (stage 0) + 1.5 (stage 0.5) + 2.0 (stage 1) + 4.0 (stage 2) + 2.5 (stage 3) + 0.2 (stage 4) = 11.2
-    assert wf["critical_path_s"] == 11.2
-    assert "stage_0_5=1.5s" in format_profile_text(prof)
+    assert wf["stage_2_provenance_s"] == 1.2
+    # 1.0 (stage 0) + 1.5 (stage 0.5) + 2.0 (stage 1) + 4.0 (stage 2) + 1.2 (prov) + 2.5 (stage 3) + 0.2 (stage 4) = 12.4
+    assert wf["critical_path_s"] == 12.4
+    prof_text = format_profile_text(prof)
+    assert "stage_0_5=1.5s" in prof_text
+    assert "stage_2_provenance=1.2s" in prof_text
 
-    # Also verify eval_harness fallback stage critical sum excludes charter_gate from specialist barrier
+    # Also verify eval_harness fallback stage critical sum excludes charter_gate and evidence_provenance from specialist barrier
     assert _extract_case_latency_s(
         {"round_number": 1},
         wall_elapsed_s=0.0,
         case_dir=case_dir,
-    ) == pytest.approx(10.0)
+    ) == pytest.approx(11.2)
