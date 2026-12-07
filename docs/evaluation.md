@@ -2,6 +2,8 @@
 
 `anvil-review eval` measures adversarial review precision, recall, F1, clean-control false-positive rate (FPR), latency (`p50`/`p95`), and LLM call overhead against a frozen PR corpus, and runs multi-profile stage-count ablations to select the simplest topology that clears v1 acceptance targets.
 
+> For head-to-head model bakeoffs and automated promotion gates built on top of `eval`, see [Model Comparison & Deterministic Validation Suite](model-comparison.md) and the [CLI & Python API Reference](api-reference.md).
+
 ---
 
 ## 1. v1 Acceptance Targets
