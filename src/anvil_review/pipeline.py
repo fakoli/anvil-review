@@ -1021,7 +1021,7 @@ def run_review_pipeline(
             context_pack_md = context_pack.to_markdown() or None
             notes.extend(context_pack.warnings)
         except Exception as exc:
-            notes.append(f"Stage 0 context pack failed; degraded to empty: {exc}")
+            notes.append(f"Stage 0 context pack failed; degraded to empty ({type(exc).__name__})")
         finally:
             context_pack_s = round(time.monotonic() - t_ctx, 3)
 

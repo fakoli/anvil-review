@@ -129,6 +129,7 @@ class ContextPack:
             or self.function_context_diff
             or self.caller_matches
             or self.sibling_tests
+            or self.skipped_large_files
         )
 
     def to_markdown(self) -> str:
@@ -752,8 +753,12 @@ def build_context_pack(
                 paths=skipped_large_files,
                 max_bytes=max_function_context_bytes,
             )
+        except subprocess.CalledProcessError as exc:
+            warnings.append(f"Function-context fallback failed (git exit {exc.returncode})")
+        except subprocess.TimeoutExpired:
+            warnings.append("Function-context fallback timed out")
         except Exception as exc:
-            warnings.append(f"Function-context fallback failed: {exc}")
+            warnings.append(f"Function-context fallback failed ({type(exc).__name__})")
 
     caller_matches, grep_bytes = _collect_caller_matches(
         repo_path,
@@ -844,6 +849,20 @@ def format_context_pack_markdown(pack: ContextPack) -> str:
         inner.append(
             f"### Function-Context Fallback Diff (`git diff -W`)\n"
             f"{fence}diff\n{safe_fn_diff.rstrip()}\n{fence}"
+        )
+    elif pack.skipped_large_files:
+        shown = ", ".join(
+            f"`{_sanitize_inline_path(p)}`" for p in pack.skipped_large_files[:20]
+        )
+        extra = (
+            f" (+{len(pack.skipped_large_files) - 20} more)"
+            if len(pack.skipped_large_files) > 20
+            else ""
+        )
+        inner.append(
+            f"### Large Modified Files Omitted From Stage 0 Context ({len(pack.skipped_large_files)})\n"
+            "These modified files exceeded snapshot and function-context byte caps; inspect them "
+            f"directly in the repository when needed: {shown}{extra}"
         )
 
     if pack.caller_matches:

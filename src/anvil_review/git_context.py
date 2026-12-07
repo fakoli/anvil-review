@@ -597,9 +597,7 @@ def is_safe_repo_relpath(path: str) -> bool:
         return False
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
         return False
-    parts = PurePosixPath(path).parts
-    if not parts:
-        return False
+    parts = path.split("/")
     return not any(part in {"", ".", ".."} or part.lower() == ".git" for part in parts)
 
 
@@ -624,11 +622,12 @@ def _format_byte_budget_manifest(
     )
     if _utf8_len(full_footer) <= max_bytes:
         return full_footer
-    compact = f"[diff budget manifest (max_bytes={max_bytes}): {len(omitted_files)} omitted]"
-    if _utf8_len(compact) <= max_bytes:
-        return compact
-    raw = compact.encode("utf-8")[:max_bytes]
-    return raw.decode("utf-8", errors="ignore")
+    compact_parts: list[str] = []
+    if truncated_files:
+        compact_parts.append(f"{len(truncated_files)} truncated")
+    if omitted_only:
+        compact_parts.append(f"{len(omitted_only)} omitted")
+    return f"[diff budget manifest (max_bytes={max_bytes}): {', '.join(compact_parts)}]"
 
 
 @dataclass(slots=True)
@@ -727,6 +726,41 @@ def _budget_diff_bytes(
     return "", omitted_files, truncated_files
 
 
+def _resolve_rename_old_paths(
+    repo_path: Path,
+    diff_args: Sequence[str],
+    target_paths: set[str],
+) -> set[str]:
+    """Return old paths for renamed/copied files whose destination is in ``target_paths``."""
+    proc = _git_run(
+        repo_path,
+        ["diff", "--name-status", "-M", "-z", "--end-of-options", *diff_args, "--"],
+        timeout_s=_DEFAULT_GIT_TIMEOUT_S,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return set()
+    tokens = proc.stdout.split("\0")
+    old_paths: set[str] = set()
+    i = 0
+    n = len(tokens)
+    while i < n:
+        status = tokens[i]
+        i += 1
+        if not status:
+            continue
+        if status[0] in {"R", "C"}:
+            if i + 1 < n:
+                old_p, new_p = tokens[i], tokens[i + 1]
+                i += 2
+                if new_p in target_paths and is_safe_repo_relpath(old_p):
+                    old_paths.add(old_p)
+            else:
+                break
+        elif i < n:
+            i += 1
+    return old_paths
+
+
 def collect_function_context_diff(
     repo: str | Path,
     base_ref: str,
@@ -741,7 +775,7 @@ def collect_function_context_diff(
     _validate_git_ref(base_ref, allow_worktree=False)
     _validate_git_ref(head_ref, allow_worktree=True)
 
-    pathspecs: list[str] | None = None
+    valid_path_set: set[str] | None = None
     if paths is not None:
         valid_paths = sorted(
             {p for p in paths if is_safe_repo_relpath(p)},
@@ -749,7 +783,7 @@ def collect_function_context_diff(
         )
         if not valid_paths:
             return ""
-        pathspecs = valid_paths
+        valid_path_set = set(valid_paths)
 
     repo_path = Path(repo).resolve()
     base_sha = resolve_ref(repo_path, base_ref, timeout_s=_DEFAULT_GIT_TIMEOUT_S)
@@ -764,6 +798,14 @@ def collect_function_context_diff(
             repo_path, base_sha, head_sha, timeout_s=_DEFAULT_GIT_TIMEOUT_S
         )
         diff_args = [f"{merge_base_sha}..{head_sha}"]
+
+    pathspecs: list[str] | None = None
+    if valid_path_set is not None:
+        extra_old_paths = _resolve_rename_old_paths(repo_path, diff_args, valid_path_set)
+        pathspecs = sorted(
+            {*valid_path_set, *extra_old_paths},
+            key=lambda p: (is_generated_or_lockfile(p), _is_doc_path(p), p),
+        )
 
     cmd = [
         "--literal-pathspecs",
@@ -786,6 +828,8 @@ def collect_function_context_diff(
     if not raw_diff.strip():
         return ""
     parsed = parse_unified_diff(raw_diff)
+    if valid_path_set is not None:
+        parsed = [fd for fd in parsed if fd.path in valid_path_set]
     budgeted, _, _ = _budget_diff_bytes(
         parsed, max_bytes=max_bytes, deprioritize_docs=True
     )

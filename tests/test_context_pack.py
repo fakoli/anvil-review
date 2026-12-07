@@ -25,6 +25,7 @@ from anvil_review.context_pack import (
 )
 from anvil_review.git_context import (
     DiffContext,
+    _format_byte_budget_manifest,
     collect_diff_context,
     collect_function_context_diff,
     is_safe_repo_relpath,
@@ -456,10 +457,64 @@ def test_context_pack_worktree_symlink_traversal_binary_and_non_git(
     assert collect_function_context_diff(
         repo, mb_base, "HEAD", paths=["box.md", "zcode.py"], max_bytes=30
     ) == ""
+    # Empty -W diff still surfaces skipped_large_files notice in ContextPack Markdown
+    mb_ctx = collect_diff_context(repo, mb_base, "HEAD")
+    mb_skipped_pack = build_context_pack(
+        repo, mb_ctx, max_file_bytes=1, max_function_context_bytes=30
+    )
+    assert mb_skipped_pack.function_context_diff == ""
+    assert mb_skipped_pack.skipped_large_files
+    assert mb_skipped_pack.is_empty() is False
+    mb_skipped_md = mb_skipped_pack.to_markdown()
+    assert "### Large Modified Files Omitted From Stage 0 Context" in mb_skipped_md
+    assert "zcode.py" in mb_skipped_md
+    # Compact manifest counts truncated and omitted-only files separately
+    compact_manifest = _format_byte_budget_manifest(
+        48,
+        truncated_files=["a.py"],
+        omitted_files=["a.py", "b.py"],
+    )
+    assert compact_manifest == "[diff budget manifest (max_bytes=48): 1 truncated, 1 omitted]"
 
     assert is_safe_repo_relpath(":(glob)*") is False
     assert is_safe_repo_relpath("dir/") is False
+    assert is_safe_repo_relpath("a/./b") is False
+    assert is_safe_repo_relpath("a//b") is False
     assert is_safe_repo_relpath("app/users/[id]/page.tsx") is True
+
+    # Renamed large file retains -M rename detection under -W without pulling unrelated files
+    old_lines = [f"def bulk_item_{i}():\n    return {i}\n" for i in range(140)]
+    old_lines[50] = (
+        "def bulk_item_50():\n"
+        "    step_one = 1\n"
+        "    step_two = 2\n"
+        "    return 0\n"
+    )
+    (repo / "old_large.py").write_text("".join(old_lines), encoding="utf-8")
+    (repo / "unrelated_other.py").write_text("def other_fn():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "old_large.py", "unrelated_other.py")
+    _git(repo, "commit", "-m", "rename large base")
+    ren_base = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "old_large.py").unlink()
+    old_lines[50] = (
+        "def bulk_item_50():\n"
+        "    step_one = 1\n"
+        "    step_two = 2\n"
+        "    return 777\n"
+    )
+    (repo / "renamed_large.py").write_text("".join(old_lines), encoding="utf-8")
+    (repo / "unrelated_other.py").write_text("def other_fn():\n    return 42\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "rename and modify large")
+    ren_ctx = collect_diff_context(repo, ren_base, "HEAD")
+    ren_pack = build_context_pack(repo, ren_ctx, active_files=["renamed_large.py"])
+    assert "renamed_large.py" in ren_pack.skipped_large_files
+    assert "rename from old_large.py" in ren_pack.function_context_diff
+    assert "rename to renamed_large.py" in ren_pack.function_context_diff
+    assert "step_one = 1" in ren_pack.function_context_diff
+    assert "other_fn" not in ren_pack.function_context_diff
+    assert "bulk_item_0" not in ren_pack.function_context_diff
 
     # Function context diff works safely with invalid paths filtered & utf8 cap respected
     fn_empty = collect_function_context_diff(repo, base_sha, "WORKTREE", paths=["../outside.py"])
@@ -584,3 +639,40 @@ def test_context_pack_degrades_gracefully_on_parser_and_runtime_failures(
     assert res["status"] == "completed"
     assert res["timings"]["context_pack_s"] is not None
     assert any("Stage 0 context pack failed" in n for n in res["notes"])
+
+    # CalledProcessError in -W fallback or Stage 0 must NOT leak repo path into warnings/notes
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        "anvil_review.context_pack.collect_function_context_diff",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(128, ["git", "-C", str(repo), "diff"])
+        ),
+    )
+    (repo / "big_err.py").write_text(
+        "\n".join(f"x_{i} = {i}" for i in range(260)) + "\n", encoding="utf-8"
+    )
+    _git(repo, "add", "big_err.py")
+    _git(repo, "commit", "-m", "add big_err")
+    err_base = _git(repo, "rev-parse", "HEAD~1")
+    err_ctx = collect_diff_context(repo, err_base, "HEAD")
+    err_pack = build_context_pack(repo, err_ctx)
+    assert any("git exit 128" in w for w in err_pack.warnings)
+    assert all(str(repo) not in w for w in err_pack.warnings)
+
+    monkeypatch.setattr(
+        "anvil_review.pipeline.build_context_pack",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(128, ["git", "-C", str(repo), "diff"])
+        ),
+    )
+    err_res = run_review_pipeline(
+        repo=repo,
+        base_ref=err_base,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-stage0-cpe",
+        harness_name="mock",
+        tier="light",
+        harness_instances={"mock": MockHarness(responder=_ok_responder)},
+    )
+    assert err_res["status"] == "completed"
+    assert all(str(repo) not in n for n in err_res["notes"])

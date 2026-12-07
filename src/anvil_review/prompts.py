@@ -373,12 +373,14 @@ def _format_diff_budget_notice(diff_ctx: DiffContext) -> str:
         "repository rather than guessing omitted hunks:",
     ]
     if diff_ctx.truncated_files:
+        safe_truncated = ", ".join(_sanitize_policy_inline(p) for p in diff_ctx.truncated_files)
         lines.append(
-            f"- Truncated files (partial hunks shown): {', '.join(diff_ctx.truncated_files)}"
+            f"- Truncated files (partial hunks shown): {safe_truncated}"
         )
     if omitted_only:
+        safe_omitted = ", ".join(_sanitize_policy_inline(p) for p in omitted_only)
         lines.append(
-            f"- Omitted files (excluded from diff text): {', '.join(omitted_only)}"
+            f"- Omitted files (excluded from diff text): {safe_omitted}"
         )
     return "\n".join(lines) + "\n"
 
@@ -518,13 +520,18 @@ def build_blind_shared_prefix(
     context_section = _format_context_pack_section(context_pack)
     stat_text = diff_ctx.diff_stat or "(empty)"
     stat_fence = markdown_code_fence(stat_text)
+    safe_base_ref = _sanitize_policy_inline(diff_ctx.base_ref)
+    safe_base_sha = _sanitize_policy_inline(diff_ctx.base_sha)
+    safe_head_ref = _sanitize_policy_inline(diff_ctx.head_ref)
+    safe_head_sha = _sanitize_policy_inline(diff_ctx.head_sha)
+    safe_changed = ", ".join(_sanitize_policy_inline(p) for p in diff_ctx.changed_files) or "(none)"
     blind_header = (
         f"# Review Target (Blind Diff Context)\n"
         f"- Round: {round_number}\n"
-        f"- Base: `{diff_ctx.base_ref}` ({diff_ctx.base_sha})\n"
-        f"- Head: `{diff_ctx.head_ref}` ({diff_ctx.head_sha})\n"
+        f"- Base: `{safe_base_ref}` ({safe_base_sha})\n"
+        f"- Head: `{safe_head_ref}` ({safe_head_sha})\n"
         f"- Changed files ({len(diff_ctx.changed_files)}): "
-        f"{', '.join(diff_ctx.changed_files) or '(none)'}\n\n"
+        f"{safe_changed}\n\n"
         f"## Diff Stat\n{stat_fence}\n{stat_text}\n{stat_fence}\n"
     )
     parts = [blind_header]
@@ -577,14 +584,20 @@ def build_stage_prompt(
         commit_fence = markdown_code_fence(commit_text)
         stat_text = diff_ctx.diff_stat or "(empty)"
         stat_fence = markdown_code_fence(stat_text)
+        safe_title = _sanitize_policy_inline(title) if title else "(untitled change)"
+        safe_base_ref = _sanitize_policy_inline(diff_ctx.base_ref)
+        safe_base_sha = _sanitize_policy_inline(diff_ctx.base_sha)
+        safe_head_ref = _sanitize_policy_inline(diff_ctx.head_ref)
+        safe_head_sha = _sanitize_policy_inline(diff_ctx.head_sha)
+        safe_changed = ", ".join(_sanitize_policy_inline(p) for p in diff_ctx.changed_files) or "(none)"
         header = (
             f"# Review Target\n"
-            f"- Title: {title or '(untitled change)'}\n"
+            f"- Title: {safe_title}\n"
             f"- Round: {round_number}\n"
-            f"- Base: `{diff_ctx.base_ref}` ({diff_ctx.base_sha})\n"
-            f"- Head: `{diff_ctx.head_ref}` ({diff_ctx.head_sha})\n"
+            f"- Base: `{safe_base_ref}` ({safe_base_sha})\n"
+            f"- Head: `{safe_head_ref}` ({safe_head_sha})\n"
             f"- Changed files ({len(diff_ctx.changed_files)}): "
-            f"{', '.join(diff_ctx.changed_files) or '(none)'}\n\n"
+            f"{safe_changed}\n\n"
             f"## Commits\n{commit_fence}\n{commit_text}\n{commit_fence}\n\n"
             f"## Diff Stat\n{stat_fence}\n{stat_text}\n{stat_fence}\n"
         )
