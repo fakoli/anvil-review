@@ -1569,22 +1569,30 @@ def _ranges_overlap(a: Finding, b: Finding) -> bool:
     return a.line_start <= b.line_end and b.line_start <= a.line_end
 
 
-def _are_duplicates(a: Finding, b: Finding) -> bool:
+def _are_duplicates(
+    a: Finding,
+    b: Finding,
+    *,
+    match_category_overlap: bool = True,
+) -> bool:
     if a.path != b.path or a.side != b.side:
         return False
     if a.fingerprint == b.fingerprint:
         return True
     if not _ranges_overlap(a, b):
         return False
-    norm_cat_a = _WS_RE.sub(" ", a.category.strip().lower())
-    norm_cat_b = _WS_RE.sub(" ", b.category.strip().lower())
-    if norm_cat_a == norm_cat_b:
-        return True
+    if match_category_overlap:
+        norm_cat_a = _WS_RE.sub(" ", a.category.strip().lower())
+        norm_cat_b = _WS_RE.sub(" ", b.category.strip().lower())
+        if norm_cat_a == norm_cat_b:
+            return True
     return _normalize_anchor_text(a.title) == _normalize_anchor_text(b.title)
 
 
 def _deduplicate_findings(
     findings: list[Finding],
+    *,
+    match_category_overlap: bool = True,
 ) -> tuple[list[Finding], list[DroppedFinding]]:
     if len(findings) <= 1:
         return list(findings), []
@@ -1605,7 +1613,11 @@ def _deduplicate_findings(
         for orig_idx, candidate in bucket:
             matched_winner: Finding | None = None
             for _, existing in bucket_kept:
-                if _are_duplicates(existing, candidate):
+                if _are_duplicates(
+                    existing,
+                    candidate,
+                    match_category_overlap=match_category_overlap,
+                ):
                     matched_winner = existing
                     break
             if matched_winner is None:
@@ -1962,28 +1974,17 @@ def verify_judge_verdict(
         active_findings, max_inline_comments=max_inline
     )
 
-    blockers = sum(1 for f in active_findings if f.severity == "blocker")
-    should_fix = sum(1 for f in active_findings if f.severity == "should_fix")
-    subtract = sum(1 for f in active_findings if f.severity == "subtract")
-    nits = sum(1 for f in active_findings if f.severity == "nit")
     dropped_judge_count = len(parsed_verdict.dropped_findings)
-
-    counts = {
-        "blockers": blockers,
-        "should_fix": should_fix,
-        "subtract": subtract,
-        "nits": nits,
-        "verified": len(active_findings),
-        "new": sum(1 for f in active_findings if f.status == "new"),
-        "persisting": sum(1 for f in active_findings if f.status == "persisting"),
-        "suppressed": len(suppressed_findings),
-        "resolved": len(resolved_findings),
-        "dropped_deterministic": len(dropped_deterministic),
-        "dropped_judge": dropped_judge_count,
-        "dropped": len(dropped_deterministic) + dropped_judge_count,
-        "inline_eligible": sum(1 for f in active_findings if f.inline_eligible),
-        "inline_selected": len(inline_findings),
-    }
+    counts = _compute_report_counts(
+        verified_findings=active_findings,
+        suppressed_findings=suppressed_findings,
+        resolved_findings=resolved_findings,
+        dropped_deterministic=dropped_deterministic,
+        dropped_judge_count=dropped_judge_count,
+        inline_findings=inline_findings,
+    )
+    blockers = counts["blockers"]
+    should_fix = counts["should_fix"]
 
     recommendation = parsed_verdict.recommendation
     if blockers > 0 and recommendation != "Changes Requested":
@@ -2040,6 +2041,34 @@ class ProvenanceVerdict:
     parse_errors: list[str] = field(default_factory=list)
 
 
+def _compute_report_counts(
+    *,
+    verified_findings: Sequence[Finding],
+    suppressed_findings: Sequence[Finding],
+    resolved_findings: Sequence[Finding],
+    dropped_deterministic: Sequence[DroppedFinding],
+    dropped_judge_count: int,
+    inline_findings: Sequence[Finding],
+) -> dict[str, int]:
+    """Build the standardized 14-key verification counts summary dictionary."""
+    return {
+        "blockers": sum(1 for f in verified_findings if f.severity == "blocker"),
+        "should_fix": sum(1 for f in verified_findings if f.severity == "should_fix"),
+        "subtract": sum(1 for f in verified_findings if f.severity == "subtract"),
+        "nits": sum(1 for f in verified_findings if f.severity == "nit"),
+        "verified": len(verified_findings),
+        "new": sum(1 for f in verified_findings if f.status == "new"),
+        "persisting": sum(1 for f in verified_findings if f.status == "persisting"),
+        "suppressed": len(suppressed_findings),
+        "resolved": len(resolved_findings),
+        "dropped_deterministic": len(dropped_deterministic),
+        "dropped_judge": dropped_judge_count,
+        "dropped": len(dropped_deterministic) + dropped_judge_count,
+        "inline_eligible": sum(1 for f in verified_findings if f.inline_eligible),
+        "inline_selected": len(inline_findings),
+    }
+
+
 @dataclass(slots=True)
 class VerifiedProvenance:
     """Deterministically grounded provenance findings ready for non-waiving append."""
@@ -2047,6 +2076,7 @@ class VerifiedProvenance:
     summary_markdown: str = ""
     active_findings: list[Finding] = field(default_factory=list)
     suppressed_findings: list[Finding] = field(default_factory=list)
+    resolved_findings: list[Finding] = field(default_factory=list)
     dropped_deterministic: list[DroppedFinding] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -2183,7 +2213,10 @@ def verify_provenance_findings(
         finding.fingerprint = compute_finding_fingerprint(finding)
         valid_findings.append(finding)
 
-    deduped_findings, duplicate_drops = _deduplicate_findings(valid_findings)
+    deduped_findings, duplicate_drops = _deduplicate_findings(
+        valid_findings,
+        match_category_overlap=False,
+    )
     dropped_deterministic.extend(duplicate_drops)
 
     suppressions = repo_policy.suppressions if repo_policy is not None else []
@@ -2191,19 +2224,38 @@ def verify_provenance_findings(
         deduped_findings, suppressions
     )
 
+    prior_active_items: list[Finding] = []
     prior_active_fps: set[str] = set()
     for item in prior_findings or ():
         pf = _coerce_finding(item)
         if pf is not None and pf.status in {"new", "persisting"}:
-            prior_active_fps.add(pf.fingerprint)
+            prior_active_items.append(pf)
+            if pf.fingerprint:
+                prior_active_fps.add(pf.fingerprint)
 
     for finding in active_findings:
         finding.status = "persisting" if finding.fingerprint in prior_active_fps else "new"
+
+    current_or_suppressed_fps = {
+        f.fingerprint for f in active_findings if f.fingerprint
+    } | {f.fingerprint for f in suppressed_findings if f.fingerprint}
+    resolved_findings: list[Finding] = []
+    seen_resolved_fps: set[str] = set()
+    for pf in prior_active_items:
+        if pf.fingerprint in current_or_suppressed_fps or pf.fingerprint in seen_resolved_fps:
+            continue
+        if pf.fingerprint:
+            seen_resolved_fps.add(pf.fingerprint)
+        resolved = _copy_finding(pf)
+        resolved.status = "resolved"
+        resolved.inline_selected = False
+        resolved_findings.append(resolved)
 
     return VerifiedProvenance(
         summary_markdown=parsed.summary_markdown,
         active_findings=active_findings,
         suppressed_findings=suppressed_findings,
+        resolved_findings=resolved_findings,
         dropped_deterministic=dropped_deterministic,
         notes=notes,
     )
@@ -2228,11 +2280,6 @@ def append_verified_provenance(
     added_active: list[Finding] = []
     for finding in provenance.active_findings:
         copied = _copy_finding(finding)
-        norm_cat = copied.category.strip().lower()
-        copied.category = norm_cat if norm_cat in PROVENANCE_CATEGORIES else "evidence"
-        copied.source_stages = [PROVENANCE_STAGE_NAME]
-        if copied.status == "resolved":
-            copied.status = "new"
         if copied.fingerprint and copied.fingerprint in existing_fps:
             report.dropped_deterministic.append(
                 _make_dropped_from_finding(copied, reason="duplicate")
@@ -2245,7 +2292,6 @@ def append_verified_provenance(
 
     for sup in provenance.suppressed_findings:
         copied_sup = _copy_finding(sup)
-        copied_sup.source_stages = [PROVENANCE_STAGE_NAME]
         copied_sup.status = "suppressed"
         copied_sup.inline_selected = False
         if copied_sup.fingerprint and copied_sup.fingerprint in existing_suppressed_fps:
@@ -2253,6 +2299,19 @@ def append_verified_provenance(
         if copied_sup.fingerprint:
             existing_suppressed_fps.add(copied_sup.fingerprint)
         report.suppressed_findings.append(copied_sup)
+
+    existing_resolved_fps = {
+        f.fingerprint for f in report.resolved_findings if f.fingerprint
+    }
+    for res in provenance.resolved_findings:
+        copied_res = _copy_finding(res)
+        copied_res.status = "resolved"
+        copied_res.inline_selected = False
+        if copied_res.fingerprint and copied_res.fingerprint in existing_resolved_fps:
+            continue
+        if copied_res.fingerprint:
+            existing_resolved_fps.add(copied_res.fingerprint)
+        report.resolved_findings.append(copied_res)
 
     report.dropped_deterministic.extend(
         DroppedFinding.from_dict(d.to_dict()) for d in provenance.dropped_deterministic
@@ -2286,26 +2345,14 @@ def append_verified_provenance(
 
     report.verified_findings.extend(added_active)
 
-    blockers = sum(1 for f in report.verified_findings if f.severity == "blocker")
-    should_fix = sum(1 for f in report.verified_findings if f.severity == "should_fix")
-    subtract = sum(1 for f in report.verified_findings if f.severity == "subtract")
-    nits = sum(1 for f in report.verified_findings if f.severity == "nit")
-    report.counts = {
-        "blockers": blockers,
-        "should_fix": should_fix,
-        "subtract": subtract,
-        "nits": nits,
-        "verified": len(report.verified_findings),
-        "new": sum(1 for f in report.verified_findings if f.status == "new"),
-        "persisting": sum(1 for f in report.verified_findings if f.status == "persisting"),
-        "suppressed": len(report.suppressed_findings),
-        "resolved": len(report.resolved_findings),
-        "dropped_deterministic": len(report.dropped_deterministic),
-        "dropped_judge": report.dropped_judge_count,
-        "dropped": len(report.dropped_deterministic) + report.dropped_judge_count,
-        "inline_eligible": sum(1 for f in report.verified_findings if f.inline_eligible),
-        "inline_selected": len(report.inline_findings),
-    }
+    report.counts = _compute_report_counts(
+        verified_findings=report.verified_findings,
+        suppressed_findings=report.suppressed_findings,
+        resolved_findings=report.resolved_findings,
+        dropped_deterministic=report.dropped_deterministic,
+        dropped_judge_count=report.dropped_judge_count,
+        inline_findings=report.inline_findings,
+    )
 
     prov_blockers = sum(1 for f in added_active if f.severity == "blocker")
     prov_should_fix = sum(1 for f in added_active if f.severity == "should_fix")

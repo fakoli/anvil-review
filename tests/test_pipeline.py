@@ -4348,6 +4348,150 @@ def test_evidence_provenance_host_harness_pause_and_resume(tmp_path: Path) -> No
     assert p4["summary"]["should_fix"] == 1
 
 
+def test_evidence_provenance_dedup_resolution_suppressed_isolation_and_fail_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text=(
+            "[[suppressions]]\n"
+            'title_pattern = "^SUPPRESS_ME:"\n'
+            'reason = "Known provenance suppression"\n'
+        ),
+    )
+
+    # Round 1: two distinct overlapping 'evidence' claims + one suppressed provenance claim
+    suppressed_canary = "SUPPRESS_ME: PR_BODY_CANARY_LEAK_GUARD"
+    calls_r1: list[dict[str, Any]] = []
+
+    def respond_r1(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Stage 2 Provenance" in sys_prompt:
+            return _make_provenance_payload(
+                findings=[
+                    _provenance_finding_dict(
+                        finding_id="EP1",
+                        category="evidence",
+                        title="Stale commit SHA claimed",
+                    ),
+                    _provenance_finding_dict(
+                        finding_id="EP2",
+                        category="evidence",
+                        title="Missing benchmark artifact note",
+                    ),
+                    _provenance_finding_dict(
+                        finding_id="EP3",
+                        category="governance",
+                        title=suppressed_canary,
+                    ),
+                ]
+            )
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve", findings=[])
+        return "No issues."
+
+    case_dir = tmp_path / "case-prov-j1-j6"
+    r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        pr_body="CANARY_BODY",
+        run_evidence_provenance=True,
+        harness_instances={"claude": _RecordingHarness("claude", respond_r1, calls_r1)},
+    )
+    assert r1["status"] == "completed"
+    # Distinct overlapping 'evidence' findings must NOT collapse into one (J2).
+    assert r1["verification_report"]["counts"]["verified"] == 2
+    assert r1["verification_report"]["counts"]["suppressed"] == 1
+
+    # Round 2: new commit, provenance findings resolve; suppressed & resolved never reach blind prompts (J1, J3).
+    (repo / "src" / "auth" / "login.py").write_text(
+        "def login(u):\n    return bool(u and u.strip())\n# r2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "src/auth/login.py")
+    _git(repo, "commit", "-m", "round2")
+    calls_r2: list[dict[str, Any]] = []
+
+    def respond_r2(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Stage 2 Provenance" in sys_prompt:
+            return _make_provenance_payload(findings=[])
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve", findings=[])
+        return "No issues."
+
+    r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=case_dir,
+        harness_name="claude",
+        model="claude-test-model",
+        tier="deep",
+        pr_body="CANARY_BODY_R2",
+        run_evidence_provenance=True,
+        harness_instances={"claude": _RecordingHarness("claude", respond_r2, calls_r2)},
+    )
+    assert r2["status"] == "completed"
+    assert r2["verification_report"]["counts"]["resolved"] == 2
+    blind_r2 = [c for c in calls_r2 if "Stage 2 Provenance" not in c["system_prompt"]]
+    for call in blind_r2:
+        assert suppressed_canary not in call["user_prompt"]
+        assert "Stale commit SHA claimed" not in call["user_prompt"]
+        assert "Missing benchmark artifact note" not in call["user_prompt"]
+
+    # Fail-open when verify_provenance_findings raises RuntimeError (J6).
+    def _boom_verify_prov(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("git ls-tree crashed")
+
+    monkeypatch.setattr("anvil_review.pipeline.verify_provenance_findings", _boom_verify_prov)
+    r_err = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-prov-runtime-err",
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        pr_body="CANARY_ERR",
+        run_evidence_provenance=True,
+        harness_instances={"claude": _RecordingHarness("claude", respond_r1, [])},
+    )
+    assert r_err["status"] == "completed"
+    assert any("deterministic verification failed" in n for n in r_err["notes"])
+
+    # Restore and test judge failure adds unmerged provenance note (J4).
+    monkeypatch.undo()
+
+    def respond_bad_judge(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Stage 2 Provenance" in sys_prompt:
+            return _make_provenance_payload(
+                findings=[_provenance_finding_dict(finding_id="EP_UNMERGED")]
+            )
+        if "Verification Judge" in sys_prompt:
+            return "not-json"
+        return "No issues."
+
+    r_jfail = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-prov-jfail",
+        harness_name="claude",
+        model="claude-test-model",
+        tier="light",
+        pr_body="CANARY_JFAIL",
+        run_evidence_provenance=True,
+        harness_instances={"claude": _RecordingHarness("claude", respond_bad_judge, [])},
+    )
+    assert r_jfail["status"] == "failed"
+    assert any("evidence_provenance findings were not merged" in n for n in r_jfail["notes"])
+
+
 
 
 

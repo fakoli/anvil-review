@@ -1970,6 +1970,12 @@ def run_review_pipeline(
     prior_code_round_findings, _ = _partition_prior_findings_by_provenance(
         prior_round_ctx.prior_findings
     )
+    prior_code_resolved, _ = _partition_prior_findings_by_provenance(
+        prior_round_ctx.prior_resolved
+    )
+    prior_code_suppressed, _ = _partition_prior_findings_by_provenance(
+        prior_round_ctx.prior_suppressed
+    )
 
     # Stage 0: Git merge-base diff context, trusted-base policy, and tier routing.
     t_diff = time.monotonic()
@@ -2313,8 +2319,8 @@ def run_review_pipeline(
                 pr_body=pr_body,
                 prior_head_sha=effective_prior_head,
                 prior_findings=prior_code_round_findings or (),
-                prior_resolved=prior_round_ctx.prior_resolved,
-                prior_suppressed=prior_round_ctx.prior_suppressed,
+                prior_resolved=prior_code_resolved or (),
+                prior_suppressed=prior_code_suppressed or (),
                 prior_dropped=(
                     prior_round_ctx.prior_dropped if stage == "verifier_judge" else None
                 ),
@@ -2839,13 +2845,6 @@ def run_review_pipeline(
                         else:
                             try:
                                 parsed_prov = parse_evidence_provenance_output(prov_raw)
-                                verified_provenance = verify_provenance_findings(
-                                    parsed_prov,
-                                    repo=repo_path,
-                                    diff_ctx=diff_ctx,
-                                    repo_policy=repo_policy,
-                                    prior_findings=prior_provenance_findings,
-                                )
                             except (ValueError, TypeError) as exc:
                                 verified_provenance = None
                                 fail_body = (
@@ -2859,8 +2858,35 @@ def run_review_pipeline(
                                     "failing open without dropping code findings."
                                 )
                             else:
-                                prov_md = _format_evidence_provenance_markdown(verified_provenance)
-                                _record_or_defer_stage("evidence_provenance", prov_art, prov_md)
+                                try:
+                                    verified_provenance = verify_provenance_findings(
+                                        parsed_prov,
+                                        repo=repo_path,
+                                        diff_ctx=diff_ctx,
+                                        repo_policy=repo_policy,
+                                        prior_findings=prior_provenance_findings,
+                                    )
+                                except (
+                                    ValueError,
+                                    TypeError,
+                                    RuntimeError,
+                                    OSError,
+                                    subprocess.SubprocessError,
+                                ) as exc:
+                                    verified_provenance = None
+                                    fail_body = (
+                                        f"> Stage 2 evidence_provenance deterministic verification failed ({exc}); "
+                                        "failing open without dropping code findings.\n\n"
+                                        f"```\n{prov_raw}\n```\n"
+                                    )
+                                    _record_or_defer_stage("evidence_provenance", prov_art, fail_body)
+                                    notes.append(
+                                        f"Stage 2 evidence_provenance deterministic verification failed ({exc}); "
+                                        "failing open without dropping code findings."
+                                    )
+                                else:
+                                    prov_md = _format_evidence_provenance_markdown(verified_provenance)
+                                    _record_or_defer_stage("evidence_provenance", prov_art, prov_md)
 
             # Stage 3: Skeptical Verification Judge + Stage 4 Deterministic Verification
             if not aborted:
@@ -3039,6 +3065,19 @@ def run_review_pipeline(
                                 verification_report_dict = verification_report.to_dict()
                                 summary = _summary_from_verification_report(verification_report)
                                 notes.extend(verification_report.notes)
+                if (
+                    verified_provenance is not None
+                    and verification_report is None
+                    and (
+                        verified_provenance.active_findings
+                        or verified_provenance.suppressed_findings
+                        or verified_provenance.resolved_findings
+                    )
+                ):
+                    notes.append(
+                        "Stage 2 evidence_provenance findings were not merged into the Case File summary "
+                        "because Stage 3 verifier_judge did not produce a verified report."
+                    )
         except SandboxError as exc:
             _trigger_executor_cancel()
             sandbox_error = str(exc) or "Sandbox execution failed."

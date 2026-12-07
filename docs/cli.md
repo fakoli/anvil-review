@@ -90,6 +90,7 @@ Run adversarial review and render Case File.
 | `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
 | `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
+| `--evidence-provenance` | `False` | Enable opt-in isolated `evidence_provenance` pass comparing `pr_body` against `diff_ctx` facts (blind stages still exclude `pr_body`). |
 | `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
 | `--host-dir HOST_DIR` | `None` | Work-order directory for `host`-delegated stages (default: `<out>/.host`; must be outside `--repo` and must not equal or enclose `--repo` or `--out`). |
 | `--trust {trusted,untrusted}` | `"trusted"` | Input trust classification (`untrusted` rejects `--harness host` with exit `2`). |
