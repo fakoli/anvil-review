@@ -67,6 +67,7 @@ from .policy import (
 )
 from .prompts import (
     CHARTER_GATE_SCHEMA,
+    EVIDENCE_PROVENANCE_SCHEMA,
     JUDGE_VERDICT_SCHEMA,
     TIER_SPECIALISTS,
     build_stage_prompt,
@@ -86,15 +87,20 @@ from .verify import (
     DroppedFinding,
     Finding,
     JudgeParseError,
+    PROVENANCE_STAGE_NAME,
     PreFilterResult,
     PriorRoundContext,
     VerificationReport,
+    VerifiedProvenance,
     _ls_tree_entry,
     _normalize_contract_ref_path,
+    append_verified_provenance,
     build_prior_round_context,
+    parse_evidence_provenance_output,
     parse_judge_verdict,
     prefilter_candidate_claims,
     verify_judge_verdict,
+    verify_provenance_findings,
 )
 
 
@@ -1364,6 +1370,77 @@ def _format_charter_gate_markdown(
     return "\n".join(lines)
 
 
+def _partition_prior_findings_by_provenance(
+    prior_findings: Sequence[Finding | Mapping[str, Any]] | None,
+) -> tuple[list[Finding | Mapping[str, Any]] | None, list[Finding | Mapping[str, Any]] | None]:
+    """Separate blind code findings from isolated ``evidence_provenance`` findings."""
+    if not prior_findings:
+        return None, None
+    code_items: list[Finding | Mapping[str, Any]] = []
+    prov_items: list[Finding | Mapping[str, Any]] = []
+    for item in prior_findings:
+        raw_stages = (
+            item.get("source_stages", ())
+            if isinstance(item, Mapping)
+            else getattr(item, "source_stages", ())
+        )
+        stages = [str(s) for s in (raw_stages or ())]
+        if stages == [PROVENANCE_STAGE_NAME]:
+            prov_items.append(item)
+        else:
+            code_items.append(item)
+    return (code_items or None), (prov_items or None)
+
+
+def _format_evidence_provenance_markdown(provenance: VerifiedProvenance) -> str:
+    """Format grounded Stage 2 Evidence & Claim Provenance output as Markdown."""
+    lines = [
+        "### Stage 2 Evidence & Claim Provenance",
+        "",
+    ]
+    summary_md = provenance.summary_markdown.strip()
+    if summary_md:
+        lines.extend(["## Summary", summary_md, ""])
+    lines.append("## Verified Provenance Findings")
+    if not provenance.active_findings:
+        lines.append("None.")
+    else:
+        for item in provenance.active_findings:
+            span = (
+                f"{item.line_start}"
+                if item.line_start == item.line_end
+                else f"{item.line_start}-{item.line_end}"
+            )
+            contract_note = f" (contract: `{item.contract_ref}`)" if item.contract_ref else ""
+            lines.append(
+                f"- **[{item.severity} / {item.category}] `{item.path}:{span}` ({item.side})** "
+                f"{item.title}{contract_note} — {item.why_it_matters}"
+            )
+    lines.append("")
+    if provenance.suppressed_findings:
+        lines.append("## Suppressed Provenance Findings")
+        for item in provenance.suppressed_findings:
+            rule = item.suppression_rule or "policy_suppression"
+            lines.append(f"- `{item.path}:{item.line_start}` {item.title} ({rule})")
+        lines.append("")
+    if provenance.dropped_deterministic:
+        lines.append("## Dropped on Verification")
+        for drop in provenance.dropped_deterministic:
+            loc = (
+                f"{drop.path}:{drop.line_start}"
+                if drop.path and drop.line_start
+                else (drop.path or "(unlocated)")
+            )
+            lines.append(f"- `{loc}` {drop.title or '(untitled)'} — {drop.reason}")
+        lines.append("")
+    if provenance.notes:
+        lines.append("## Provenance Verification Notes")
+        for note in provenance.notes:
+            lines.append(f"- {note}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _format_verification_markdown(report: VerificationReport) -> str:
     """Format a deterministic Stage 4 VerificationReport as Markdown."""
     counts = report.counts
@@ -1793,6 +1870,7 @@ def run_review_pipeline(
     cancel_event: Any = None,
     include_language_hints: bool = True,
     pr_body: str | None = None,
+    run_evidence_provenance: bool = False,
     strict_specialists: bool = False,
     host_dir: str | Path | None = None,
     trust: str = "trusted",
@@ -1873,6 +1951,12 @@ def run_review_pipeline(
             prior_findings=prior_findings,
             prior_dropped_findings=prior_dropped_findings,
         )
+    )
+    prior_code_findings, prior_provenance_findings = _partition_prior_findings_by_provenance(
+        effective_prior_findings
+    )
+    prior_code_round_findings, _ = _partition_prior_findings_by_provenance(
+        prior_round_ctx.prior_findings
     )
 
     # Stage 0: Git merge-base diff context, trusted-base policy, and tier routing.
@@ -2004,6 +2088,7 @@ def run_review_pipeline(
             (["charter_gate"] if run_charter_gate else [])
             + (["explorer"] if effective_run_explorer else [])
             + list(active_specialists)
+            + (["evidence_provenance"] if run_evidence_provenance else [])
             + ["verifier_judge"]
         )
         planned_stage_harnesses = {
@@ -2175,7 +2260,7 @@ def run_review_pipeline(
                 context_pack=context_pack_md,
                 pr_body=pr_body,
                 prior_head_sha=effective_prior_head,
-                prior_findings=prior_round_ctx.prior_findings,
+                prior_findings=prior_code_round_findings or (),
                 prior_resolved=prior_round_ctx.prior_resolved,
                 prior_suppressed=prior_round_ctx.prior_suppressed,
                 prior_dropped=(
@@ -2605,6 +2690,121 @@ def run_review_pipeline(
                         for st_err in spec_group.errors.values():
                             notes.append(st_err)
 
+            # Stage 2 Provenance (Opt-in Isolated Claim-vs-Evidence Lane)
+            verified_provenance: VerifiedProvenance | None = None
+            if not aborted and run_evidence_provenance:
+                if _is_cancelled(cancel_event):
+                    _trigger_executor_cancel()
+                    status = "failed"
+                    status_reason = "Review run cancelled before Stage 2 evidence_provenance."
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+                else:
+                    prov_spec = _build_stage_spec(
+                        "evidence_provenance",
+                        schema=EVIDENCE_PROVENANCE_SCHEMA,
+                    )
+                    prov_group, prov_pending, prov_stale, prov_tree_changed = (
+                        _execute_stage_group_with_host(
+                            [prov_spec],
+                            host_session=host_session,
+                            receipts_out=stage_receipts,
+                            receipts_lock=receipts_lock,
+                            repo_path=repo_path,
+                            case_path=case_path,
+                            round_number=round_number,
+                            timeout_s=timeout_s,
+                            max_workers=1,
+                            cancel_event=cancel_event,
+                            on_cancel=_trigger_executor_cancel,
+                            sandbox_backend=effective_sandbox_backend,
+                            sandbox_workspace_dir=sandbox_workspace_dir,
+                            stage_artifacts=stage_artifacts,
+                            notes=notes,
+                            save_outputs=False,
+                            stage_label_prefix="Stage 2 provenance",
+                        )
+                    )
+                    if prov_tree_changed:
+                        status = "failed"
+                        status_reason = "working tree changed during host-delegated review"
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+                    elif prov_group.cancelled or _is_cancelled(cancel_event):
+                        _trigger_executor_cancel()
+                        prov_art = prov_group.artifacts.get("evidence_provenance")
+                        if prov_art is not None:
+                            _record_or_defer_stage(
+                                "evidence_provenance",
+                                prov_art,
+                                "> Stage 2 evidence_provenance cancelled.\n",
+                            )
+                        status = "failed"
+                        status_reason = (
+                            "Review run cancelled before Stage 2 evidence_provenance."
+                            if prov_art is None
+                            else "Review run cancelled during Stage 2 evidence_provenance."
+                        )
+                        notes.append(status_reason)
+                        summary = ReviewSummary(recommendation="Error")
+                        aborted = True
+                    elif prov_pending:
+                        return _make_awaiting_host_payload(
+                            stage_group="stage_2_provenance",
+                            pending_tasks=prov_pending,
+                            stale_stages=prov_stale,
+                            completed_stages=list(stage_artifacts.keys()),
+                        )
+                    elif "evidence_provenance" in prov_group.errors:
+                        prov_art = prov_group.artifacts.get("evidence_provenance")
+                        prov_body = prov_group.bodies.get("evidence_provenance", "")
+                        if prov_art is not None:
+                            _record_or_defer_stage("evidence_provenance", prov_art, prov_body)
+                        notes.append(
+                            f"Stage 2 evidence_provenance failed ({prov_group.errors['evidence_provenance']}); "
+                            "failing open without dropping code findings."
+                        )
+                    else:
+                        prov_art = prov_group.artifacts["evidence_provenance"]
+                        prov_raw = prov_group.raw_outputs["evidence_provenance"]
+                        post_tree_ok = True
+                        if host_session is not None:
+                            post_tree_ok, _, _ = host_session.check_tree_unchanged()
+                        if not post_tree_ok:
+                            _record_or_defer_stage("evidence_provenance", prov_art, prov_raw)
+                            status = "failed"
+                            status_reason = "working tree changed during host-delegated review"
+                            notes.append(status_reason)
+                            summary = ReviewSummary(recommendation="Error")
+                            aborted = True
+                        else:
+                            try:
+                                parsed_prov = parse_evidence_provenance_output(prov_raw)
+                                verified_provenance = verify_provenance_findings(
+                                    parsed_prov,
+                                    repo=repo_path,
+                                    diff_ctx=diff_ctx,
+                                    repo_policy=repo_policy,
+                                    prior_findings=prior_provenance_findings,
+                                )
+                            except (ValueError, TypeError) as exc:
+                                verified_provenance = None
+                                fail_body = (
+                                    f"> Stage 2 evidence_provenance output failed JSON parsing ({exc}); "
+                                    "failing open without dropping code findings.\n\n"
+                                    f"```\n{prov_raw}\n```\n"
+                                )
+                                _record_or_defer_stage("evidence_provenance", prov_art, fail_body)
+                                notes.append(
+                                    f"Stage 2 evidence_provenance output failed JSON parsing ({exc}); "
+                                    "failing open without dropping code findings."
+                                )
+                            else:
+                                prov_md = _format_evidence_provenance_markdown(verified_provenance)
+                                _record_or_defer_stage("evidence_provenance", prov_art, prov_md)
+
             # Stage 3: Skeptical Verification Judge + Stage 4 Deterministic Verification
             if not aborted:
                 if _is_cancelled(cancel_event):
@@ -2645,7 +2845,7 @@ def run_review_pipeline(
                                 and prefilter_report.all_structured_valid
                                 and prefilter_report.actionable_count == 0
                                 and not has_dropped_actionable
-                                and not prior_round_ctx.prior_findings
+                                and not prior_code_round_findings
                             )
 
                     judge_spec = _build_stage_spec(
@@ -2735,7 +2935,7 @@ def run_review_pipeline(
                                     repo=repo_path,
                                     diff_ctx=diff_ctx,
                                     repo_policy=repo_policy,
-                                    prior_findings=effective_prior_findings,
+                                    prior_findings=prior_code_findings,
                                     prior_dropped_findings=prior_round_ctx.prior_dropped,
                                 )
                             except JudgeParseError as exc:
@@ -2769,6 +2969,13 @@ def run_review_pipeline(
                                 else:
                                     status = "completed"
                                     status_reason = ""
+
+                                if verified_provenance is not None:
+                                    append_verified_provenance(
+                                        verification_report,
+                                        verified_provenance,
+                                        repo_policy=repo_policy,
+                                    )
 
                                 formatted_md = _format_verification_markdown(verification_report)
                                 _record_or_defer_stage("verifier_judge", j_art, formatted_md)

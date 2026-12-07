@@ -3461,3 +3461,73 @@ def test_cli_run_host_exit3_guards_validate_and_cleanup(
     assert wt_res["status"] == "failed"
     assert not (wt_out / ".host").exists()
 
+
+def test_cli_run_evidence_provenance_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = build_parser()
+    args_default = parser.parse_args(
+        ["run", "--repo", ".", "--base", "HEAD~1", "--out", str(tmp_path / "o1")]
+    )
+    assert args_default.evidence_provenance is False
+
+    args_enabled = parser.parse_args(
+        [
+            "run",
+            "--repo",
+            ".",
+            "--base",
+            "HEAD~1",
+            "--out",
+            str(tmp_path / "o2"),
+            "--evidence-provenance",
+        ]
+    )
+    assert args_enabled.evidence_provenance is True
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_pipeline(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "case_id": "c1",
+            "round_number": 1,
+            "head_sha": "abcdef123456",
+            "status": "completed",
+            "tier": "light",
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run_pipeline)
+    repo, base_sha = _init_sample_repo(tmp_path)
+    rc = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out"),
+            "--harness",
+            "mock",
+            "--evidence-provenance",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert captured["run_evidence_provenance"] is True
+
+

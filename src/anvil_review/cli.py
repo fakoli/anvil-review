@@ -371,6 +371,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail the review round if any Stage 2 specialist fails",
     )
     p_run.add_argument(
+        "--evidence-provenance",
+        action="store_true",
+        default=False,
+        help="Run opt-in isolated Stage 2 claim-vs-evidence provenance lane",
+    )
+    p_run.add_argument(
         "--host-dir",
         default=None,
         help="Work-order directory for host-delegated stages (default: <out>/.host)",
@@ -1135,6 +1141,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             sandbox_config=sandbox_cfg,
             cancel_event=cancel_event,
             include_language_hints=not args.no_language_hints,
+            run_evidence_provenance=bool(getattr(args, "evidence_provenance", False)),
             strict_specialists=args.strict_specialists,
             host_dir=args.host_dir,
             trust=args.trust,
