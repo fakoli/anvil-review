@@ -698,3 +698,111 @@ def test_compare_rejects_host_harness_across_specs_matrices_and_judges(
             judge_harness_instance=HostNamedJudge(),
         )
 
+
+def test_asymmetric_speed_matrix_loads_and_validates_against_v1_baseline() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    matrix_path = repo_root / "benchmarks" / "asymmetric-speed-matrix.example.toml"
+    manifest = load_corpus_manifest(repo_root / "benchmarks" / "corpus.json")
+    receipt_path = repo_root / "benchmarks" / "v1-ablation-receipt.json"
+
+    raw_text = matrix_path.read_text(encoding="utf-8")
+    assert "localhost" not in raw_text.lower()
+    assert "/home/" not in raw_text
+
+    specs, baseline_name, meta = load_candidate_matrix(matrix_path)
+    assert baseline_name == "claude-opus-5-5-medium"
+    assert Path(meta["baseline_receipt"]).resolve() == receipt_path.resolve()
+    assert meta["baseline_profile"] == "no_explorer_ablation"
+    assert len(specs) >= 4
+
+    by_name = {s.name: s for s in specs}
+    assert by_name["claude-sonnet-specs-opus-judge"].stage_models["verifier_judge"] == "claude-opus-5-5"
+    assert by_name["claude-sonnet-specs-opus-judge"].max_workers == 4
+    assert by_name["claude-opus-low-specs-med-judge"].effort == "low"
+    assert by_name["claude-opus-low-specs-med-judge"].stage_efforts["verifier_judge"] == "medium"
+    assert by_name["pi-local-fast-specs-opus-judge"].concurrency_preset == "local-serialized"
+    assert by_name["pi-local-fast-specs-opus-judge"].max_workers == 1
+    assert by_name["pi-local-fast-specs-primary-judge"].concurrency_preset == "local-serialized"
+    assert by_name["pi-local-fast-specs-primary-judge"].max_workers == 1
+    assert all(not s.warnings for s in specs)
+
+    base_row, _detail, status, _versions = load_baseline_receipt_row(
+        meta["baseline_receipt"],
+        manifest=manifest,
+        thresholds=meta["thresholds"],
+        baseline_name=baseline_name,
+        baseline_profile=meta["baseline_profile"],
+    )
+    assert status == "measured"
+    assert base_row["name"] == "claude-opus-5-5-medium"
+    assert base_row["gate_passed"] is True
+
+
+def test_local_concurrency_preset_auto_serialization_and_warnings_in_compare(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha, head_sha = _init_sample_repo(tmp_path)
+
+    # 1. Local endpoint without max_workers auto-serializes cleanly to max_workers=1.
+    auto_local = parse_candidate_spec(
+        "name=pi-auto,harness=pi,model=anvil/llm.primary,effort=high"
+    )
+    assert auto_local.max_workers == 1
+    assert auto_local.warnings == []
+
+    # 2. Explicit concurrency_preset=local-serialized sets max_workers=1; conflicting >1 fails.
+    preset_local = parse_candidate_spec(
+        "name=pi-preset,harness=pi,model=anvil/llm.fast,concurrency_preset=local-serialized"
+    )
+    assert preset_local.max_workers == 1
+    assert preset_local.concurrency_preset == "local-serialized"
+
+    with pytest.raises(CompareConfigError, match="cannot be combined"):
+        parse_candidate_spec(
+            "name=bad-combo,harness=pi,model=anvil/llm.primary,concurrency_preset=local-serialized,max_workers=4"
+        )
+
+    # 3. Unpinned stage_harness model fails closed at CandidateSpec load time.
+    with pytest.raises(CompareConfigError, match="verifier_judge"):
+        CandidateSpec(
+            name="missing-judge-pin",
+            harness="pi",
+            model="anvil/llm.fast",
+            stage_harnesses={"verifier_judge": "claude"},
+        )
+
+    # 4. Explicit max_workers=4 on local endpoint warns in CandidateSpec and diff comparison receipt.
+    warn_local = parse_candidate_spec(
+        "name=pi-warn,harness=pi,model=anvil/llm.primary,max_workers=4"
+    )
+    assert warn_local.max_workers == 4
+    assert len(warn_local.warnings) == 1
+    assert "max_workers=4" in warn_local.warnings[0]
+
+    cloud_base = CandidateSpec(name="cloud-base", harness="claude", model="claude-opus-5-5")
+    assert cloud_base.max_workers == 4
+    assert cloud_base.warnings == []
+
+    receipt = run_diff_comparison(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref=head_sha,
+        candidates=[cloud_base, warn_local],
+        baseline="cloud-base",
+        review_runner=lambda **_k: {
+            "round_status": "completed",
+            "stages": {"correctness_invariants": 0, "verifier_judge": 0},
+            "verification_report": {
+                "recommendation": "Approve",
+                "parse_mode": "json",
+                "counts": {},
+                "findings": [],
+            },
+        },
+    )
+    assert len(receipt["warnings"]) == 1
+    assert "anvil/llm.primary" in receipt["warnings"][0]
+    by_name = {c["name"]: c for c in receipt["candidates"]}
+    assert by_name["pi-warn"]["warnings"] == warn_local.warnings
+    assert by_name["cloud-base"]["warnings"] == []
+

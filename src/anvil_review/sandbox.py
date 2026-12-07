@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
@@ -676,6 +676,33 @@ def _parse_sandbox_state(stdout: str) -> str | None:
     return None
 
 
+@dataclass(slots=True)
+class _SharedRoundSession:
+    """Mutable per-round shared read-only OpenShell sandbox state."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    init_lock: threading.Lock = field(default_factory=threading.Lock)
+    teardown_lock: threading.Lock = field(default_factory=threading.Lock)
+    closed: bool = False
+    cancelled: bool = False
+    preflight_done: bool = False
+    initialized: bool = False
+    init_failed: bool = False
+    init_error: str | None = None
+    should_teardown: bool = False
+    teardown_done: bool = False
+    cwd_path: Path | None = None
+    resolved_ref: str | None = None
+    sandbox_name: str | None = None
+    archive_sha256: str | None = None
+    setup_s: float | None = None
+    setup_s_claimed: bool = False
+    teardown_s: float | None = None
+    custody_verified: bool = False
+    teardown_status: str = "not_applicable"
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
 class OpenShellExecutor(SandboxExecutor):
     """Disposable NVIDIA OpenShell sandbox backend with clean git-archive staging."""
 
@@ -712,6 +739,8 @@ class OpenShellExecutor(SandboxExecutor):
         self._teardown_tracker = _ProcessGroupTracker(grace_period_s=grace_period_s)
         self._lock = threading.Lock()
         self._active_cancel_events: set[threading.Event] = set()
+        self._session: _SharedRoundSession | None = None
+        self._last_session: _SharedRoundSession | None = None
 
     def _gateway_flags(self) -> list[str]:
         return ["--gateway", self.config.gateway] if self.config.gateway else []
@@ -1024,6 +1053,460 @@ class OpenShellExecutor(SandboxExecutor):
                 continue
             return False, "teardown_failed"
 
+    @staticmethod
+    def _normalize_git_ref(head_sha: str | None) -> str:
+        if head_sha == "WORKTREE":
+            raise SandboxError(
+                "OpenShellExecutor cannot stage uncommitted 'WORKTREE'; provide a committed SHA or 'HEAD'."
+            )
+        ref = "HEAD" if head_sha is None else head_sha.strip()
+        if not ref or ref.startswith("-"):
+            raise SandboxError(f"Invalid git ref {head_sha!r} for workspace staging.")
+        return ref
+
+    def _create_and_upload_sandbox(
+        self,
+        sandbox_name: str,
+        *,
+        cwd_path: Path,
+        head_sha: str | None,
+        cancel_token: Any,
+        cancel_event: threading.Event,
+        on_create_started: Callable[[str], None] | None = None,
+    ) -> tuple[str, float, _ProcessOutcome | None]:
+        """Stage a clean git archive, create sandbox, and upload workspace once."""
+        setup_started = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="anvil-review-stage-") as stage_root:
+            staged_dir, archive_sha256 = self._stage_workspace(
+                cwd_path, head_sha, Path(stage_root)
+            )
+            if cancel_event.is_set() or _is_cancelled(cancel_token):
+                setup_s = round(time.monotonic() - setup_started, 3)
+                return (
+                    archive_sha256,
+                    setup_s,
+                    _ProcessOutcome(
+                        exit_code=130,
+                        stdout="",
+                        stderr="Execution cancelled before sandbox creation.",
+                        cancelled=True,
+                    ),
+                )
+
+            if on_create_started is not None:
+                on_create_started(archive_sha256)
+
+            create_res = self._invoke(
+                self.build_create_command(sandbox_name),
+                cwd=None,
+                stdin_text=None,
+                timeout_s=self._control_timeout_s,
+                cancel_token=cancel_token,
+                cancel_event=cancel_event,
+            )
+            if create_res.cancelled or create_res.timed_out:
+                setup_s = round(time.monotonic() - setup_started, 3)
+                return archive_sha256, setup_s, create_res
+            if create_res.exit_code != 0:
+                setup_s = round(time.monotonic() - setup_started, 3)
+                detail = _format_failure_detail(
+                    create_res.exit_code, create_res.stdout, create_res.stderr
+                )
+                raise SandboxError(
+                    f"Failed to create disposable OpenShell sandbox {sandbox_name!r}: {detail}",
+                    sandbox_setup_s=setup_s,
+                )
+
+            upload_res = self._invoke(
+                self.build_upload_command(sandbox_name, staged_dir),
+                cwd=None,
+                stdin_text=None,
+                timeout_s=self._control_timeout_s,
+                cancel_token=cancel_token,
+                cancel_event=cancel_event,
+            )
+            setup_s = round(time.monotonic() - setup_started, 3)
+            if upload_res.cancelled or upload_res.timed_out:
+                return archive_sha256, setup_s, upload_res
+            if upload_res.exit_code != 0:
+                detail = _format_failure_detail(
+                    upload_res.exit_code, upload_res.stdout, upload_res.stderr
+                )
+                raise SandboxError(
+                    f"Failed to upload staged workspace to sandbox {sandbox_name!r}: {detail}",
+                    sandbox_setup_s=setup_s,
+                )
+            return archive_sha256, setup_s, None
+
+    def _run_exec_in_sandbox(
+        self,
+        sandbox_name: str,
+        cmd: Sequence[str],
+        *,
+        cwd_path: Path,
+        stdin_text: str | None,
+        env: Mapping[str, str] | None,
+        timeout_s: int,
+        cancel_token: Any,
+        cancel_event: threading.Event,
+    ) -> _ProcessOutcome:
+        exec_cmd = self.build_exec_command(
+            sandbox_name,
+            cmd,
+            timeout_s=timeout_s,
+            env=env,
+        )
+        client_timeout = (timeout_s + 10) if timeout_s > 0 else 0
+        return self._invoke(
+            exec_cmd,
+            cwd=cwd_path,
+            stdin_text=stdin_text,
+            timeout_s=client_timeout,
+            cancel_token=cancel_token,
+            cancel_event=cancel_event,
+        )
+
+    def _teardown_session(self, session: _SharedRoundSession) -> SandboxReceipt:
+        with session.teardown_lock:
+            if not session.teardown_done:
+                session.closed = True
+                with self._lock:
+                    self._active_cancel_events.discard(session.cancel_event)
+                if session.should_teardown and session.sandbox_name:
+                    teardown_started = time.monotonic()
+                    custody_verified, teardown_status = self._teardown_and_verify_custody(
+                        session.sandbox_name
+                    )
+                    session.teardown_s = round(time.monotonic() - teardown_started, 3)
+                    session.custody_verified = custody_verified
+                    session.teardown_status = teardown_status
+                else:
+                    session.teardown_s = 0.0
+                    session.custody_verified = True
+                    session.teardown_status = (
+                        "cancelled_before_create" if session.cancelled else "not_applicable"
+                    )
+                session.teardown_done = True
+
+        return SandboxReceipt(
+            backend="openshell",
+            sandbox_name=session.sandbox_name,
+            exit_code=130 if session.cancelled else 0,
+            stdout="",
+            stderr="",
+            duration_s=round((session.setup_s or 0.0) + (session.teardown_s or 0.0), 3),
+            cancelled=session.cancelled,
+            custody_verified=session.custody_verified,
+            teardown_status=session.teardown_status,
+            staged_archive_sha256=session.archive_sha256,
+            sandbox_setup_s=session.setup_s,
+            sandbox_teardown_s=session.teardown_s,
+        )
+
+    def _ensure_session_sandbox(
+        self,
+        session: _SharedRoundSession,
+        *,
+        cwd_path: Path,
+        head_sha: str | None,
+        cancel_token: Any,
+    ) -> SandboxReceipt | None:
+        ref = self._normalize_git_ref(head_sha)
+        with session.init_lock:
+            if session.closed:
+                raise SandboxError("OpenShell round session has already been closed.")
+            if session.cancelled or session.cancel_event.is_set() or _is_cancelled(cancel_token):
+                session.cancelled = True
+                session.cancel_event.set()
+                return SandboxReceipt(
+                    backend="openshell",
+                    sandbox_name=session.sandbox_name,
+                    exit_code=130,
+                    stdout="",
+                    stderr="Execution cancelled before sandbox creation.",
+                    duration_s=0.0,
+                    cancelled=True,
+                    custody_verified=(
+                        session.custody_verified if session.should_teardown else True
+                    ),
+                    teardown_status=(
+                        "pending_teardown"
+                        if session.should_teardown and not session.teardown_done
+                        else (
+                            session.teardown_status
+                            if session.should_teardown
+                            else "cancelled_before_create"
+                        )
+                    ),
+                    staged_archive_sha256=session.archive_sha256,
+                    sandbox_setup_s=session.setup_s,
+                )
+            if session.initialized:
+                if session.resolved_ref != ref:
+                    raise SandboxError(
+                        f"Cannot reuse shared OpenShell sandbox across differing refs "
+                        f"({session.resolved_ref!r} vs {ref!r})."
+                    )
+                if session.cwd_path != cwd_path:
+                    raise SandboxError(
+                        f"Cannot reuse shared OpenShell sandbox across differing repos "
+                        f"({session.cwd_path} vs {cwd_path})."
+                    )
+                return None
+            if session.init_failed:
+                raise SandboxError(
+                    session.init_error or "Shared OpenShell sandbox setup previously failed.",
+                    sandbox_setup_s=session.setup_s,
+                    sandbox_teardown_s=session.teardown_s,
+                )
+
+            if not session.preflight_done:
+                self._preflight()
+                session.preflight_done = True
+
+            sandbox_name = self._allocate_sandbox_name()
+            with self._lock:
+                self._active_cancel_events.add(session.cancel_event)
+
+            def _on_create_started(archive_sha256: str) -> None:
+                session.sandbox_name = sandbox_name
+                session.archive_sha256 = archive_sha256
+                session.cwd_path = cwd_path
+                session.resolved_ref = ref
+                session.should_teardown = True
+
+            try:
+                archive_sha256, setup_s, early_outcome = self._create_and_upload_sandbox(
+                    sandbox_name,
+                    cwd_path=cwd_path,
+                    head_sha=head_sha,
+                    cancel_token=cancel_token,
+                    cancel_event=session.cancel_event,
+                    on_create_started=_on_create_started,
+                )
+                session.archive_sha256 = archive_sha256
+                session.setup_s = setup_s
+            except SandboxError as exc:
+                session.init_failed = True
+                session.init_error = str(exc)
+                if session.setup_s is None:
+                    session.setup_s = exc.sandbox_setup_s
+                if session.should_teardown:
+                    teardown_receipt = self._teardown_session(session)
+                    if exc.sandbox_teardown_s is None:
+                        exc.sandbox_teardown_s = teardown_receipt.sandbox_teardown_s
+                raise
+
+            if early_outcome is not None:
+                if early_outcome.cancelled:
+                    session.cancelled = True
+                    session.cancel_event.set()
+                session.init_failed = True
+                session.init_error = early_outcome.stderr or "OpenShell sandbox setup failed."
+                return SandboxReceipt(
+                    backend="openshell",
+                    sandbox_name=session.sandbox_name,
+                    exit_code=early_outcome.exit_code,
+                    stdout=early_outcome.stdout,
+                    stderr=early_outcome.stderr,
+                    duration_s=setup_s,
+                    cancelled=early_outcome.cancelled,
+                    custody_verified=(not session.should_teardown),
+                    teardown_status=(
+                        "pending_teardown"
+                        if session.should_teardown
+                        else "cancelled_before_create"
+                    ),
+                    staged_archive_sha256=archive_sha256,
+                    sandbox_setup_s=setup_s,
+                )
+
+            session.initialized = True
+            return None
+
+    def prepare(
+        self,
+        *,
+        cwd: str | Path | None = None,
+        head_sha: str | None = None,
+        cancel_token: Any = None,
+    ) -> SandboxReceipt | None:
+        """Preflight OpenShell and open a shared per-round read-only sandbox session."""
+        with self._lock:
+            if self._session is not None and not self._session.closed:
+                raise SandboxError(
+                    "OpenShell round session is already active; call cleanup() before prepare()."
+                )
+            session = _SharedRoundSession()
+            self._session = session
+            self._last_session = None
+
+        if _is_cancelled(cancel_token):
+            session.cancelled = True
+            session.cancel_event.set()
+            return SandboxReceipt(
+                backend="openshell",
+                sandbox_name=None,
+                exit_code=130,
+                stdout="",
+                stderr="Execution cancelled before start.",
+                duration_s=0.0,
+                cancelled=True,
+                custody_verified=True,
+                teardown_status="cancelled_before_create",
+                staged_archive_sha256=None,
+            )
+
+        try:
+            self._preflight()
+            session.preflight_done = True
+            if cwd is None:
+                return None
+            cwd_path = Path(cwd).resolve()
+            fail_receipt = self._ensure_session_sandbox(
+                session,
+                cwd_path=cwd_path,
+                head_sha=head_sha,
+                cancel_token=cancel_token,
+            )
+            if fail_receipt is not None:
+                return fail_receipt
+            return SandboxReceipt(
+                backend="openshell",
+                sandbox_name=session.sandbox_name,
+                exit_code=0,
+                stdout="",
+                stderr="",
+                duration_s=session.setup_s or 0.0,
+                cancelled=False,
+                custody_verified=False,
+                teardown_status="shared_active",
+                staged_archive_sha256=session.archive_sha256,
+                sandbox_setup_s=session.setup_s,
+            )
+        except BaseException:
+            if not session.should_teardown:
+                with self._lock:
+                    if self._session is session:
+                        self._session = None
+                session.closed = True
+                session.teardown_done = True
+            raise
+
+    def cleanup(self) -> SandboxReceipt | None:
+        """Tear down the active shared per-round sandbox once and verify custody."""
+        with self._lock:
+            session = self._session or self._last_session
+        if session is None:
+            return None
+        receipt = self._teardown_session(session)
+        with self._lock:
+            self._last_session = session
+            if self._session is session:
+                self._session = None
+        return receipt
+
+    def teardown(self) -> SandboxReceipt | None:
+        """Alias for :meth:`cleanup`."""
+        return self.cleanup()
+
+    def _execute_in_session(
+        self,
+        session: _SharedRoundSession,
+        cmd: Sequence[str],
+        *,
+        cwd_path: Path,
+        stdin_text: str | None,
+        env: Mapping[str, str] | None,
+        timeout_s: int,
+        head_sha: str | None,
+        cancel_token: Any,
+    ) -> SandboxReceipt:
+        started = time.monotonic()
+        fail_receipt = self._ensure_session_sandbox(
+            session,
+            cwd_path=cwd_path,
+            head_sha=head_sha,
+            cancel_token=cancel_token,
+        )
+        if fail_receipt is not None:
+            return fail_receipt
+
+        with session.lock:
+            if not session.setup_s_claimed:
+                session.setup_s_claimed = True
+                stage_setup_s = session.setup_s
+            else:
+                stage_setup_s = 0.0
+
+        assert session.sandbox_name is not None
+        if session.cancelled or session.cancel_event.is_set() or _is_cancelled(cancel_token):
+            session.cancelled = True
+            session.cancel_event.set()
+            return SandboxReceipt(
+                backend="openshell",
+                sandbox_name=session.sandbox_name,
+                exit_code=130,
+                stdout="",
+                stderr="Execution cancelled before stage exec.",
+                duration_s=round(time.monotonic() - started, 3),
+                cancelled=True,
+                custody_verified=(
+                    session.custody_verified if session.teardown_done else False
+                ),
+                teardown_status=(
+                    session.teardown_status if session.teardown_done else "pending_teardown"
+                ),
+                staged_archive_sha256=session.archive_sha256,
+                sandbox_setup_s=stage_setup_s,
+            )
+
+        stage_cancel_event = threading.Event()
+        with self._lock:
+            if session.closed:
+                raise SandboxError("OpenShell round session has already been closed.")
+            self._active_cancel_events.add(stage_cancel_event)
+
+        def _combined_cancel() -> bool:
+            return (
+                session.cancelled
+                or session.cancel_event.is_set()
+                or stage_cancel_event.is_set()
+                or _is_cancelled(cancel_token)
+            )
+
+        try:
+            exec_outcome = self._run_exec_in_sandbox(
+                session.sandbox_name,
+                cmd,
+                cwd_path=cwd_path,
+                stdin_text=stdin_text,
+                env=env,
+                timeout_s=timeout_s,
+                cancel_token=_combined_cancel,
+                cancel_event=stage_cancel_event,
+            )
+        finally:
+            with self._lock:
+                self._active_cancel_events.discard(stage_cancel_event)
+
+        if exec_outcome.cancelled:
+            session.cancelled = True
+        return SandboxReceipt(
+            backend="openshell",
+            sandbox_name=session.sandbox_name,
+            exit_code=exec_outcome.exit_code,
+            stdout=exec_outcome.stdout,
+            stderr=exec_outcome.stderr,
+            duration_s=round(time.monotonic() - started, 3),
+            cancelled=exec_outcome.cancelled,
+            custody_verified=False,
+            teardown_status="shared_active",
+            staged_archive_sha256=session.archive_sha256,
+            sandbox_setup_s=stage_setup_s,
+            sandbox_teardown_s=None,
+        )
+
     def execute(
         self,
         cmd: Sequence[str],
@@ -1039,10 +1522,24 @@ class OpenShellExecutor(SandboxExecutor):
         if not cmd:
             raise SandboxError("Command cannot be empty.")
 
-        started = time.monotonic()
         cwd_path = Path(cwd).resolve()
-        sandbox_name = self._allocate_sandbox_name()
         _validate_sandbox_env(env)
+        with self._lock:
+            session = self._session
+        if session is not None:
+            return self._execute_in_session(
+                session,
+                cmd,
+                cwd_path=cwd_path,
+                stdin_text=stdin_text,
+                env=env,
+                timeout_s=timeout_s,
+                head_sha=head_sha,
+                cancel_token=cancel_token,
+            )
+
+        started = time.monotonic()
+        sandbox_name = self._allocate_sandbox_name()
 
         if _is_cancelled(cancel_token):
             return SandboxReceipt(
@@ -1074,19 +1571,28 @@ class OpenShellExecutor(SandboxExecutor):
         setup_started = time.monotonic()
         caught_error: SandboxError | None = None
 
+        def _on_create_started(staged_sha: str) -> None:
+            nonlocal should_teardown, archive_sha256
+            archive_sha256 = staged_sha
+            should_teardown = True
+
         try:
-            with tempfile.TemporaryDirectory(prefix="anvil-review-stage-") as stage_root:
-                staged_dir, archive_sha256 = self._stage_workspace(
-                    cwd_path, head_sha, Path(stage_root)
-                )
-                if run_cancel_event.is_set() or _is_cancelled(cancel_token):
-                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
+            archive_sha256, sandbox_setup_s, early_outcome = self._create_and_upload_sandbox(
+                sandbox_name,
+                cwd_path=cwd_path,
+                head_sha=head_sha,
+                cancel_token=cancel_token,
+                cancel_event=run_cancel_event,
+                on_create_started=_on_create_started,
+            )
+            if early_outcome is not None:
+                if not should_teardown:
                     return SandboxReceipt(
                         backend="openshell",
                         sandbox_name=None,
                         exit_code=130,
                         stdout="",
-                        stderr="Execution cancelled before sandbox creation.",
+                        stderr=early_outcome.stderr,
                         duration_s=round(time.monotonic() - started, 3),
                         cancelled=True,
                         custody_verified=True,
@@ -1094,64 +1600,22 @@ class OpenShellExecutor(SandboxExecutor):
                         staged_archive_sha256=archive_sha256,
                         sandbox_setup_s=sandbox_setup_s,
                     )
-
-                should_teardown = True
-                create_res = self._invoke(
-                    self.build_create_command(sandbox_name),
-                    cwd=None,
-                    stdin_text=None,
-                    timeout_s=self._control_timeout_s,
+                exec_outcome = early_outcome
+            else:
+                exec_outcome = self._run_exec_in_sandbox(
+                    sandbox_name,
+                    cmd,
+                    cwd_path=cwd_path,
+                    stdin_text=stdin_text,
+                    env=env,
+                    timeout_s=timeout_s,
                     cancel_token=cancel_token,
                     cancel_event=run_cancel_event,
                 )
-                if create_res.cancelled or create_res.timed_out:
-                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
-                    exec_outcome = create_res
-                elif create_res.exit_code != 0:
-                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
-                    detail = _format_failure_detail(
-                        create_res.exit_code, create_res.stdout, create_res.stderr
-                    )
-                    raise SandboxError(
-                        f"Failed to create disposable OpenShell sandbox {sandbox_name!r}: {detail}"
-                    )
-                else:
-                    upload_res = self._invoke(
-                        self.build_upload_command(sandbox_name, staged_dir),
-                        cwd=None,
-                        stdin_text=None,
-                        timeout_s=self._control_timeout_s,
-                        cancel_token=cancel_token,
-                        cancel_event=run_cancel_event,
-                    )
-                    sandbox_setup_s = round(time.monotonic() - setup_started, 3)
-                    if upload_res.cancelled or upload_res.timed_out:
-                        exec_outcome = upload_res
-                    elif upload_res.exit_code != 0:
-                        detail = _format_failure_detail(
-                            upload_res.exit_code, upload_res.stdout, upload_res.stderr
-                        )
-                        raise SandboxError(
-                            f"Failed to upload staged workspace to sandbox {sandbox_name!r}: {detail}"
-                        )
-                    else:
-                        exec_cmd = self.build_exec_command(
-                            sandbox_name,
-                            cmd,
-                            timeout_s=timeout_s,
-                            env=env,
-                        )
-                        client_timeout = (timeout_s + 10) if timeout_s > 0 else 0
-                        exec_outcome = self._invoke(
-                            exec_cmd,
-                            cwd=cwd_path,
-                            stdin_text=stdin_text,
-                            timeout_s=client_timeout,
-                            cancel_token=cancel_token,
-                            cancel_event=run_cancel_event,
-                        )
         except SandboxError as exc:
             caught_error = exc
+            if sandbox_setup_s is None and exc.sandbox_setup_s is not None:
+                sandbox_setup_s = exc.sandbox_setup_s
             raise
         finally:
             if sandbox_setup_s is None:
@@ -1190,6 +1654,10 @@ class OpenShellExecutor(SandboxExecutor):
         """Cancel active OpenShell executions without killing teardown commands."""
         with self._lock:
             events = list(self._active_cancel_events)
+            session = self._session
+        if session is not None:
+            session.cancelled = True
+            session.cancel_event.set()
         for ev in events:
             ev.set()
         self._tracker.cancel_all()

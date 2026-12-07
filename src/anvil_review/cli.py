@@ -65,8 +65,13 @@ from .harnesses import (
     validate_stage_value_map,
 )
 from .models import REVIEW_TIERS, SCHEMA_VERSION
-from .pipeline import run_review_pipeline
+from .pipeline import (
+    CONCURRENCY_PRESETS,
+    resolve_concurrency_settings,
+    run_review_pipeline,
+)
 from .profile import format_profile_text, profile_case_dir, profile_eval_receipt
+from .prompts import TIER_SPECIALISTS
 from .queue_store import QueueStore
 from .redact import redact_data, redact_text
 from .render import render_case_bundle
@@ -281,6 +286,21 @@ def _build_sandbox_config(args: argparse.Namespace) -> SandboxConfig:
         raise ValueError(str(exc)) from exc
 
 
+class _TrackExplicitIntAction(argparse.Action):
+    """Store integer value while recording whether the flag was explicitly supplied."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build argument parser for ``anvil-review``."""
     parser = argparse.ArgumentParser(
@@ -309,7 +329,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_selection_flags(p_run)
     p_run.add_argument("--title", default="", help="Optional Case File title")
     p_run.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
-    p_run.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
+    p_run.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        action=_TrackExplicitIntAction,
+        help="Max parallel specialists",
+    )
+    p_run.add_argument(
+        "--concurrency-preset",
+        choices=CONCURRENCY_PRESETS,
+        default="auto",
+        help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
+    )
     p_run.add_argument(
         "--tier",
         choices=REVIEW_TIERS,
@@ -543,7 +575,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execution isolation backend",
     )
     p_eval.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
-    p_eval.add_argument("--max-workers", type=int, default=4, help="Max parallel specialists")
+    p_eval.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        action=_TrackExplicitIntAction,
+        help="Max parallel specialists",
+    )
+    p_eval.add_argument(
+        "--concurrency-preset",
+        choices=CONCURRENCY_PRESETS,
+        default="auto",
+        help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
+    )
     p_eval.add_argument("--out-dir", default=None, help="Optional evaluation Case Files output dir")
     p_eval.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -1001,6 +1045,29 @@ def _handle_run(args: argparse.Namespace) -> int:
     sandbox_cfg = _build_sandbox_config(args)
     public_base_url = _validate_public_base_url(args.public_base_url)
 
+    if specialists is not None:
+        concurrency_stages: tuple[str, ...] = specialists
+    elif args.tier == "auto":
+        concurrency_stages = TIER_SPECIALISTS["standard"]
+    else:
+        concurrency_stages = TIER_SPECIALISTS.get(args.tier, ())
+
+    effective_max_workers, resolved_preset, concurrency_warning = (
+        resolve_concurrency_settings(
+            max_workers=args.max_workers,
+            concurrency_preset=getattr(args, "concurrency_preset", "auto"),
+            stages=concurrency_stages,
+            default_harness=args.harness,
+            stage_harnesses=overrides,
+            model=model,
+            harness_models=harness_models or None,
+            stage_models=stage_models or None,
+            explicit_max_workers=bool(getattr(args, "_max_workers_explicit", False)),
+        )
+    )
+    if concurrency_warning and len(concurrency_stages) > 2:
+        print(f"Warning: {redact_text(concurrency_warning)}", file=sys.stderr)
+
     cancel_event = threading.Event()
     prev_sigint: Any = None
     prev_sigterm: Any = None
@@ -1057,7 +1124,8 @@ def _handle_run(args: argparse.Namespace) -> int:
             allow_default_model=allow_default_model,
             title=args.title,
             timeout_s=args.timeout,
-            max_workers=args.max_workers,
+            max_workers=effective_max_workers,
+            concurrency_preset=resolved_preset,
             specialists=specialists,
             tier=args.tier,
             sandbox_backend=args.sandbox_backend,
@@ -1177,6 +1245,38 @@ def _handle_eval(args: argparse.Namespace) -> int:
     if args.select_profile is not None and not is_ablation:
         raise ValueError("--select-profile requires --ablation or --profiles")
 
+    eval_profiles_selected = (
+        tuple(p.strip() for p in args.profiles.split(",") if p.strip())
+        if (is_ablation and args.profiles is not None)
+        else (DEFAULT_ABLATION_PROFILES if is_ablation else (args.profile,))
+    )
+    eval_stage_names: list[str] = []
+    max_eval_specs = 0
+    for prof_name in eval_profiles_selected:
+        prof_cfg = EVAL_PROFILES.get(prof_name)
+        if prof_cfg is not None:
+            specs_tuple = getattr(prof_cfg, "specialists", ()) or ()
+            max_eval_specs = max(max_eval_specs, len(specs_tuple))
+            for st in specs_tuple:
+                if st not in eval_stage_names:
+                    eval_stage_names.append(st)
+
+    effective_max_workers, _resolved_preset, concurrency_warning = (
+        resolve_concurrency_settings(
+            max_workers=args.max_workers,
+            concurrency_preset=getattr(args, "concurrency_preset", "auto"),
+            stages=eval_stage_names,
+            default_harness=args.harness,
+            stage_harnesses=overrides,
+            model=model,
+            harness_models=harness_models or None,
+            stage_models=stage_models or None,
+            explicit_max_workers=bool(getattr(args, "_max_workers_explicit", False)),
+        )
+    )
+    if concurrency_warning and max_eval_specs > 2:
+        print(f"Warning: {redact_text(concurrency_warning)}", file=sys.stderr)
+
     common_kwargs: dict[str, Any] = {
         "review_harness": args.harness,
         "review_model": model,
@@ -1194,7 +1294,7 @@ def _handle_eval(args: argparse.Namespace) -> int:
         "out_dir": args.out_dir,
         "sandbox_backend": args.sandbox_backend,
         "timeout_s": args.timeout,
-        "max_workers": args.max_workers,
+        "max_workers": effective_max_workers,
     }
 
     if is_ablation:
@@ -1279,6 +1379,10 @@ def _handle_compare(args: argparse.Namespace) -> int:
         raise ValueError(
             "--baseline-receipt and --baseline-profile are only supported in --manifest corpus mode"
         )
+
+    for cand in candidates:
+        for warn in getattr(cand, "warnings", ()):
+            print(f"Warning: {redact_text(str(warn))}", file=sys.stderr)
 
     title = args.title or str(matrix_meta.get("title") or "")
     judge_cfg = matrix_meta.get("judge") or {}
