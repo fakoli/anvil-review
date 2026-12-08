@@ -142,44 +142,6 @@ JUDGE_VERDICT_SCHEMA: dict[str, Any] = {
 }
 
 
-THREAD_REPLY_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "schema_version",
-        "verdict",
-        "reply_markdown",
-        "cited_path",
-        "cited_line",
-        "unreachability_proof",
-    ],
-    "properties": {
-        "schema_version": {
-            "type": "string",
-            "enum": ["1.0"],
-        },
-        "verdict": {
-            "type": "string",
-            "enum": ["maintained", "withdrawn", "clarified"],
-        },
-        "reply_markdown": {
-            "type": "string",
-        },
-        "cited_path": {
-            "type": ["string", "null"],
-        },
-        "cited_line": {
-            "type": ["integer", "null"],
-            "minimum": 1,
-        },
-        "unreachability_proof": {
-            "type": ["string", "null"],
-        },
-    },
-}
-
-
 CHARTER_GATE_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",

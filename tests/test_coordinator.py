@@ -2499,5 +2499,66 @@ def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
         assert direct_res["ok"] is True
         assert direct_res["verdict"] == "withdrawn"
         assert direct_res["downgraded"] is False
+
+        # Codex + OpenShell must inline THREAD_REPLY_SCHEMA in prompt and omit --output-schema.
+        codex_calls: list[tuple[list[str], str | None]] = []
+
+        class _FakeCodexOpenShellExecutor(SandboxExecutor):
+            def __init__(self) -> None:
+                self.config = SandboxConfig(backend="openshell")
+
+            def cancel(self) -> None:
+                return None
+
+            def execute(
+                self,
+                command: list[str],
+                *,
+                cwd: Path,
+                stdin_text: str | None = None,
+                env: Mapping[str, str] | None = None,
+                timeout_s: int = 300,
+                head_sha: str | None = None,
+                cancel_token: Any = None,
+            ) -> SandboxReceipt:
+                del cwd, env, timeout_s, head_sha, cancel_token
+                codex_calls.append((list(command), stdin_text))
+                return SandboxReceipt(
+                    backend="openshell",
+                    sandbox_name="sbx-codex",
+                    exit_code=0,
+                    stdout=json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "verdict": "maintained",
+                            "reply_markdown": "Confirmed zero-division path at `src/app.py:4`.",
+                            "cited_path": "src/app.py",
+                            "cited_line": 4,
+                            "unreachability_proof": None,
+                        }
+                    ),
+                    stderr="",
+                    duration_s=0.01,
+                )
+
+        codex_res = run_thread_reply_check(
+            repo=repo_dir,
+            head_sha=head_sha,
+            finding=finding,
+            reply_body="Verify under codex openshell",
+            repo_name="org/demo",
+            harness_name="codex",
+            model="gpt-5.4",
+            sandbox_backend="openshell",
+            executor=_FakeCodexOpenShellExecutor(),
+        )
+        assert codex_res["ok"] is True
+        assert codex_res["verdict"] == "maintained"
+        assert len(codex_calls) == 1
+        cmd_tokens, stdin_prompt = codex_calls[0]
+        assert "--output-schema" not in cmd_tokens
+        assert stdin_prompt is not None
+        assert "Return ONLY a single ```json fenced code block" in stdin_prompt
+        assert '"unreachability_proof"' in stdin_prompt
     finally:
         store.close()

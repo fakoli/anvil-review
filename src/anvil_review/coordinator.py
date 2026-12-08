@@ -32,6 +32,7 @@ from .harnesses import (
     validate_stage_value_map,
 )
 from .pipeline import (
+    _append_schema_instructions,
     _make_stage_command_executor,
     _run_stage,
     _should_pass_sandbox_executor,
@@ -1094,6 +1095,11 @@ def run_thread_reply_check(
         repo_name=repo_name,
         context_excerpt=context_excerpt,
     )
+    eff_schema: dict[str, Any] | None = THREAD_REPLY_SCHEMA
+    # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
+    if harness.name == "codex" and sandbox_backend == "openshell":
+        eff_schema = None
+        user_prompt = _append_schema_instructions(user_prompt, THREAD_REPLY_SCHEMA)
 
     stage_receipts: dict[str, dict[str, Any]] = {}
     receipts_lock = threading.Lock()
@@ -1150,7 +1156,7 @@ def run_thread_reply_check(
             timeout_s,
             model,
             effort,
-            json_schema=THREAD_REPLY_SCHEMA,
+            json_schema=eff_schema,
             cmd_executor=cmd_executor,
             cancel_event=cancel_event,
             sandbox_backend=sandbox_backend,
