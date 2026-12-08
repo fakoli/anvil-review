@@ -122,6 +122,7 @@ class RepoPolicy:
     contract_excerpts: dict[str, str] = field(default_factory=dict)
     charter_excerpt: str = ""
     charter_gate: CharterGateConfig = field(default_factory=CharterGateConfig)
+    label_rules: dict[str, list[str]] = field(default_factory=dict)
 
     def is_ignored(self, relpath: str) -> bool:
         """Return True when ``relpath`` matches any configured ignore glob pattern."""
@@ -603,6 +604,77 @@ def _parse_charter_gate(raw: Any, warnings: list[str]) -> CharterGateConfig:
     )
 
 
+_MAX_LABEL_LENGTH = 50
+
+
+def _has_ascii_control_char(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _parse_labels(raw: Any, warnings: list[str]) -> dict[str, list[str]]:
+    if not isinstance(raw, dict):
+        warnings.append(
+            "policy_config_invalid_field: labels must be a table; ignoring"
+        )
+        return {}
+    label_rules: dict[str, list[str]] = {}
+    for raw_label, raw_globs in raw.items():
+        if not isinstance(raw_label, str):
+            warnings.append(
+                f"policy_config_invalid_field: labels key {raw_label!r} must be a string; skipping"
+            )
+            continue
+        label = raw_label.strip()
+        if not label or len(label) > _MAX_LABEL_LENGTH or _has_ascii_control_char(raw_label):
+            warnings.append(
+                f"policy_config_invalid_field: labels.{raw_label!r} must be a non-empty safe "
+                f"label string (<= {_MAX_LABEL_LENGTH} chars, no control chars); skipping"
+            )
+            continue
+        if not isinstance(raw_globs, list) or not raw_globs:
+            warnings.append(
+                f"policy_config_invalid_field: labels[{label!r}] must be a non-empty list of "
+                "glob strings; skipping"
+            )
+            continue
+        globs: list[str] = []
+        for idx, item in enumerate(raw_globs):
+            if (
+                not isinstance(item, str)
+                or not item.strip()
+                or _has_ascii_control_char(item)
+            ):
+                warnings.append(
+                    f"policy_config_invalid_field: labels[{label!r}][{idx}] must be a "
+                    "non-empty glob string without control chars; skipping entry"
+                )
+                continue
+            globs.append(item.strip())
+        if not globs:
+            warnings.append(
+                f"policy_config_invalid_field: labels[{label!r}] contained no valid glob "
+                "patterns; skipping"
+            )
+            continue
+        label_rules[label] = globs
+    return label_rules
+
+
+def classify_labels(policy: RepoPolicy, active_files: Sequence[str]) -> list[str]:
+    """Return sorted unique label names matching any path in ``active_files``."""
+    if not policy.label_rules or not active_files:
+        return []
+    norm_files = [_normalize_relpath(str(p)) for p in active_files if p]
+    norm_files = [p for p in norm_files if p]
+    if not norm_files:
+        return []
+    matched: set[str] = set()
+    for label, globs in policy.label_rules.items():
+        if any(glob_match(pat, path) for pat in globs for path in norm_files):
+            matched.add(label)
+    return sorted(matched)
+
+
 def _parse_policy_toml(
     raw_bytes: bytes,
     warnings: list[str],
@@ -614,6 +686,7 @@ def _parse_policy_toml(
     PolicyDocsConfig,
     list[ContractDocRule],
     CharterGateConfig,
+    dict[str, list[str]],
 ]:
     ignore_paths: list[str] = []
     suppressions: list[SuppressionRule] = []
@@ -622,6 +695,7 @@ def _parse_policy_toml(
     policy_docs = PolicyDocsConfig()
     contract_docs: list[ContractDocRule] = []
     charter_gate = CharterGateConfig()
+    label_rules: dict[str, list[str]] = {}
 
     try:
         toml_text = raw_bytes.decode("utf-8")
@@ -638,6 +712,7 @@ def _parse_policy_toml(
             policy_docs,
             contract_docs,
             charter_gate,
+            label_rules,
         )
 
     try:
@@ -655,6 +730,7 @@ def _parse_policy_toml(
             policy_docs,
             contract_docs,
             charter_gate,
+            label_rules,
         )
 
     known_top_level = {
@@ -665,6 +741,7 @@ def _parse_policy_toml(
         "policy_docs",
         "contract_docs",
         "charter_gate",
+        "labels",
     }
     for key in sorted(set(parsed) - known_top_level):
         warnings.append(
@@ -687,6 +764,8 @@ def _parse_policy_toml(
         contract_docs = _parse_contract_docs(parsed["contract_docs"], warnings)
     if "charter_gate" in parsed:
         charter_gate = _parse_charter_gate(parsed["charter_gate"], warnings)
+    if "labels" in parsed:
+        label_rules = _parse_labels(parsed["labels"], warnings)
 
     return (
         ignore_paths,
@@ -696,6 +775,7 @@ def _parse_policy_toml(
         policy_docs,
         contract_docs,
         charter_gate,
+        label_rules,
     )
 
 
@@ -980,6 +1060,7 @@ def load_repo_policy(
     policy_docs = PolicyDocsConfig()
     contract_docs: list[ContractDocRule] = []
     charter_gate = CharterGateConfig()
+    label_rules: dict[str, list[str]] = {}
 
     config_bytes, config_warning = _read_blob_from_base(
         repo_path, base_sha, CONFIG_FILENAME
@@ -995,6 +1076,7 @@ def load_repo_policy(
             policy_docs,
             contract_docs,
             charter_gate,
+            label_rules,
         ) = _parse_policy_toml(config_bytes, warnings)
 
     workflow_files = _list_workflow_files_from_base(repo_path, base_sha)
@@ -1044,6 +1126,7 @@ def load_repo_policy(
         policy_docs=policy_docs,
         contract_docs=contract_docs,
         charter_gate=charter_gate,
+        label_rules=label_rules,
     )
 
     if active_files is not None:

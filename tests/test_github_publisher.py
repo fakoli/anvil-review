@@ -1816,3 +1816,76 @@ def test_publish_review_comment_reply_redacts_bounds_and_handles_errors(
         assert empty_res["status"] == "error"
     finally:
         store.close()
+
+
+def test_add_issue_labels_and_publisher_non_fatal_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    label_requests: list[tuple[str, str, Any]] = []
+    fail_labels = False
+
+    base_transport, state = _make_fake_github_transport()
+
+    def wrapping_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> HTTPResponse:
+        if method == "POST" and url.endswith("/labels"):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            label_requests.append((method, url, payload))
+            if fail_labels:
+                return HTTPResponse(422, {}, json.dumps({"message": "Label error"}).encode("utf-8"))
+            return HTTPResponse(200, {}, json.dumps([{"name": l} for l in (payload or {}).get("labels", [])]).encode("utf-8"))
+        return base_transport(method, url, headers, body)
+
+    client = _make_client(monkeypatch, wrapping_transport)
+
+    # Direct add_issue_labels validation checks
+    with pytest.raises(ValueError, match="non-empty"):
+        client.add_issue_labels(999, "acme/widget", 17, labels=[])
+    with pytest.raises(ValueError, match="control"):
+        client.add_issue_labels(999, "acme/widget", 17, labels=["bad\nlabel"])
+    with pytest.raises(ValueError, match="length <= 50"):
+        client.add_issue_labels(999, "acme/widget", 17, labels=["x" * 51])
+
+    store = QueueStore(tmp_path / "queue-labels.db")
+    pub = GitHubReviewPublisher(client, store)
+    job = _make_job(store)
+
+    res_ok = pub.on_completed(
+        job,
+        {
+            "round_number": 1,
+            "status": "completed",
+            "diff_summary": {"labels": ["docs", "security"]},
+            "summary": {"recommendation": "Approve", "blockers": 0},
+        },
+    )
+    assert res_ok["labels_applied"] == ["docs", "security"]
+    assert res_ok["warnings"] == []
+    assert len(label_requests) == 1
+    assert label_requests[0][1].endswith("/repos/acme/widget/issues/17/labels")
+    assert label_requests[0][2] == {"labels": ["docs", "security"]}
+
+    # Label API failure must NOT fail Check Run or summary comment publishing.
+    fail_labels = True
+    job2 = _make_job(store, pr_number=18)
+    res_fail = pub.on_completed(
+        job2,
+        {
+            "round_number": 1,
+            "status": "completed",
+            "labels": ["security"],
+            "summary": {"recommendation": "Approve", "blockers": 0},
+        },
+    )
+    assert res_fail["status"] == "completed"
+    assert res_fail["conclusion"] == "success"
+    assert res_fail["check_run_id"] is not None
+    assert res_fail["comment_id"] is not None
+    assert res_fail["labels_applied"] == []
+    assert any("Failed to apply PR labels" in w for w in res_fail["warnings"])
+    store.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import http.client
@@ -21,7 +22,7 @@ import urllib.request
 _LOGGER = logging.getLogger(__name__)
 
 _API_VERSION = "2022-11-28"
-_USER_AGENT = "anvil-review/2.2.0"
+_USER_AGENT = "anvil-review/2.3.0"
 _TOKEN_REFRESH_MARGIN_S = 60.0
 _MAX_JWT_TTL_S = 600
 _JWT_CLOCK_SKEW_S = 60
@@ -733,6 +734,43 @@ class GitHubAppClient:
             f"/repos/{repo}/issues/{issue_num}/comments",
             installation_id=installation_id,
             json_body={"body": body},
+        )
+
+    def add_issue_labels(
+        self,
+        installation_id: int,
+        repo_full_name: str,
+        issue_number: int,
+        *,
+        labels: Sequence[str],
+    ) -> Any:
+        """Add labels to a PR/issue via ``POST /repos/{repo}/issues/{issue_number}/labels``."""
+        repo = _validate_repo_full_name(repo_full_name)
+        issue_num = _validate_positive_int(issue_number, "issue_number")
+        if isinstance(labels, (str, bytes)) or not isinstance(labels, Sequence):
+            raise ValueError("labels must be a non-empty sequence of strings")
+        validated_labels: list[str] = []
+        seen: set[str] = set()
+        for raw_label in labels:
+            if not isinstance(raw_label, str) or _CONTROL_CHAR_RE.search(raw_label):
+                raise ValueError(
+                    "labels entries must be strings without control characters"
+                )
+            cleaned = raw_label.strip()
+            if not cleaned or len(cleaned) > 50:
+                raise ValueError(
+                    "labels entries must be non-empty strings of length <= 50"
+                )
+            if cleaned not in seen:
+                seen.add(cleaned)
+                validated_labels.append(cleaned)
+        if not validated_labels:
+            raise ValueError("labels must be a non-empty sequence of valid label strings")
+        return self.request(
+            "POST",
+            f"/repos/{repo}/issues/{issue_num}/labels",
+            installation_id=installation_id,
+            json_body={"labels": validated_labels},
         )
 
     def update_issue_comment(

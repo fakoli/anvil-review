@@ -259,6 +259,8 @@ class CoordinatorConfig:
     strict_specialists: bool = False
     include_repo_activity: bool = True
     bot_mention: str = "@anvil-review"
+    escalation_stage_model: str | None = None
+    generate_verification_plan: bool = False
 
     def __post_init__(self) -> None:
         reject_host_harness(
@@ -311,6 +313,10 @@ class CoordinatorConfig:
             self.stage_harnesses = dict(self.stage_harnesses)
         self.model = validate_model_name(self.model)
         self.effort = validate_effort_name(self.effort)
+        self.escalation_stage_model = validate_model_name(
+            self.escalation_stage_model,
+            field_name="escalation_stage_model",
+        )
         if self.harness_models is not None:
             self.harness_models = validate_stage_value_map(
                 self.harness_models,
@@ -2057,6 +2063,10 @@ class ReviewCoordinator:
 
                 effective_tier = job.tier_override or self.config.tier
                 pr_state = self._extract_pr_state(job)
+                run_verification_plan = bool(
+                    self.config.generate_verification_plan
+                    or job.action_reason == "issue_comment.test_plan"
+                )
                 raw_result = self._review_runner(
                     repo=prepared.checkout_dir,
                     base_ref=prepared.base_ref,
@@ -2070,6 +2080,8 @@ class ReviewCoordinator:
                     stage_models=self.config.stage_models,
                     stage_efforts=self.config.stage_efforts,
                     allow_default_model=self.config.allow_default_model,
+                    escalation_stage_model=self.config.escalation_stage_model,
+                    generate_verification_plan=run_verification_plan,
                     title=pr_title,
                     timeout_s=self.config.timeout_s,
                     max_workers=self.config.stage_max_workers,

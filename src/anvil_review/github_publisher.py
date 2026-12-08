@@ -1203,6 +1203,40 @@ class GitHubReviewPublisher:
             details_url=resolved_details_url,
         )
 
+        raw_labels: Any = None
+        diff_summary = result.get("diff_summary")
+        if isinstance(diff_summary, Mapping) and diff_summary.get("labels"):
+            raw_labels = diff_summary.get("labels")
+        elif result.get("labels"):
+            raw_labels = result.get("labels")
+        labels_to_apply: list[str] = []
+        if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes)):
+            seen_labels: set[str] = set()
+            for item in raw_labels:
+                if isinstance(item, str) and item.strip():
+                    cleaned = item.strip()
+                    if cleaned not in seen_labels:
+                        seen_labels.add(cleaned)
+                        labels_to_apply.append(cleaned)
+
+        labels_applied: list[str] = []
+        if labels_to_apply and hasattr(self._client, "add_issue_labels"):
+            try:
+                self._client.add_issue_labels(
+                    installation_id,
+                    repo,
+                    pr_number,
+                    labels=labels_to_apply,
+                )
+                labels_applied = list(labels_to_apply)
+            except Exception as exc:
+                warn_msg = redact_text(
+                    f"Failed to apply PR labels {labels_to_apply!r} on {repo}#{pr_number}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                _LOGGER.warning("%s", warn_msg)
+                warnings.append(warn_msg)
+
         return redact_data(
             {
                 "status": "completed",
@@ -1219,6 +1253,7 @@ class GitHubReviewPublisher:
                 "inline_posted": inline_posted,
                 "inline_fallback_used": inline_fallback_used,
                 "review_id": review_id,
+                "labels_applied": labels_applied,
                 "warnings": warnings,
             }
         )

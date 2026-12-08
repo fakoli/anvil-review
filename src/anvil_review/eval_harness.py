@@ -1469,7 +1469,14 @@ def _extract_case_latency_s(
                     spec_durs = [
                         float(art.get("duration_s", 0.0))
                         for name, art in stages.items()
-                        if name not in {"charter_gate", "explorer", "evidence_provenance", "verifier_judge"}
+                        if name
+                        not in {
+                            "charter_gate",
+                            "explorer",
+                            "evidence_provenance",
+                            "verifier_judge",
+                            "verification_plan",
+                        }
                         and isinstance(art, Mapping)
                         and _is_finite_number(art.get("duration_s", 0.0))
                     ]

@@ -161,7 +161,14 @@ def profile_case_dir(
     specialist_names = [
         n
         for n in ordered_names
-        if n not in {"charter_gate", "explorer", "evidence_provenance", "verifier_judge"}
+        if n
+        not in {
+            "charter_gate",
+            "explorer",
+            "evidence_provenance",
+            "verifier_judge",
+            "verification_plan",
+        }
     ]
     stage_2_durations = {n: round(rnd.stages[n].duration_s, 3) for n in specialist_names}
     completed_stage_2_durations = {

@@ -41,7 +41,7 @@ anvil-review run ... \
   --stage-effort verifier_judge=high
 ```
 
-Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), `verifier_judge`, and (on `serve` PR review-thread replies) `thread_reply` (which falls back to `verifier_judge` when unset). See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
+Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), opt-in isolated `evidence_provenance`, `verifier_judge`, Stage 3.5 `verification_plan`, and (on `serve` PR review-thread replies) `thread_reply` (which falls back to `verifier_judge` when unset). See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
 
 ---
 
@@ -91,6 +91,8 @@ Run adversarial review and render Case File.
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
 | `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
 | `--evidence-provenance` | `False` | Enable opt-in isolated `evidence_provenance` pass comparing `pr_body` against `diff_ctx` facts (blind stages still exclude `pr_body`). |
+| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds (`high_risk_files`, `total_lines >= 400`, `active_files >= 10`, `subsystems >= 3`, or `prefilter_blockers > 0`). |
+| `--verification-plan` | `False` | Generate a blind Stage 3.5 post-`Approve` live/hardware verification plan when `blockers == 0`. |
 | `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
 | `--host-dir HOST_DIR` | `None` | Work-order directory for `host`-delegated stages (default: `<out>/.host`; must be outside `--repo` and must not equal or enclose `--repo` or `--out`). |
 | `--trust {trusted,untrusted}` | `"trusted"` | Input trust classification (`untrusted` rejects `--harness host` with exit `2`). |
@@ -169,6 +171,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--check-name CHECK_NAME` | `"Anvil Review"` | GitHub Check Run name. |
 | `--max-inline-comments N` | `5` | Maximum inline review comments per round. |
 | `--no-repo-activity` | `False` | Disable bounded Stage 0 repo activity / overlap surfacing in explorer prompts. |
+| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds. |
 | `--check-config` | `False` | Validate configuration (OpenShell enforcement, `host` harness rejection, model pinning, and GitHub App credentials) and exit without binding ports (`2` on invalid config). |
 | `--json` | `False` | Emit JSON output. |
 

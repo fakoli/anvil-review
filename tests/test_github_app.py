@@ -1514,3 +1514,122 @@ def test_handle_webhook_request_enqueues_reply_finding_concurrently(tmp_path: Pa
         )
     finally:
         store.close()
+
+
+def test_issue_comment_test_plan_routing_and_coordinator_wiring(tmp_path: Path) -> None:
+    from anvil_review.coordinator import CoordinatorConfig, ReviewCoordinator
+
+    payload_plan = {
+        "action": "created",
+        "repository": {"full_name": "org/repo"},
+        "issue": {"number": 55, "pull_request": {"url": "https://api.github.com/repos/org/repo/pulls/55"}},
+        "comment": {"body": "Please run @anvil-review test-plan after merge checks."},
+        "sender": {"login": "alice", "type": "User"},
+    }
+    decision_plan = route_github_event("issue_comment", payload_plan)
+    assert decision_plan.action == "trigger_review"
+    assert decision_plan.reason == "issue_comment.test_plan"
+
+    # Regular mention stays issue_comment.mention (not test_plan).
+    payload_regular = {
+        **payload_plan,
+        "comment": {"body": "Hey @anvil-review please re-review"},
+    }
+    decision_regular = route_github_event("issue_comment", payload_regular)
+    assert decision_regular.action == "trigger_review"
+    assert decision_regular.reason == "issue_comment.mention"
+
+    # Substring like test-planner must NOT match test-plan trigger.
+    payload_partial = {
+        **payload_plan,
+        "comment": {"body": "Hey @anvil-review test-planner"},
+    }
+    decision_partial = route_github_event("issue_comment", payload_partial)
+    assert decision_partial.reason == "issue_comment.mention"
+
+    # Webhook -> QueueStore -> ReviewCoordinator sets generate_verification_plan=True + escalation_stage_model.
+    store = QueueStore(tmp_path / "coord.db")
+    cfg = GitHubAppConfig(
+        app_id="1",
+        webhook_secret="sec-tp",
+        bind_port=0,
+        cases_dir=tmp_path / "cases",
+    )
+    raw_body = json.dumps(payload_plan).encode("utf-8")
+    headers = {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "deliv-tp-55",
+        "X-Hub-Signature-256": _sign("sec-tp", raw_body),
+    }
+    status_code, resp = handle_webhook_request(cfg, headers, raw_body, queue_store=store)
+    assert status_code == 202
+    assert resp["reason"] == "issue_comment.test_plan"
+
+    jobs = store.list_jobs(repo_full_name="org/repo", pr_number=55)
+    assert len(jobs) == 1
+    assert jobs[0].action_reason == "issue_comment.test_plan"
+
+    # Prepare a tiny bare git repo so ReviewCoordinator can run its mock runner.
+    repo = tmp_path / "origin"
+    repo.mkdir()
+    import subprocess
+
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "pr-55")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-m", "head")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    store.update_job_status(jobs[0].job_id, "failed") if False else None
+    job_run, _ = store.enqueue_job(
+        "org/repo",
+        56,
+        head_sha,
+        base_ref="main",
+        action_reason="issue_comment.test_plan",
+        allow_rerun=True,
+    )
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _fake_runner(**kwargs: Any) -> dict[str, Any]:
+        seen_kwargs.append(kwargs)
+        return {
+            "ok": True,
+            "case_id": "c-tp-56",
+            "round_number": 1,
+            "status": "completed",
+            "summary": {"recommendation": "Approve", "blockers": 0},
+        }
+
+    coord_cfg = CoordinatorConfig(
+        cases_dir=tmp_path / "cases",
+        sandbox_backend="local",
+        allow_unsandboxed_reviews=True,
+        harness_name="mock",
+        escalation_stage_model="opus-escalated",
+        repos_dir=tmp_path,
+    )
+    coord = ReviewCoordinator(
+        store,
+        config=coord_cfg,
+        review_runner=_fake_runner,
+        repo_resolver=lambda _j: repo,
+    )
+    try:
+        coord._execute_job(job_run)
+        assert len(seen_kwargs) == 1
+        assert seen_kwargs[0]["generate_verification_plan"] is True
+        assert seen_kwargs[0]["escalation_stage_model"] == "opus-escalated"
+    finally:
+        store.close()

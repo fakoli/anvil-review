@@ -17,6 +17,7 @@ from anvil_review.policy import (
     SuppressionRule,
     TierThresholds,
     _is_safe_repo_relpath,
+    classify_labels,
     load_repo_policy,
     resolve_contract_docs,
 )
@@ -895,3 +896,58 @@ def test_charter_gate_config_parsing_validation_and_base_sha_isolation(tmp_path:
     non_table_policy = load_repo_policy(repo, "HEAD")
     assert non_table_policy.charter_gate == CharterGateConfig()
     assert any("charter_gate must be a table" in w for w in non_table_policy.warnings)
+
+
+def test_labels_toml_parsing_from_base_sha_only_and_classify_labels(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "labels-repo")
+    base_sha = _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[labels]\n"
+                'security = ["src/auth/**", ".github/workflows/**"]\n'
+                'docs = ["docs/**/*.md", "README.md"]\n'
+                'tests = ["tests/**"]\n'
+                '"invalid\\nlabel" = ["src/**"]\n'
+                '"' + ("x" * 51) + '" = ["src/**"]\n'
+                'empty_globs = []\n'
+                'bad_glob_entry = ["valid/*.py", "", "bad\\u0000glob"]\n'
+                'not_a_list = "src/**"\n'
+            ),
+            "src/auth/login.py": "def login(): pass\n",
+            "docs/guide.md": "# Guide\n",
+        },
+        "base labels config",
+    )
+    # Head commit tampers with [labels]; load_repo_policy(base_sha) must ignore it.
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[labels]\n"
+                'tampered = ["**"]\n'
+            ),
+        },
+        "head tamper labels",
+    )
+
+    policy = load_repo_policy(repo, base_sha)
+    assert policy.label_rules == {
+        "security": ["src/auth/**", ".github/workflows/**"],
+        "docs": ["docs/**/*.md", "README.md"],
+        "tests": ["tests/**"],
+        "bad_glob_entry": ["valid/*.py"],
+    }
+    assert any("invalid" in w or "safe label" in w for w in policy.warnings)
+    assert any("empty_globs" in w for w in policy.warnings)
+    assert any("bad_glob_entry" in w for w in policy.warnings)
+    assert any("not_a_list" in w for w in policy.warnings)
+
+    matched = classify_labels(
+        policy,
+        ["docs/nested/arch.md", "src/auth/token.py", "src/auth/session.py", "other.txt"],
+    )
+    assert matched == ["docs", "security"]
+    assert classify_labels(policy, ["unmatched/file.rs"]) == []
+    assert classify_labels(policy, []) == []
+

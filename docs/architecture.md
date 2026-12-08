@@ -31,6 +31,8 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
                                │   • light: 2 specialists           │
                                │   • standard: 3 specialists        │
                                │   • deep: 4 specialists            │
+                               │   • (+ opt-in evidence_provenance  │
+                               │     strictly isolated <pr_body>)   │
                                └──────────────────┬─────────────────┘
                                                   ▼
                                ┌────────────────────────────────────┐
@@ -43,6 +45,7 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
                                ┌────────────────────────────────────┐
                                │ Stage 3: Skeptical Verifier Judge  │
                                │   • Re-opens every cited file:line │
+                               │   • Optional medium_high escalation│
                                │   • Emits JUDGE_VERDICT_SCHEMA JSON│
                                └──────────────────┬─────────────────┘
                                                   ▼
@@ -52,6 +55,10 @@ Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `mode
                                │   • Hunk eligibility & dedup       │
                                │   • Suppressions & inline cap (5)  │
                                └──────────────────┬─────────────────┘
+                                                  ▼
+                                   (opt-in Stage 3.5 if Approve:
+                                    blind verification_plan)
+                                                  │
                                                   ▼
                                ┌────────────────────────────────────┐
                                │ Redact + Atomic Case Store +       │
@@ -107,9 +114,9 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
   - If the PR was rebased, amended, or force-pushed (`merge-base --is-ancestor` fails or commit is missing), `_collect_delta_detail` sets `delta_mode = "rebased_fallback"` and attaches `git range-diff` output for Stage 1 Explorer when available, while blind Stage 2/3 prompts omit `range-diff` (to prevent commit subjects/messages from leaking) and direct reviewers to re-verify against the full merge-base diff without crashing.
   - Stage 2 specialists receive `## Stage 2 Incremental Focus` directing adversarial depth onto `delta_diff` hunks and affected callers while preserving unresolved persisting findings; Stage 3 `verifier_judge` receives a bounded, sanitized, dynamically fenced `## Convergence Guard (Prior Decisions & Disproved Claims)` suffix to prevent re-raising previously disproved claims or oscillating across rounds.
 - **Blind separation of duties & canonical shared prefix (`context_pack.py`, `prompts.py`):**
-  - Stage 0 (`context_pack.build_context_pack`) pre-stages bounded snapshots of small modified files (`<= 250` lines, `<= 24 KB` total), `collect_function_context_diff` (`git diff -W`, `<= 16 KB`) for skipped large files without altering inline `-U3` hunk parsing, stdlib `ast` / regex symbol caller lookups via `git grep` (`<= 20` matches / `<= 12 KB`), and sibling test filenames, wrapped in dynamic-fence `<untrusted_repo_context>` delimiters.
-  - Only Stage 1 (`explorer`) sees the PR `title` and `commit_log`.
-  - Stage 2 specialists and Stage 3 (`verifier_judge`) share a canonical immutable prefix (`build_blind_shared_prefix`: blind target metadata, `diff_stat`, budget notice, language hints, sorted `Trusted-Base Repository Policy`, optional `Stage 0 Context Pack`, Round 2+ `Incremental Delta Since Previous Round` and sanitized/fenced `Prior Round Findings & Resolved Summary`, and `Full Diff Against Base`) placed strictly ahead of any `Stage 1 Explorer Dossier`, `Stage 2 Incremental Focus`, sorted `specialist_reports`, `Convergence Guard`, and per-stage `## System Role` instructions in harness stdin payloads (`harnesses._format_role_and_prompt`), while `serialize_json_schema` emits canonical `sort_keys=True` schemas. `pr_body` is accepted for caller compatibility and intentionally ignored by `build_stage_prompt`.
+  - Stage 0 (`context_pack.build_context_pack`) pre-stages bounded snapshots of small modified files (`<= 250` lines, `<= 24 KB` total), `collect_function_context_diff` (`git diff -W`, `<= 16 KB`) for skipped large files without altering inline `-U3` hunk parsing, stdlib `ast` / regex symbol caller lookups via `git grep` (`<= 20` matches / `<= 12 KB`), and sibling test filenames, wrapped in dynamic-fence `<untrusted_repo_context>` delimiters. `repo_index.py` also populates bounded sibling PR overlaps, recent base commits, and closed-item FTS5 matches inside `<untrusted_repo_activity>` (max `4 KB`) for Stage 1 `explorer` unless `--no-repo-activity` is passed.
+  - Only Stage 1 (`explorer`) sees the PR `title` and `commit_log`; only opt-in isolated `evidence_provenance` sees `<untrusted_pr_body>` (zero authority to suppress or downgrade code findings).
+  - Stage 2 code specialists, `charter_gate`, `verifier_judge`, `thread_reply`, and Stage 3.5 `verification_plan` stay 100% blind to `pr_body`: `build_blind_shared_prefix` contains only code/diff/policy context (`pr_body` is ignored by `build_stage_prompt` for all blind stages), while `serialize_json_schema` emits canonical `sort_keys=True` schemas and Stage 0/4 `security_audit` telemetry tracks boundary enforcement and neutralized XML markers.
 
 ## 3. Stage 2.5 Pre-Filter, Stage 3 Judge Schema & Stage 4 Verification Gate
 
@@ -150,7 +157,7 @@ Stage 4 (`src/anvil_review/verify.py`) is a zero-LLM deterministic gate consisti
 
 Two trust rules keep a pull request from influencing its own review:
 
-- **Repository policy and contract docs come from the base commit.** `src/anvil_review/policy.py` reads `.anvil-review.toml`, workflow filenames, bounded `AGENTS.md` / `CONTRIBUTING.md` excerpts, `[policy_docs]` (`always_include`, `charter_doc`), and active-file-matched `[[contract_docs]]` exclusively from `base_sha` via `git ls-tree` and `git show`. PR branches cannot inject ignore rules, suppressions, contract prose, charter gates, or prompt overrides. Policy and contract prose reaches reviewers only inside `<untrusted_repo_policy source="base_sha" ...>` delimiters.
+- **Repository policy and contract docs come from the base commit.** `src/anvil_review/policy.py` reads `.anvil-review.toml`, `[labels]` rules, workflow filenames, bounded `AGENTS.md` / `CONTRIBUTING.md` excerpts, `[policy_docs]` (`always_include`, `charter_doc`), and active-file-matched `[[contract_docs]]` exclusively from `base_sha` via `git ls-tree` and `git show`. PR branches cannot inject ignore rules, suppressions, contract prose, charter gates, `[labels]` overrides, or prompt overrides. Policy and contract prose reaches reviewers only inside `<untrusted_repo_policy source="base_sha" ...>` delimiters.
 - **Models are pinned by the operator.** Harness, model, and effort bindings come only from CLI flags and operator environment variables, never from repository files. Non-`mock` stages fail closed (exit `2`) unless every stage resolves an explicit model or `--allow-default-model` is set.
 
 The full `.anvil-review.toml` schema, model-precedence rules, and environment variables are documented in [Configuration](configuration.md).
