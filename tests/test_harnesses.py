@@ -328,7 +328,7 @@ def test_agy_uses_real_stream_json_wire_format(
     assert cmd[cmd.index("--input-format") + 1] == "stream-json"
     assert cmd[cmd.index("--output-format") + 1] == "stream-json"
     assert "--disable-slash-commands" in cmd
-    assert cmd[cmd.index("--settings") + 1] == '{"enableTerminalSandbox":true}'
+    assert cmd[cmd.index("--settings") + 1] == '{"enableTerminalSandbox":true,"permissions":{"deny":["command(*)"]}}'
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == schema
     assert all("LARGE_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
     assert all("SYS_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
@@ -428,7 +428,7 @@ def test_pi_command_hardened_stdin_and_schema_prompt_fallback(tmp_path: Path) ->
     assert cmd[0] == "pi"
     assert "-p" in cmd
     assert "--no-session" in cmd
-    assert cmd[cmd.index("--mode") + 1] == "text"
+    assert cmd[cmd.index("--mode") + 1] == "json"
     assert cmd[cmd.index("--tools") + 1] == "read,grep,ls"
     assert "find" not in cmd[cmd.index("--tools") + 1].split(",")
     assert "--no-extensions" in cmd
@@ -468,6 +468,106 @@ def test_pi_command_hardened_stdin_and_schema_prompt_fallback(tmp_path: Path) ->
     assert "HUGE_DIFF" in seen_stdin[0]
     assert "```json" in seen_stdin[0]
     assert '"required":["ok"]' in seen_stdin[0]
+
+    # PiHarness extracts final assistant text, resolved_model, and token/cache telemetry from --mode json
+    pi_ndjson = "\n".join(
+        [
+            json.dumps({"type": "session", "id": "s1"}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps({"type": "tool_execution_start", "toolName": "read"}),
+            json.dumps({"type": "tool_execution_end", "toolName": "read"}),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "provider": "anvil",
+                        "model": "llm.primary",
+                        "stopReason": "toolUse",
+                        "content": [{"type": "text", "text": "checking files"}],
+                        "usage": {"input": 1000, "cacheRead": 500, "output": 80},
+                    },
+                }
+            ),
+            json.dumps({"type": "turn_start"}),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "provider": "anvil",
+                        "model": "llm.primary",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "No issues.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```"}],
+                        "usage": {"input": 200, "cacheRead": 1500, "output": 120},
+                    },
+                }
+            ),
+            json.dumps({"type": "agent_end"}),
+        ]
+    )
+    pi_json_res = PiHarness().run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, pi_ndjson, ""),
+    )
+    assert pi_json_res.exit_code == 0
+    assert pi_json_res.stdout.startswith("No issues.")
+    assert pi_json_res.resolved_model == "anvil/llm.primary"
+    assert pi_json_res.telemetry is not None
+    assert pi_json_res.telemetry.turn_count == 2
+    assert pi_json_res.telemetry.tool_call_count == 1
+    assert pi_json_res.telemetry.input_tokens == 3200
+    assert pi_json_res.telemetry.cached_input_tokens == 2000
+    assert pi_json_res.telemetry.output_tokens == 200
+
+    # Split cacheWrite accounting and OpenAI-inclusive non-double-counting
+    pi_split_and_openai = "\n".join(
+        [
+            json.dumps({"type": "session", "version": 3}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input": 100,
+                            "cacheRead": 500,
+                            "cacheWrite": 400,
+                            "output": 50,
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 800,
+                            "output_tokens": 25,
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    pi_split_res = PiHarness().run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, pi_split_and_openai, ""),
+    )
+    assert pi_split_res.telemetry is not None
+    assert pi_split_res.telemetry.input_tokens == 2000
+    assert pi_split_res.telemetry.cached_input_tokens == 1300
+    assert pi_split_res.telemetry.output_tokens == 75
 
 
 def test_mock_harness_schema_and_custom_executor(tmp_path: Path) -> None:

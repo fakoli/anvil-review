@@ -128,6 +128,7 @@ Run adversarial review and render Case File.
 | `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
 | `--host-dir HOST_DIR` | `None` | Work-order directory for `host`-delegated stages (default: `<out>/.host`; must be outside `--repo` and must not equal or enclose `--repo` or `--out`). |
 | `--trust {trusted,untrusted}` | `"trusted"` | Input trust classification (`untrusted` rejects `--harness host` with exit `2`). |
+| `--no-user-config` | `False` | Ignore operator defaults from `~/.config/anvil-review/config.toml` (`ANVIL_REVIEW_NO_USER_CONFIG=1`). |
 | `--json` | `False` | Emit JSON summary. |
 
 ### `anvil-review render`

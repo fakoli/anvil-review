@@ -62,7 +62,7 @@ extra:
       link: https://github.com/fakoli/anvil-review
       name: Anvil Review on GitHub
 
-copyright: MIT licensed · Anvil Review (v0.2.3-beta.1)
+copyright: MIT licensed · Anvil Review (v0.2.4-beta.1)
 
 markdown_extensions:
   - admonition

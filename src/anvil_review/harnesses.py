@@ -1178,7 +1178,7 @@ class AgyHarness(ReviewHarness):
             "stream-json",
             "--disable-slash-commands",
             "--settings",
-            '{"enableTerminalSandbox":true}',
+            '{"enableTerminalSandbox":true,"permissions":{"deny":["command(*)"]}}',
         ]
         schema_str = _normalize_json_schema(json_schema)
         if schema_str:
@@ -1382,6 +1382,39 @@ class AgyHarness(ReviewHarness):
         )
 
 
+_PI_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "session",
+        "agent_start",
+        "agent_end",
+        "turn_start",
+        "turn_end",
+        "message_start",
+        "message_update",
+        "message_end",
+        "tool_execution_start",
+        "tool_execution_end",
+    }
+)
+
+
+def _extract_pi_message_text(msg: Mapping[str, Any]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, Sequence):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        if block.get("type") == "text":
+            txt = block.get("text")
+            if isinstance(txt, str) and txt.strip():
+                parts.append(txt.strip())
+    return "\n".join(parts).strip()
+
+
 class PiHarness(ReviewHarness):
     """Direct Pi CLI adapter restricted to read-only built-in tools with untrusted repo isolation."""
 
@@ -1400,12 +1433,13 @@ class PiHarness(ReviewHarness):
         output_file: str | None = None,
         json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
+        del cwd, output_file
         cmd = [
             self.binary,
             "-p",
             "--no-session",
             "--mode",
-            "text",
+            "json",
             "--tools",
             "read,grep,ls",
             "--no-extensions",
@@ -1430,6 +1464,145 @@ class PiHarness(ReviewHarness):
         combined = _format_role_and_prompt(prompt, system_prompt)
         schema_str = _normalize_json_schema(json_schema)
         return _append_schema_instructions(combined, schema_str)
+
+    def _uses_json_output(self, cmd: Sequence[str]) -> bool:
+        for idx, token in enumerate(cmd):
+            if token == "--mode" and idx + 1 < len(cmd):
+                return cmd[idx + 1] == "json"
+        return False
+
+    def _extract_stdout(self, stdout: str) -> str:
+        objs = _iter_json_objects(stdout)
+        saw_pi_event = False
+        final_text: str | None = None
+        last_nonempty_text: str | None = None
+        for obj in objs:
+            ev_type = obj.get("type")
+            if isinstance(ev_type, str) and ev_type in _PI_EVENT_TYPES:
+                saw_pi_event = True
+            if ev_type != "message_end":
+                continue
+            msg = obj.get("message")
+            if not isinstance(msg, Mapping) or msg.get("role") != "assistant":
+                continue
+            txt = _extract_pi_message_text(msg)
+            if not txt:
+                continue
+            last_nonempty_text = txt
+            if msg.get("stopReason") != "toolUse":
+                final_text = txt
+        if final_text is not None:
+            return final_text
+        if last_nonempty_text is not None:
+            return last_nonempty_text
+        if saw_pi_event:
+            return ""
+        return stdout.strip()
+
+    def _extract_resolved_model(self, stdout: str, stderr: str = "") -> str | None:
+        del stderr
+        resolved: str | None = None
+        for obj in _iter_json_objects(stdout):
+            if obj.get("type") != "message_end":
+                continue
+            msg = obj.get("message")
+            if not isinstance(msg, Mapping) or msg.get("role") != "assistant":
+                continue
+            raw_model = msg.get("model")
+            if not isinstance(raw_model, str) or not raw_model.strip():
+                continue
+            model_name = raw_model.strip()
+            provider = msg.get("provider")
+            if (
+                isinstance(provider, str)
+                and provider.strip()
+                and "/" not in model_name
+            ):
+                resolved = f"{provider.strip()}/{model_name}"
+            else:
+                resolved = model_name
+        return resolved
+
+    def _extract_telemetry(
+        self,
+        raw_stdout: str,
+        stderr: str = "",
+        *,
+        prompt_chars: int = 0,
+        output_chars: int = 0,
+        json_output: bool = True,
+    ) -> StageTelemetry:
+        del stderr
+        if not json_output:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+        objs = _iter_json_objects(raw_stdout)
+        turn_count = 0
+        tool_calls = 0
+        saw_events = False
+        total_input = 0
+        total_cached = 0
+        total_out = 0
+        saw_in = False
+        saw_cached = False
+        saw_out = False
+
+        for obj in objs:
+            ev_type = obj.get("type")
+            if isinstance(ev_type, str) and ev_type in _PI_EVENT_TYPES:
+                saw_events = True
+            if ev_type == "turn_start":
+                turn_count += 1
+            elif ev_type == "tool_execution_start":
+                tool_calls += 1
+            elif ev_type == "message_end":
+                msg = obj.get("message")
+                if not isinstance(msg, Mapping) or msg.get("role") != "assistant":
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, Mapping):
+                    continue
+                if (
+                    "input" in usage
+                    or "cacheRead" in usage
+                    or "cacheWrite" in usage
+                    or "output" in usage
+                ):
+                    ui = _nonneg_int(usage.get("input"))
+                    uc = _nonneg_int(usage.get("cacheRead"))
+                    uw = _nonneg_int(usage.get("cacheWrite"))
+                    uo = _nonneg_int(usage.get("output"))
+                    if ui is not None or uc is not None or uw is not None:
+                        total_input += (ui or 0) + (uc or 0) + (uw or 0)
+                        saw_in = True
+                    if uc is not None:
+                        total_cached += uc
+                        saw_cached = True
+                    if uo is not None:
+                        total_out += uo
+                        saw_out = True
+                else:
+                    ui, uc, uo = _extract_usage_tokens(usage)
+                    if ui is not None:
+                        total_input += ui
+                        saw_in = True
+                    if uc is not None:
+                        total_cached += uc
+                        saw_cached = True
+                    if uo is not None:
+                        total_out += uo
+                        saw_out = True
+
+        if not saw_events:
+            return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
+        return StageTelemetry(
+            prompt_chars=prompt_chars,
+            output_chars=output_chars,
+            turn_count=turn_count if turn_count > 0 else None,
+            tool_call_count=tool_calls,
+            input_tokens=total_input if saw_in else None,
+            cached_input_tokens=total_cached if saw_cached else None,
+            output_tokens=total_out if saw_out else None,
+        )
 
 
 class MockHarness(ReviewHarness):

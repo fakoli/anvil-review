@@ -107,7 +107,7 @@ The returned dictionary includes `summary` (`recommendation`, `blockers`, `shoul
 | --- | --- | --- |
 | `collect_function_context_diff(repo, base_ref, head_ref="HEAD", ...)` | `anvil_review.git_context` | Collects bounded `git diff -W` function context (`max_bytes=16_384`). |
 | `is_safe_repo_relpath(path)` | `anvil_review.git_context` | Rejects unsafe paths (`/`, `\`, `..`, NUL, control chars, `.git` segments). |
-| `build_context_pack(repo, diff_ctx, ...)` | `anvil_review.context_pack` | Pre-stages file snapshots (`<= 250` lines), symbol `git grep` callers, and sibling tests. |
+| `build_context_pack(repo, diff_ctx, ...)` | `anvil_review.context_pack` | Pre-stages file snapshots (`<= 400` lines), Diff-Rooted Impact Map, symbol `git grep` callers, and sibling tests. |
 | `load_repo_policy(repo, base_ref, *, active_files=None)` | `anvil_review.policy` | Loads `.anvil-review.toml`, `[policy_docs]`, and workflow names strictly from `base_sha`. |
 | `resolve_contract_docs(repo, policy, active_files, ...)` | `anvil_review.policy` | Resolves `always_include` and matching `[[contract_docs]]` blobs at `base_sha`. |
 | `classify_labels(policy, active_files)` | `anvil_review.policy` | Matches `active_files` against `[labels]` glob rules. |

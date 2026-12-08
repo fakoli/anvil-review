@@ -1364,3 +1364,15 @@ def test_prompts_enforce_repository_boundary_instruction() -> None:
         assert "site-packages" in prompt, f"missing external-path restriction on {stage}"
     assert "Repository boundary:" in _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT
     assert "site-packages" in _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT
+
+
+def test_stage2_and_judge_enforce_diff_first_context_discipline() -> None:
+    """Ensure Stage 2 specialists and Stage 3 judge prioritize diff + Stage 0 Context Pack."""
+    from anvil_review.prompts import _STAGE2_SPECIALIST_KEYS, _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT
+
+    for key in (*_STAGE2_SPECIALIST_KEYS, "verifier_judge"):
+        assert "Diff-first review discipline:" in _SYSTEM_PROMPTS[key]
+        assert "Diff-Rooted Impact Map" in _SYSTEM_PROMPTS[key]
+    assert "Diff-first review discipline:" in _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT
+    assert "Diff-first review discipline:" not in _SYSTEM_PROMPTS["explorer"]
+    assert "Diff-first review discipline:" not in _SYSTEM_PROMPTS["charter_gate"]

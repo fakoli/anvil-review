@@ -2,7 +2,7 @@
 
 This guide walks you from a clean Python 3.12+ environment to running `anvil-review` across your coding-agent harnesses and repositories.
 
-> **Beta status (`v0.2.3-beta.1`).** Core offline tests, deterministic receipt validation, and repository integrations pass. Full 21-PR live corpus re-benchmarking against the frozen Opus 5.5 receipt precedes a stable release.
+> **Beta status (`v0.2.4-beta.1`).** Core offline tests, deterministic receipt validation, and repository integrations pass. Full 21-PR live corpus re-benchmarking against the frozen Opus 5.5 receipt precedes a stable release.
 
 ## 1. Install `anvil-review`
 
