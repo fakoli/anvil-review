@@ -932,3 +932,74 @@ def test_list_check_runs_single_page_pagination_validation_and_redaction(
         with pytest.raises(GitHubAPIError) as bad_err:
             client.list_check_runs(42, "org/repo", "abc123")
         assert bad_err.value.status_code == 502
+
+
+def test_review_comment_client_methods_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def transport(
+        method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> HTTPResponse:
+        del headers
+        payload = json.loads(body.decode("utf-8")) if body else None
+        calls.append((method, url, payload))
+        if method == "POST" and url.endswith("/access_tokens"):
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps(
+                    {
+                        "token": "ghs_tok_review_comment",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    }
+                ).encode("utf-8"),
+            )
+        if method == "GET" and url.endswith("/repos/org/repo/pulls/comments/555"):
+            return HTTPResponse(
+                200,
+                {},
+                json.dumps({"id": 555, "body": "<!-- anvil-review:finding=fp1 -->"}).encode("utf-8"),
+            )
+        if method == "POST" and url.endswith("/repos/org/repo/pulls/12/comments/555/replies"):
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"id": 556, "body": (payload or {}).get("body", "")}).encode("utf-8"),
+            )
+        return HTTPResponse(404, {}, json.dumps({"message": "Not Found"}).encode("utf-8"))
+
+    monkeypatch.setattr(
+        "anvil_review.github_client.generate_app_jwt",
+        lambda app_id, pem, now=None, ttl_s=540: "eyJtest.eyJclaims.sig",
+    )
+    client = GitHubAppClient(
+        app_id="42",
+        private_key_pem="FAKE-PEM-NOT-REAL",
+        transport=transport,
+        max_retries=0,
+    )
+
+    fetched = client.get_pull_request_review_comment(42, "org/repo", 555)
+    assert fetched["id"] == 555
+    reply = client.create_pull_request_review_comment_reply(
+        42, "org/repo", 12, 555, body="Maintained after check."
+    )
+    assert reply["id"] == 556
+    assert calls[-1] == (
+        "POST",
+        "https://api.github.com/repos/org/repo/pulls/12/comments/555/replies",
+        {"body": "Maintained after check."},
+    )
+
+    with pytest.raises(ValueError, match="repo_full_name|owner/repo|repository path segment"):
+        client.get_pull_request_review_comment(42, "../bad", 555)
+    with pytest.raises(ValueError, match="comment_id"):
+        client.get_pull_request_review_comment(42, "org/repo", 0)
+    with pytest.raises(ValueError, match="pull_number"):
+        client.create_pull_request_review_comment_reply(42, "org/repo", -1, 555, body="hi")
+    with pytest.raises(ValueError, match="comment_id"):
+        client.create_pull_request_review_comment_reply(42, "org/repo", 12, 0, body="hi")
+    with pytest.raises(ValueError, match="body"):
+        client.create_pull_request_review_comment_reply(42, "org/repo", 12, 555, body="   ")

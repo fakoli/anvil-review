@@ -397,18 +397,22 @@ class QueueStore:
         debounce_seconds: float = 0.0,
         debounce_until: float | None = None,
         allow_rerun: bool = False,
+        allow_concurrent: bool = False,
         now_ts: float | None = None,
     ) -> tuple[ReviewJob, list[str]]:
         """Enqueue a review job and supersede older active jobs for the same PR.
 
         Inside an immediate transaction:
-        1. Unless ``allow_rerun`` is ``True``, if an active (``queued``,
+        1. When ``allow_concurrent`` is ``True``, skips PR-level deduplication and
+           supersession so concurrent jobs (such as review-comment thread replies)
+           run independently.
+        2. Unless ``allow_rerun`` is ``True``, if an active (``queued``,
            ``debouncing``, or ``running``) job already exists for the exact same
            ``(repo_full_name, pr_number, head_sha)``, returns ``(existing_job, [])``.
-        2. Marks any older active jobs for ``(repo_full_name, pr_number)`` with a
-           different ``head_sha`` (or all active jobs when ``allow_rerun`` is
-           ``True``) as ``superseded``.
-        3. Inserts the new job and returns ``(new_job, superseded_job_ids)``.
+        3. Marks any older active non-concurrent jobs for ``(repo_full_name, pr_number)``
+           with a different ``head_sha`` (or all active non-concurrent jobs when
+           ``allow_rerun`` is ``True``) as ``superseded``.
+        4. Inserts the new job and returns ``(new_job, superseded_job_ids)``.
         """
         if not repo_full_name:
             raise ValueError("repo_full_name must be non-empty")
@@ -445,7 +449,9 @@ class QueueStore:
             initial_status = "debouncing" if deadline > effective_now else "queued"
             now_iso = _utc_now_iso()
 
-            if not allow_rerun:
+            if allow_concurrent:
+                stale_rows = []
+            elif not allow_rerun:
                 existing = conn.execute(
                     """
                     SELECT * FROM review_jobs
@@ -453,6 +459,7 @@ class QueueStore:
                       AND pr_number = ?
                       AND head_sha = ?
                       AND status IN ('queued', 'debouncing', 'running')
+                      AND action_reason != 'pull_request_review_comment.created'
                     ORDER BY created_at DESC, rowid DESC
                     LIMIT 1
                     """,
@@ -468,6 +475,7 @@ class QueueStore:
                       AND pr_number = ?
                       AND head_sha != ?
                       AND status IN ('queued', 'debouncing', 'running')
+                      AND action_reason != 'pull_request_review_comment.created'
                     ORDER BY created_at ASC, rowid ASC
                     """,
                     (repo_full_name, pr_num, head_sha),
@@ -479,6 +487,7 @@ class QueueStore:
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND status IN ('queued', 'debouncing', 'running')
+                      AND action_reason != 'pull_request_review_comment.created'
                     ORDER BY created_at ASC, rowid ASC
                     """,
                     (repo_full_name, pr_num),

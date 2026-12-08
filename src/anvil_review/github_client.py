@@ -800,3 +800,40 @@ class GitHubAppClient:
             installation_id=installation_id,
             json_body=payload,
         )
+
+    def create_pull_request_review_comment_reply(
+        self,
+        installation_id: int,
+        repo_full_name: str,
+        pull_number: int,
+        comment_id: int,
+        *,
+        body: str,
+    ) -> dict[str, Any]:
+        """Create a reply to an existing pull request review comment thread."""
+        repo = _validate_repo_full_name(repo_full_name)
+        pr_num = _validate_positive_int(pull_number, "pull_number")
+        cid = _validate_positive_int(comment_id, "comment_id")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("body must be a non-empty string")
+        return self.request(
+            "POST",
+            f"/repos/{repo}/pulls/{pr_num}/comments/{cid}/replies",
+            installation_id=installation_id,
+            json_body={"body": body},
+        )
+
+    def get_pull_request_review_comment(
+        self,
+        installation_id: int,
+        repo_full_name: str,
+        comment_id: int,
+    ) -> dict[str, Any]:
+        """Fetch a single pull request review comment by ID."""
+        repo = _validate_repo_full_name(repo_full_name)
+        cid = _validate_positive_int(comment_id, "comment_id")
+        return self.request(
+            "GET",
+            f"/repos/{repo}/pulls/comments/{cid}",
+            installation_id=installation_id,
+        )

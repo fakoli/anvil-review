@@ -75,10 +75,20 @@ def _bound_text(text: str, max_chars: int) -> str:
 
 def _sanitize_marker_id(case_id: str) -> str:
     cleaned = redact_text(case_id).replace("\r", "").replace("\n", "")
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 0x20 and ord(ch) != 0x7F)
     cleaned = cleaned.replace("<", "").replace(">", "")
     while "--" in cleaned:
         cleaned = cleaned.replace("--", "-")
     return cleaned
+
+
+def _build_finding_marker(fingerprint: str) -> str | None:
+    if not isinstance(fingerprint, str):
+        return None
+    sanitized = _sanitize_marker_id(fingerprint).strip()
+    if not sanitized:
+        return None
+    return f"<!-- anvil-review:finding={sanitized} -->"
 
 
 def _build_case_marker(
@@ -396,6 +406,9 @@ def format_inline_comment_body(
     if safe_url is not None:
         parts.append(f"[View Case File]({safe_url})")
     body = redact_text("\n\n".join(parts))
+    marker = _build_finding_marker(finding.fingerprint)
+    if marker is not None:
+        body = f"{marker}\n{body}"
     return _bound_text(body, _MAX_INLINE_BODY_CHARS)
 
 
@@ -1517,6 +1530,94 @@ class GitHubReviewPublisher:
                 {
                     "status": "error",
                     "cleanup_complete": False,
+                    "error": redacted_err,
+                }
+            )
+
+    def get_pull_request_review_comment(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+    ) -> dict[str, Any] | None:
+        """Fetch a pull request review comment via the GitHub App client."""
+        try:
+            repo = _resolve_job_repo(job)
+            installation_id = _resolve_installation_id(
+                job, default_installation_id=self._default_installation_id
+            )
+            if not _is_strict_int(comment_id) or comment_id <= 0:
+                raise ValueError(f"comment_id must be a positive integer, got {comment_id!r}")
+            resp = self._client.get_pull_request_review_comment(
+                installation_id,
+                repo,
+                comment_id,
+            )
+            return dict(resp) if isinstance(resp, Mapping) else None
+        except Exception as exc:
+            _LOGGER.warning(
+                "Failed to fetch PR review comment %s: %s",
+                comment_id,
+                redact_text(str(exc)),
+            )
+            return None
+
+    def publish_review_comment_reply(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+        body: str,
+    ) -> dict[str, Any]:
+        """Post a redacted, bounded reply to a PR review comment thread."""
+        try:
+            repo = _resolve_job_repo(job)
+            pr_number = _resolve_job_pr_number(job)
+            installation_id = _resolve_installation_id(
+                job, default_installation_id=self._default_installation_id
+            )
+            if not _is_strict_int(comment_id) or comment_id <= 0:
+                raise ValueError(f"comment_id must be a positive integer, got {comment_id!r}")
+            safe_body = _bound_text(redact_text(str(body or "")).strip(), _MAX_INLINE_BODY_CHARS)
+            if not safe_body:
+                raise ValueError("Review comment reply body must be non-empty")
+
+            resp = self._client.create_pull_request_review_comment_reply(
+                installation_id,
+                repo,
+                pr_number,
+                comment_id,
+                body=safe_body,
+            )
+            reply_id = (
+                int(resp["id"])
+                if isinstance(resp, Mapping) and _is_strict_int(resp.get("id")) and int(resp["id"]) > 0
+                else None
+            )
+            return redact_data(
+                {
+                    "status": "published",
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "comment_id": comment_id,
+                    "reply_id": reply_id,
+                    "body": safe_body,
+                }
+            )
+        except Exception as exc:
+            redacted_err = redact_text(str(exc))
+            _LOGGER.warning(
+                "Failed to publish PR review comment reply for comment %s: %s",
+                comment_id,
+                redacted_err,
+            )
+            return redact_data(
+                {
+                    "status": "error",
+                    "repo": getattr(job, "repo_full_name", None),
+                    "pr_number": getattr(job, "pr_number", None),
+                    "comment_id": comment_id,
+                    "reply_id": None,
                     "error": redacted_err,
                 }
             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -14,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from anvil_review.case_store import save_case
 from anvil_review.coordinator import (
     CoordinatorConfig,
     DefaultGitCheckoutManager,
@@ -22,11 +24,17 @@ from anvil_review.coordinator import (
     ReviewCoordinator,
     ReviewPublisher,
     build_case_details_url,
+    is_reply_finding_job,
+    run_thread_reply_check,
 )
+from anvil_review.github_client import GitHubAppClient, HTTPResponse
+from anvil_review.github_publisher import GitHubReviewPublisher
 from anvil_review.harnesses import MockHarness
+from anvil_review.models import CaseRecord, ReviewSummary, RoundRecord
 from anvil_review.pipeline import run_review_pipeline
 from anvil_review.queue_store import QueueStore, ReviewJob
 from anvil_review.sandbox import SandboxConfig, SandboxError, SandboxExecutor, SandboxReceipt
+from anvil_review.verify import Finding, VerificationReport, compute_finding_fingerprint
 
 
 class RecordingPublisher:
@@ -2139,5 +2147,357 @@ def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Pat
         assert res15 is not None and res15["status"] == "completed"
         assert "repo_activity" not in res15["result"]["diff_summary"]
         assert all("<untrusted_repo_activity>" not in p for _, p in seen_prompts)
+    finally:
+        store.close()
+
+
+def _init_git_repo_with_file(
+    repo_dir: Path, files: dict[str, str], message: str = "init"
+) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.invalid"], check=True, capture_output=True)
+    for rel, content in files.items():
+        p = repo_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", message], check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "demo"
+    head_sha = _init_git_repo_with_file(
+        repo_dir,
+        {"src/app.py": "def run(x):\n    if x is None:\n        return 0\n    return 10 // x\n"},
+    )
+    finding = Finding(
+        finding_id="F1",
+        severity="blocker",
+        category="correctness",
+        path="src/app.py",
+        line_start=4,
+        line_end=4,
+        side="RIGHT",
+        title="ZeroDivisionError when x == 0",
+        evidence="10 // x runs when x == 0",
+        why_it_matters="Crashes on zero input",
+        suggested_fix="Reject x == 0",
+        verification_proof="src/app.py:4",
+        source_stages=["correctness_invariants"],
+    )
+    finding.fingerprint = compute_finding_fingerprint(finding)
+
+    store = QueueStore(tmp_path / "queue.sqlite3")
+    cases_dir = tmp_path / "cases"
+    try:
+        case_id, _ = store.get_or_create_pr_case("org/demo", 7)
+        vreport = VerificationReport(
+            recommendation="Changes Requested",
+            summary_markdown="1 blocker",
+            verified_findings=[finding],
+            inline_findings=[finding],
+            counts={"blockers": 1},
+        )
+        case_rec = CaseRecord(
+            case_id=case_id,
+            title="Demo PR",
+            repo="org/demo",
+            base_ref="main",
+            created_at="2026-12-07T00:00:00Z",
+            rounds=[
+                RoundRecord(
+                    round_number=1,
+                    created_at="2026-12-07T00:01:00Z",
+                    base_sha=head_sha,
+                    head_sha=head_sha,
+                    prior_head_sha=None,
+                    harness="mock",
+                    summary=ReviewSummary(recommendation="Changes Requested", blockers=1),
+                    verification_report=vreport.to_dict(),
+                )
+            ],
+        )
+        save_case(cases_dir / case_id, case_rec)
+
+        posted_replies: list[dict[str, Any]] = []
+        check_run_calls: list[str] = []
+
+        def transport(
+            method: str, url: str, headers: dict[str, str], body: bytes | None
+        ) -> HTTPResponse:
+            del headers
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if method == "POST" and url.endswith("/access_tokens"):
+                return HTTPResponse(
+                    201,
+                    {},
+                    json.dumps(
+                        {"token": "ghs_tok_coord", "expires_at": "2099-01-01T00:00:00Z"}
+                    ).encode("utf-8"),
+                )
+            if method == "GET" and url.endswith("/repos/org/demo/pulls/comments/500"):
+                return HTTPResponse(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "id": 500,
+                            "body": f"<!-- anvil-review:finding={finding.fingerprint} -->\n**[blocker]** `F1`",
+                        }
+                    ).encode("utf-8"),
+                )
+            if method == "POST" and url.endswith("/repos/org/demo/pulls/7/comments/500/replies"):
+                posted_replies.append(dict(payload or {}))
+                return HTTPResponse(
+                    201,
+                    {},
+                    json.dumps({"id": 501, "body": (payload or {}).get("body", "")}).encode("utf-8"),
+                )
+            if "/check-runs" in url:
+                check_run_calls.append(f"{method} {url}")
+            return HTTPResponse(404, {}, json.dumps({"message": "Unhandled"}).encode("utf-8"))
+
+        monkeypatch.setattr(
+            "anvil_review.github_client.generate_app_jwt",
+            lambda app_id, pem, now=None, ttl_s=540: "eyJtest.eyJclaims.sig",
+        )
+        client = GitHubAppClient(
+            app_id="42",
+            private_key_pem="FAKE-PEM-NOT-REAL",
+            transport=transport,
+            max_retries=0,
+        )
+        publisher = GitHubReviewPublisher(client, store, cases_root=cases_dir)
+
+        class _FakeSandboxExecutor(SandboxExecutor):
+            def __init__(self, stdout_json: str, *, backend: str = "local") -> None:
+                self.config = SandboxConfig(backend=backend)
+                self.stdout_json = stdout_json
+                self.calls: list[tuple[list[str], str | None]] = []
+                self.cancelled = False
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+            def execute(
+                self,
+                command: list[str],
+                *,
+                cwd: Path,
+                stdin_text: str | None = None,
+                env: Mapping[str, str] | None = None,
+                timeout_s: int = 300,
+                head_sha: str | None = None,
+                cancel_token: Any = None,
+            ) -> SandboxReceipt:
+                del cwd, env, timeout_s, cancel_token
+                self.calls.append((list(command), head_sha))
+                return SandboxReceipt(
+                    backend=self.config.backend,
+                    sandbox_name=None,
+                    exit_code=0,
+                    stdout=self.stdout_json,
+                    stderr="",
+                    duration_s=0.01,
+                )
+
+        # Model attempts sycophantic withdrawal citing a missing file -> must be downgraded!
+        fake_exec = _FakeSandboxExecutor(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Withdrawn per author comment.",
+                    "cited_path": "src/does_not_exist.py",
+                    "cited_line": 1,
+                    "unreachability_proof": "Claimed caller guards zero.",
+                }
+            )
+        )
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=cases_dir,
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=False,
+                harness_name="mock",
+            ),
+            publisher=publisher,
+            executor_factory=lambda job, cfg: fake_exec,
+        )
+
+        rc_payload = {
+            "action": "created",
+            "installation": {"id": 999},
+            "repository": {"full_name": "org/demo"},
+            "pull_request": {
+                "number": 7,
+                "head": {"sha": head_sha, "ref": "feat"},
+                "base": {"ref": "main", "sha": head_sha, "repo": {"full_name": "org/demo"}},
+            },
+            "comment": {
+                "id": 500,
+                "in_reply_to_id": 500,
+                "body": "@anvil-review x is always non-zero here",
+                "path": "src/app.py",
+                "line": 4,
+                "user": {"login": "alice", "type": "User"},
+            },
+            "sender": {"login": "alice", "type": "User"},
+        }
+        job, sup = store.enqueue_job(
+            "org/demo",
+            7,
+            head_sha,
+            base_ref="main",
+            action_reason="pull_request_review_comment.created",
+            payload=rc_payload,
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert sup == []
+        assert is_reply_finding_job(job) is True
+
+        outcome = coord.process_next_job()
+        assert outcome is not None
+        assert outcome["status"] == "completed"
+        assert outcome["action"] == "reply_finding"
+        assert outcome["fingerprint"] == finding.fingerprint
+        assert outcome["verdict"] == "maintained"
+        assert outcome["downgraded"] is True
+        assert len(fake_exec.calls) == 1
+        assert fake_exec.calls[0][1] == head_sha
+        assert len(posted_replies) == 1
+        assert "**[Maintained]** `F1`:" in posted_replies[0]["body"]
+        assert "anti_sycophancy_downgrade" in posted_replies[0]["body"]
+        assert check_run_calls == []
+
+        # Non-mock PR reply_finding without openshell fails closed in both __init__ and _execute_job.
+        with pytest.raises(ValueError, match="external_review_requires_openshell"):
+            ReviewCoordinator(
+                store,
+                CoordinatorConfig(
+                    cases_dir=cases_dir,
+                    repos_dir=tmp_path / "repos",
+                    sandbox_backend="local",
+                    allow_unsandboxed_reviews=False,
+                    harness_name="claude",
+                    model="claude-sonnet-4-5",
+                ),
+                publisher=publisher,
+            )
+
+        coord_unsandboxed = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=cases_dir,
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=False,
+                harness_name="claude",
+                model="claude-sonnet-4-5",
+            ),
+            publisher=publisher,
+            review_runner=run_review_pipeline,
+        )
+        job_fail, _ = store.enqueue_job(
+            "org/demo",
+            7,
+            head_sha,
+            base_ref="main",
+            action_reason="pull_request_review_comment.created",
+            payload=rc_payload,
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        fail_outcome = coord_unsandboxed.process_next_job()
+        assert fail_outcome is not None
+        assert fail_outcome["job_id"] == job_fail.job_id
+        assert fail_outcome["status"] == "failed"
+        assert "external_review_requires_openshell" in str(fail_outcome["error"])
+        assert coord_unsandboxed.stats().rejected_unsandboxed == 1
+        assert check_run_calls == []
+
+        # allow_unsandboxed_reviews=True permits non-mock harness execution (and openshell also works).
+        coord_allowed = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=cases_dir,
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="claude",
+                model="claude-sonnet-4-5",
+            ),
+            publisher=publisher,
+            harness_instances={
+                "claude": MockHarness(
+                    responder=lambda _sys, _usr: json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "verdict": "clarified",
+                            "reply_markdown": "Reproduced at `src/app.py:4` when `x == 0`.",
+                            "cited_path": "src/app.py",
+                            "cited_line": 4,
+                            "unreachability_proof": None,
+                        }
+                    )
+                )
+            },
+        )
+        job_ok, _ = store.enqueue_job(
+            "org/demo",
+            7,
+            head_sha,
+            base_ref="main",
+            action_reason="pull_request_review_comment.created",
+            payload=rc_payload,
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        allowed_outcome = coord_allowed.process_next_job()
+        assert allowed_outcome is not None
+        assert allowed_outcome["job_id"] == job_ok.job_id
+        assert allowed_outcome["status"] == "completed"
+        assert allowed_outcome["verdict"] == "clarified"
+        assert len(posted_replies) == 2
+        assert "**[Clarified]** `F1`:" in posted_replies[1]["body"]
+
+        # Direct run_thread_reply_check with valid verified withdrawal succeeds.
+        direct_exec = _FakeSandboxExecutor(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Verified at `src/app.py:2`.",
+                    "cited_path": "src/app.py",
+                    "cited_line": 2,
+                    "unreachability_proof": "Null guard at src/app.py:2 returns early.",
+                }
+            )
+        )
+        direct_res = run_thread_reply_check(
+            repo=repo_dir,
+            head_sha=head_sha,
+            finding=finding,
+            reply_body="Check line 2",
+            repo_name="org/demo",
+            harness_name="mock",
+            executor=direct_exec,
+        )
+        assert direct_res["ok"] is True
+        assert direct_res["verdict"] == "withdrawn"
+        assert direct_res["downgraded"] is False
     finally:
         store.close()

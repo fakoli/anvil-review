@@ -2929,3 +2929,212 @@ def format_prefilter_summary_markdown(
         lines.extend(pruned_items)
 
     return "\n".join(lines) + "\n"
+
+
+VALID_THREAD_REPLY_VERDICTS: tuple[str, ...] = ("maintained", "withdrawn", "clarified")
+_THREAD_REPLY_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "verdict",
+        "reply_markdown",
+        "cited_path",
+        "cited_line",
+        "unreachability_proof",
+    }
+)
+_ANTI_SYCOPHANCY_NOTE = "anti_sycophancy_downgrade: withdrawal lacked verified file:line at head_sha"
+
+
+@dataclass(slots=True)
+class ThreadReplyVerdict:
+    """Verified outcome of a cold anti-sycophancy PR review-comment thread check."""
+
+    schema_version: str = SCHEMA_VERSION
+    verdict: str = "maintained"
+    reply_markdown: str = ""
+    cited_path: str | None = None
+    cited_line: int | None = None
+    unreachability_proof: str | None = None
+    downgraded: bool = False
+    notes: list[str] = field(default_factory=list)
+    parse_mode: str = "json"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the ThreadReplyVerdict to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def _thread_reply_fallback(reason: str) -> ThreadReplyVerdict:
+    return ThreadReplyVerdict(
+        schema_version=SCHEMA_VERSION,
+        verdict="maintained",
+        reply_markdown=(
+            "Unable to parse structured verification output; maintaining the original finding "
+            "pending valid code-level verification at the head commit."
+        ),
+        cited_path=None,
+        cited_line=None,
+        unreachability_proof=None,
+        downgraded=False,
+        notes=[f"thread_reply_parse_error: {reason}"],
+        parse_mode="fallback",
+    )
+
+
+def verify_thread_reply_verdict(
+    raw_output: str,
+    *,
+    repo: str | Path,
+    head_sha: str,
+) -> ThreadReplyVerdict:
+    """Parse and deterministically verify a cold thread-reply verdict against ``head_sha``."""
+    try:
+        payload, parse_mode = _extract_json_payload(
+            raw_output,
+            required_keys=_THREAD_REPLY_REQUIRED_KEYS,
+            signal_keys=("verdict", "reply_markdown", "schema_version"),
+            error_label="ThreadReply",
+        )
+    except JudgeParseError as exc:
+        return _thread_reply_fallback(str(exc))
+
+    missing = sorted(_THREAD_REPLY_REQUIRED_KEYS - set(payload.keys()))
+    if missing:
+        return _thread_reply_fallback(f"missing required keys: {', '.join(missing)}")
+
+    schema_version = payload.get("schema_version")
+    if schema_version != SCHEMA_VERSION:
+        return _thread_reply_fallback(f"unsupported schema_version: {schema_version!r}")
+
+    verdict = payload.get("verdict")
+    if not isinstance(verdict, str) or verdict not in VALID_THREAD_REPLY_VERDICTS:
+        return _thread_reply_fallback(f"invalid verdict: {verdict!r}")
+
+    reply_markdown = payload.get("reply_markdown")
+    if not isinstance(reply_markdown, str) or not reply_markdown.strip():
+        return _thread_reply_fallback("reply_markdown must be a non-empty string")
+    cleaned_reply = reply_markdown.strip()
+
+    notes: list[str] = []
+    extra_keys = sorted(set(payload.keys()) - _THREAD_REPLY_REQUIRED_KEYS)
+    if extra_keys:
+        notes.append(f"ignored_unexpected_keys: {', '.join(extra_keys)}")
+
+    raw_cited_path = payload.get("cited_path")
+    raw_cited_line = payload.get("cited_line")
+    raw_proof = payload.get("unreachability_proof")
+
+    if verdict != "withdrawn":
+        norm_path: str | None = None
+        if isinstance(raw_cited_path, str) and raw_cited_path.strip():
+            norm_path = _normalize_finding_path(raw_cited_path)
+            if norm_path is None:
+                notes.append("stripped_invalid_cited_path")
+        elif raw_cited_path is not None:
+            notes.append("stripped_invalid_cited_path")
+
+        cited_line: int | None = None
+        if raw_cited_line is not None:
+            if _is_strict_int(raw_cited_line) and raw_cited_line >= 1:
+                cited_line = int(raw_cited_line)
+            else:
+                notes.append("stripped_invalid_cited_line")
+
+        proof: str | None = None
+        if isinstance(raw_proof, str) and raw_proof.strip():
+            proof = raw_proof.strip()
+        elif raw_proof is not None:
+            notes.append("stripped_invalid_unreachability_proof")
+
+        return ThreadReplyVerdict(
+            schema_version=SCHEMA_VERSION,
+            verdict=verdict,
+            reply_markdown=cleaned_reply,
+            cited_path=norm_path,
+            cited_line=cited_line,
+            unreachability_proof=proof,
+            downgraded=False,
+            notes=notes,
+            parse_mode=parse_mode,
+        )
+
+    # Deterministic anti-sycophancy gate for verdict == "withdrawn".
+    fail_reason: str | None = None
+    verified_path: str | None = None
+    verified_line: int | None = None
+    verified_proof: str | None = None
+
+    if not isinstance(raw_proof, str) or not raw_proof.strip():
+        fail_reason = "missing_unreachability_proof"
+    else:
+        verified_proof = raw_proof.strip()
+
+    if fail_reason is None:
+        if not isinstance(raw_cited_path, str) or not raw_cited_path.strip():
+            fail_reason = "missing_cited_path"
+        else:
+            verified_path = _normalize_finding_path(raw_cited_path)
+            if verified_path is None:
+                fail_reason = "invalid_cited_path"
+
+    if fail_reason is None:
+        if not _is_strict_int(raw_cited_line) or raw_cited_line < 1:
+            fail_reason = "invalid_cited_line"
+        else:
+            verified_line = int(raw_cited_line)
+
+    if fail_reason is None:
+        assert verified_path is not None and verified_line is not None
+        try:
+            repo_path = Path(repo).resolve()
+            head_rev = _validate_git_ref(head_sha, allow_worktree=True)
+            blob_cache: dict[tuple[str, str], _BlobInfo] = {}
+            blob = _inspect_git_blob(
+                repo_path,
+                head_rev,
+                verified_path,
+                missing_reason="missing_path_at_head",
+                cache=blob_cache,
+            )
+            if not blob.exists or not blob.is_regular:
+                fail_reason = blob.reason or "missing_path_at_head"
+            elif blob.is_binary:
+                fail_reason = "binary_file"
+            elif blob.line_count == 0:
+                fail_reason = "empty_file"
+            elif verified_line > blob.line_count:
+                fail_reason = (
+                    f"line_out_of_bounds: cited {verified_line} > max_lines={blob.line_count}"
+                )
+        except (RuntimeError, ValueError, OSError) as exc:
+            fail_reason = f"git_verification_error: {exc}"
+
+    if fail_reason is not None:
+        notes.append(f"{_ANTI_SYCOPHANCY_NOTE} ({fail_reason})")
+        annotated_reply = (
+            f"{cleaned_reply}\n\n"
+            f"> **{_ANTI_SYCOPHANCY_NOTE}** (`{fail_reason}`). Finding remains maintained."
+        )
+        return ThreadReplyVerdict(
+            schema_version=SCHEMA_VERSION,
+            verdict="maintained",
+            reply_markdown=annotated_reply,
+            cited_path=None,
+            cited_line=None,
+            unreachability_proof=None,
+            downgraded=True,
+            notes=notes,
+            parse_mode=parse_mode,
+        )
+
+    return ThreadReplyVerdict(
+        schema_version=SCHEMA_VERSION,
+        verdict="withdrawn",
+        reply_markdown=cleaned_reply,
+        cited_path=verified_path,
+        cited_line=verified_line,
+        unreachability_proof=verified_proof,
+        downgraded=False,
+        notes=notes,
+        parse_mode=parse_mode,
+    )

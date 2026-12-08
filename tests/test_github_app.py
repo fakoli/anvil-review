@@ -22,7 +22,9 @@ from anvil_review.github_app import (
     create_app_servers,
     create_cases_server,
     create_webhook_server,
+    extract_finding_fingerprint,
     extract_pr_metadata,
+    extract_review_comment_metadata,
     handle_webhook_request,
     route_github_event,
     verify_webhook_signature,
@@ -1194,5 +1196,166 @@ def test_closed_pr_webhook_updates_repo_index_state_without_enqueueing(tmp_path:
         ).fetchone()
         assert row_reopen is not None and tuple(row_reopen) == ("open", "WIP feature (reopened)")
         assert len(idx.find_overlapping_open_prs("org/repo", ["src/app.py"], exclude_pr_number=99)) == 1
+    finally:
+        store.close()
+
+
+def _make_review_comment_payload(
+    *,
+    action: str = "created",
+    repo: str = "org/repo",
+    pr_number: int = 42,
+    head_sha: str = "deadbeef1234",
+    base_ref: str = "main",
+    comment_id: int = 9001,
+    body: str = "Why is this a bug?",
+    in_reply_to_id: int | None = 8001,
+    parent_body: str | None = None,
+    sender_login: str = "alice",
+    sender_type: str = "User",
+    comment_user_login: str = "alice",
+    comment_user_type: str = "User",
+) -> dict[str, object]:
+    comment: dict[str, object] = {
+        "id": comment_id,
+        "body": body,
+        "path": "src/app.py",
+        "line": 12,
+        "commit_id": head_sha,
+        "user": {"login": comment_user_login, "type": comment_user_type},
+    }
+    if in_reply_to_id is not None:
+        comment["in_reply_to_id"] = in_reply_to_id
+    payload: dict[str, object] = {
+        "action": action,
+        "installation": {"id": 999},
+        "repository": {"full_name": repo},
+        "pull_request": {
+            "number": pr_number,
+            "head": {"sha": head_sha, "ref": "feat"},
+            "base": {"ref": base_ref, "sha": "0000base", "repo": {"full_name": repo}},
+        },
+        "comment": comment,
+        "sender": {"login": sender_login, "type": sender_type},
+    }
+    if parent_body is not None:
+        payload["parent_comment"] = {"id": in_reply_to_id or 8001, "body": parent_body}
+    return payload
+
+
+def test_route_pull_request_review_comment_bot_guard_and_markers() -> None:
+    # 1. Non-created actions are ignored.
+    edited = _make_review_comment_payload(
+        action="edited",
+        body="<!-- anvil-review:finding=fp123 --> check",
+    )
+    assert route_github_event("pull_request_review_comment", edited).action == "ignore"
+
+    # 2. Bot-loop guard rejects Bot type or [bot] suffix on EITHER sender or comment.user.
+    bot_cases = [
+        {"sender_type": "Bot", "sender_login": "human"},
+        {"comment_user_type": "Bot", "comment_user_login": "human"},
+        {"sender_login": "anvil-review[bot]"},
+        {"comment_user_login": "Anvil-Review[BOT]"},
+    ]
+    for overrides in bot_cases:
+        bot_payload = _make_review_comment_payload(
+            body="<!-- anvil-review:finding=fp123 --> @anvil-review",
+            **overrides,  # type: ignore[arg-type]
+        )
+        res = route_github_event("pull_request_review_comment", bot_payload)
+        assert res.action == "ignore", f"Expected bot ignore for {overrides}"
+
+    # 3. Marker in comment.body or parent_comment.body triggers reply_finding.
+    with_body_marker = _make_review_comment_payload(
+        body="<!-- anvil-review:finding=abc123def456 --> This is guarded.",
+        in_reply_to_id=None,
+    )
+    res_body = route_github_event("pull_request_review_comment", with_body_marker)
+    assert res_body.action == "reply_finding"
+    assert res_body.reason == "pull_request_review_comment.created"
+
+    with_parent_marker = _make_review_comment_payload(
+        body="Not reachable because x > 0.",
+        parent_body="<!-- anvil-review:finding=fp_parent_99 -->\n**[blocker]** `F1`",
+    )
+    meta_parent = extract_review_comment_metadata(with_parent_marker)
+    assert meta_parent.finding_fingerprint == "fp_parent_99"
+    res_parent = route_github_event("pull_request_review_comment", with_parent_marker)
+    assert res_parent.action == "reply_finding"
+
+    # 4. in_reply_to_id + bot_mention (without marker in payload) triggers reply_finding.
+    reply_mention = _make_review_comment_payload(
+        body="@anvil-review please re-check line 12",
+        in_reply_to_id=8001,
+        parent_body=None,
+    )
+    assert route_github_event("pull_request_review_comment", reply_mention).action == "reply_finding"
+
+    # 5. Missing both marker and (in_reply_to_id + bot_mention) -> ignore.
+    no_marker_no_mention = _make_review_comment_payload(
+        body="Looks good to me!",
+        in_reply_to_id=8001,
+    )
+    assert route_github_event("pull_request_review_comment", no_marker_no_mention).action == "ignore"
+
+    mention_no_reply = _make_review_comment_payload(
+        body="@anvil-review top-level comment",
+        in_reply_to_id=None,
+    )
+    assert route_github_event("pull_request_review_comment", mention_no_reply).action == "ignore"
+
+    opt_out = _make_review_comment_payload(
+        body="<!-- anvil-review:finding=fp1 --> #anvil-review:ignore"
+    )
+    assert route_github_event("pull_request_review_comment", opt_out).action == "ignore"
+    assert extract_finding_fingerprint("<!-- anvil-review:finding=abc--def -->") is None
+
+
+def test_handle_webhook_request_enqueues_reply_finding_concurrently(tmp_path: Path) -> None:
+    store = QueueStore(tmp_path / "queue.sqlite3")
+    try:
+        cfg = GitHubAppConfig(
+            app_id="1",
+            webhook_secret="sec-rc",
+            bind_host="127.0.0.1",
+            bind_port=0,
+            cases_dir=tmp_path / "cases",
+            debounce_seconds=15.0,
+        )
+        # Seed an active PR review job first.
+        pr_job, _ = store.enqueue_job(
+            "org/repo", 42, "deadbeef1234", action_reason="pull_request.opened"
+        )
+        seen_on_enqueued: list[str] = []
+
+        for idx, cid in enumerate((9001, 9002), start=1):
+            payload = _make_review_comment_payload(
+                comment_id=cid,
+                body=f"@anvil-review check finding {idx}",
+                in_reply_to_id=8000 + idx,
+            )
+            raw_body = json.dumps(payload).encode("utf-8")
+            headers = {
+                "X-GitHub-Event": "pull_request_review_comment",
+                "X-GitHub-Delivery": f"deliv-rc-{cid}",
+                "X-Hub-Signature-256": _sign("sec-rc", raw_body),
+            }
+            status_code, resp = handle_webhook_request(
+                cfg,
+                headers,
+                raw_body,
+                queue_store=store,
+                on_job_enqueued=lambda j: seen_on_enqueued.append(j.job_id),
+            )
+            assert status_code == 202
+            assert resp["action"] == "reply_finding"
+            assert resp["superseded_job_ids"] == []
+            assert resp["job_status"] == "queued"
+
+        jobs = store.list_jobs(repo_full_name="org/repo", pr_number=42)
+        assert [j.status for j in jobs] == ["queued", "queued", "queued"]
+        assert jobs[0].job_id == pr_job.job_id
+        assert seen_on_enqueued == []
     finally:
         store.close()

@@ -20,6 +20,7 @@ from anvil_review.verify import (
     JudgeVerdict,
     PreFilterResult,
     PriorRoundContext,
+    ThreadReplyVerdict,
     VerificationReport,
     build_prior_round_context,
     compute_dropped_fingerprint,
@@ -29,6 +30,7 @@ from anvil_review.verify import (
     parse_judge_verdict,
     prefilter_candidate_claims,
     verify_judge_verdict,
+    verify_thread_reply_verdict,
 )
 
 
@@ -1599,3 +1601,87 @@ def test_verify_judge_verdict_contract_ref_base_sha_grounding(tmp_path: Path) ->
             "stripped_invalid_contract_ref:" in n and fid in n and expected_reason in n
             for n in rep.notes
         ), f"Expected stripped note ({expected_reason}) for {fid}, got {rep.notes}"
+
+
+def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "thread-reply-repo")
+    _commit_files(
+        repo,
+        {
+            "src/guard.py": "def check(x):\n    if x <= 0:\n        raise ValueError('bad')\n    return x\n",
+            "assets/bin.dat": b"\x00\x01\x02\x03",
+        },
+        "base",
+    )
+    (repo / "src/link.py").symlink_to("guard.py")
+    _git(repo, "add", "src/link.py")
+    _git(repo, "commit", "-m", "add symlink")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # 1. Valid withdrawal with verified regular file, in-bounds line, and proof stays withdrawn.
+    valid_withdraw = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "withdrawn",
+            "reply_markdown": "Verified guard at `src/guard.py:2` rejects non-positive inputs.",
+            "cited_path": "src/guard.py",
+            "cited_line": 2,
+            "unreachability_proof": "Caller check() raises ValueError at src/guard.py:2-3 before reaching division.",
+        }
+    )
+    ok_res = verify_thread_reply_verdict(valid_withdraw, repo=repo, head_sha=head_sha)
+    assert isinstance(ok_res, ThreadReplyVerdict)
+    assert ok_res.verdict == "withdrawn"
+    assert ok_res.downgraded is False
+    assert ok_res.cited_path == "src/guard.py"
+    assert ok_res.cited_line == 2
+
+    # 2. Invalid withdrawals are downgraded to "maintained" with anti_sycophancy_downgrade note.
+    bad_cases = [
+        {"cited_path": "src/missing.py", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "../etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "/etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "src/link.py", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "assets/bin.dat", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "src/guard.py", "cited_line": 999, "unreachability_proof": "proof"},
+        {"cited_path": "src/guard.py", "cited_line": 0, "unreachability_proof": "proof"},
+        {"cited_path": "src/guard.py", "cited_line": 2, "unreachability_proof": "   "},
+        {"cited_path": None, "cited_line": 2, "unreachability_proof": "proof"},
+    ]
+    for overrides in bad_cases:
+        raw = json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Author says it is unreachable.",
+                **overrides,
+            }
+        )
+        res = verify_thread_reply_verdict(raw, repo=repo, head_sha=head_sha)
+        assert res.verdict == "maintained", f"Expected downgrade for {overrides}"
+        assert res.downgraded is True
+        assert any(
+            "anti_sycophancy_downgrade: withdrawal lacked verified file:line at head_sha" in n
+            for n in res.notes
+        )
+        assert "anti_sycophancy_downgrade" in res.reply_markdown
+
+    # 3. Malformed JSON falls back safely to "maintained".
+    malformed = verify_thread_reply_verdict("not valid json {{{", repo=repo, head_sha=head_sha)
+    assert malformed.verdict == "maintained"
+    assert malformed.parse_mode == "fallback"
+
+    # 4. Clarified verdict is preserved without downgrade.
+    clarified = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "clarified",
+            "reply_markdown": "Clarified call path at `src/guard.py:4`.",
+            "cited_path": "src/guard.py",
+            "cited_line": 4,
+            "unreachability_proof": None,
+        }
+    )
+    clar_res = verify_thread_reply_verdict(clarified, repo=repo, head_sha=head_sha)
+    assert clar_res.verdict == "clarified"
+    assert clar_res.downgraded is False

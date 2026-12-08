@@ -40,6 +40,7 @@ _LINGER_MAX_SECONDS = 2.0
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CHUNK_HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
+_FINDING_MARKER_RE = re.compile(r"<!--\s*anvil-review:finding=([^\s<>]+?)\s*-->")
 
 _STATIC_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     (
@@ -202,6 +203,29 @@ class WebhookPRMetadata:
     requester: str | None = None
 
 
+@dataclass(slots=True)
+class WebhookReviewCommentMetadata:
+    """Extracted and validated PR review comment metadata from a GitHub webhook."""
+
+    installation_id: int | None
+    repo: str
+    pr_number: int
+    comment_id: int
+    body: str
+    in_reply_to_id: int | None = None
+    finding_fingerprint: str | None = None
+    head_sha: str | None = None
+    base_ref: str | None = None
+    base_sha: str | None = None
+    path: str | None = None
+    line: int | None = None
+    commit_id: str | None = None
+    action: str = ""
+    is_fork: bool = False
+    requester: str | None = None
+    is_bot: bool = False
+
+
 class AppServers(NamedTuple):
     """Configured HTTP server handles for combined or split-port deployment."""
 
@@ -362,6 +386,136 @@ def extract_pr_metadata(payload: Mapping[str, Any]) -> WebhookPRMetadata:
         action=str(payload.get("action") or ""),
         is_fork=_detect_is_fork(pr, repo_full_name=repo),
         requester=requester,
+    )
+
+
+def extract_finding_fingerprint(text: Any) -> str | None:
+    """Extract a sanitized ``<!-- anvil-review:finding=<fp> -->`` marker fingerprint."""
+    if not isinstance(text, str) or not text:
+        return None
+    for match in _FINDING_MARKER_RE.finditer(text):
+        fp = match.group(1).strip()
+        if fp and "--" not in fp:
+            return fp
+    return None
+
+
+def _is_bot_actor(sender_map: Mapping[str, Any], user_map: Mapping[str, Any]) -> bool:
+    for actor in (sender_map, user_map):
+        actor_type = str(actor.get("type") or "").strip().lower()
+        if actor_type == "bot":
+            return True
+        login = actor.get("login")
+        if isinstance(login, str) and login.strip().lower().endswith("[bot]"):
+            return True
+    return False
+
+
+def _validate_positive_int_field(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def extract_review_comment_metadata(
+    payload: Mapping[str, Any],
+) -> WebhookReviewCommentMetadata:
+    """Extract and validate ``pull_request_review_comment`` metadata from a webhook payload."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Webhook payload must be a JSON object")
+
+    repo_info = payload.get("repository")
+    if not isinstance(repo_info, Mapping):
+        raise ValueError("Missing required 'repository' object")
+    repo = _validate_repo_full_name(repo_info.get("full_name"))
+
+    pr = payload.get("pull_request")
+    if not isinstance(pr, Mapping):
+        raise ValueError("Missing required 'pull_request' object")
+    pr_number = _validate_pr_number(pr.get("number"))
+
+    comment = payload.get("comment")
+    if not isinstance(comment, Mapping):
+        raise ValueError("Missing required 'comment' object for pull_request_review_comment")
+    comment_id = _validate_positive_int_field(comment.get("id"), "comment.id")
+
+    raw_in_reply_to = comment.get("in_reply_to_id")
+    in_reply_to_id = (
+        _validate_positive_int_field(raw_in_reply_to, "comment.in_reply_to_id")
+        if raw_in_reply_to is not None
+        else None
+    )
+
+    body = str(comment.get("body") or "")
+    parent_comment = payload.get("parent_comment")
+    finding_fingerprint = extract_finding_fingerprint(body)
+    if finding_fingerprint is None and isinstance(parent_comment, Mapping):
+        finding_fingerprint = extract_finding_fingerprint(parent_comment.get("body"))
+
+    head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+    base = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+    raw_commit_id = comment.get("commit_id")
+    commit_id = (
+        raw_commit_id.strip()
+        if isinstance(raw_commit_id, str) and raw_commit_id.strip()
+        else None
+    )
+    raw_head_sha = head.get("sha")
+    head_sha = (
+        raw_head_sha.strip()
+        if isinstance(raw_head_sha, str) and raw_head_sha.strip()
+        else commit_id
+    )
+    raw_base_ref = base.get("ref")
+    base_ref = (
+        raw_base_ref.strip()
+        if isinstance(raw_base_ref, str) and raw_base_ref.strip()
+        else None
+    )
+    raw_base_sha = base.get("sha")
+    base_sha = (
+        raw_base_sha.strip()
+        if isinstance(raw_base_sha, str) and raw_base_sha.strip()
+        else None
+    )
+    raw_path = comment.get("path")
+    path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
+    raw_line = comment.get("line") if comment.get("line") is not None else comment.get("original_line")
+    line = (
+        int(raw_line)
+        if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1
+        else None
+    )
+
+    sender = payload.get("sender")
+    sender_map = sender if isinstance(sender, Mapping) else {}
+    comment_user = comment.get("user")
+    comment_user_map = comment_user if isinstance(comment_user, Mapping) else {}
+    requester_raw = sender_map.get("login") or comment_user_map.get("login")
+    requester = (
+        str(requester_raw)
+        if isinstance(requester_raw, str) and requester_raw
+        else None
+    )
+
+    return WebhookReviewCommentMetadata(
+        installation_id=_extract_installation_id(payload),
+        repo=repo,
+        pr_number=pr_number,
+        comment_id=comment_id,
+        body=body,
+        in_reply_to_id=in_reply_to_id,
+        finding_fingerprint=finding_fingerprint,
+        head_sha=head_sha,
+        base_ref=base_ref,
+        base_sha=base_sha,
+        path=path,
+        line=line,
+        commit_id=commit_id,
+        action=str(payload.get("action") or ""),
+        is_fork=_detect_is_fork(pr, repo_full_name=repo),
+        requester=requester,
+        is_bot=_is_bot_actor(sender_map, comment_user_map),
     )
 
 
@@ -529,6 +683,87 @@ def route_github_event(
             requester=requester,
         )
 
+    if event_name == "pull_request_review_comment":
+        action = str(payload.get("action") or "")
+        pr = payload.get("pull_request")
+        pr_map = pr if isinstance(pr, Mapping) else {}
+        raw_pr_num = pr_map.get("number")
+        pr_num_opt = (
+            raw_pr_num
+            if isinstance(raw_pr_num, int) and not isinstance(raw_pr_num, bool) and raw_pr_num > 0
+            else None
+        )
+        head_map = pr_map.get("head") if isinstance(pr_map.get("head"), Mapping) else {}
+        base_map = pr_map.get("base") if isinstance(pr_map.get("base"), Mapping) else {}
+        head_sha_opt = head_map.get("sha") if isinstance(head_map.get("sha"), str) else None
+        base_ref_opt = base_map.get("ref") if isinstance(base_map.get("ref"), str) else None
+        sender_map = payload.get("sender") if isinstance(payload.get("sender"), Mapping) else {}
+        comment_map = payload.get("comment") if isinstance(payload.get("comment"), Mapping) else {}
+        comment_user_map = (
+            comment_map.get("user") if isinstance(comment_map.get("user"), Mapping) else {}
+        )
+        requester_raw = sender_map.get("login") or comment_user_map.get("login")
+        requester_opt = (
+            str(requester_raw) if isinstance(requester_raw, str) and requester_raw else None
+        )
+
+        if action != "created":
+            return WebhookAction(
+                "ignore",
+                f"pull_request_review_comment action {action!r} is non-trigger",
+                repo_full_name,
+                pr_num_opt,
+                head_sha_opt,
+                base_ref_opt,
+                requester_opt,
+            )
+
+        meta = extract_review_comment_metadata(payload)
+        if meta.is_bot:
+            return WebhookAction(
+                "ignore",
+                "ignoring bot-authored review comment",
+                meta.repo,
+                meta.pr_number,
+                meta.head_sha,
+                meta.base_ref,
+                meta.requester,
+            )
+        if opt_out_tag and opt_out_tag in meta.body:
+            return WebhookAction(
+                "ignore",
+                f"opt-out marker {opt_out_tag} present",
+                meta.repo,
+                meta.pr_number,
+                meta.head_sha,
+                meta.base_ref,
+                meta.requester,
+            )
+
+        has_marker = meta.finding_fingerprint is not None
+        has_mention = bool(bot_mention) and bot_mention.lower() in meta.body.lower()
+        has_reply_with_mention = meta.in_reply_to_id is not None and has_mention
+        if not has_marker and not has_reply_with_mention:
+            return WebhookAction(
+                "ignore",
+                "review comment does not reference an anvil-review finding",
+                meta.repo,
+                meta.pr_number,
+                meta.head_sha,
+                meta.base_ref,
+                meta.requester,
+            )
+
+        return WebhookAction(
+            "reply_finding",
+            "pull_request_review_comment.created",
+            meta.repo,
+            meta.pr_number,
+            meta.head_sha,
+            meta.base_ref,
+            meta.requester,
+        )
+
     return WebhookAction("ignore", f"unsupported event {event_name!r}", repo_full_name)
 
 
@@ -563,6 +798,40 @@ def _enqueue_triggered_action(
             payload=payload,
             debounce_seconds=config.debounce_seconds,
             allow_rerun=False,
+        )
+
+    if event_name == "pull_request_review_comment" or decision.action == "reply_finding":
+        rc_meta = extract_review_comment_metadata(payload)
+        head_sha = rc_meta.head_sha
+        base_ref = rc_meta.base_ref or "main"
+        is_fork = rc_meta.is_fork
+        if not head_sha or not rc_meta.base_ref:
+            prior_jobs = queue_store.list_jobs(
+                repo_full_name=rc_meta.repo,
+                pr_number=rc_meta.pr_number,
+            )
+            if prior_jobs:
+                latest = prior_jobs[-1]
+                if not head_sha:
+                    head_sha = latest.head_sha
+                if not rc_meta.base_ref:
+                    base_ref = latest.base_ref
+                is_fork = is_fork or latest.is_fork
+        if not head_sha:
+            head_sha = "HEAD"
+
+        return queue_store.enqueue_job(
+            rc_meta.repo,
+            rc_meta.pr_number,
+            head_sha,
+            base_ref=base_ref,
+            action_reason=decision.reason,
+            requester=rc_meta.requester,
+            is_fork=is_fork,
+            payload=payload,
+            debounce_seconds=0.0,
+            allow_rerun=True,
+            allow_concurrent=True,
         )
 
     # issue_comment.mention re-run: reuse latest known SHA/base/fork if present in QueueStore.
@@ -717,7 +986,7 @@ def handle_webhook_request(
                         type(exc).__name__,
                     )
 
-        if decision.action != "trigger_review":
+        if decision.action not in {"trigger_review", "reply_finding"}:
             return (int(HTTPStatus.OK), response)
 
         if queue_store is not None:
@@ -728,7 +997,7 @@ def handle_webhook_request(
             response["job_status"] = job.status
             response["is_fork"] = job.is_fork
             response["superseded_job_ids"] = superseded_ids
-            if on_job_enqueued is not None:
+            if on_job_enqueued is not None and decision.action == "trigger_review":
                 try:
                     on_job_enqueued(job)
                 except Exception:
