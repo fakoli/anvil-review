@@ -71,8 +71,7 @@ class _RenderedHtmlAuditor(HTMLParser):
         tag = tag.lower()
         if tag == "img":
             src = dict(attrs).get("src")
-            if src:
-                self.relative_imgs.append(src.strip())
+            self.relative_imgs.append("" if src is None else src.strip())
             if self._p_chunks:
                 self._p_chunks[-1].append("x")
         elif tag == "p":
@@ -140,6 +139,8 @@ def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
                     cand_exp = lines[j].rstrip("\r\n").expandtabs(4)
                     cand_stripped = cand_exp.lstrip(" ")
                     cand_indent = len(cand_exp) - len(cand_stripped)
+                    if cand_stripped and cand_indent < indent:
+                        break
                     close_match = _CLOSE_FENCE_RE.match(cand_stripped)
                     if (
                         close_match
@@ -259,8 +260,14 @@ def audit_rendered_html_images(
     issues: list[str] = []
 
     for src in auditor.relative_imgs:
+        if not src:
+            issues.append(f"{rel_page}: broken relative image src={src!r}")
+            continue
         parsed = urlsplit(src)
-        if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith("/"):
+        if parsed.scheme or parsed.netloc or parsed.path.startswith("/"):
+            continue
+        if not parsed.path:
+            issues.append(f"{rel_page}: broken relative image src={src!r}")
             continue
         target = (page_dir / unquote(parsed.path)).resolve()
         if not (target.is_relative_to(site_root) and target.is_file()):

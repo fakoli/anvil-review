@@ -168,6 +168,10 @@ def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_on
         '<img src="img/logo.svg">'
         '<img src="../../outside.png">'
         '<img src="../img/lo&amp;#103;o.svg">'
+        '<img src="">'
+        '<img src="#missing">'
+        '<img src="?v=1">'
+        '<img alt="missing src">'
     )
     page.write_text(broken_html, encoding="utf-8")
     issues = hooks.audit_rendered_site_images(tmp_path)
@@ -175,6 +179,10 @@ def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_on
         "architecture/index.html: broken relative image src='img/logo.svg'",
         "architecture/index.html: broken relative image src='../../outside.png'",
         "architecture/index.html: broken relative image src='../img/lo&#103;o.svg'",
+        "architecture/index.html: broken relative image src=''",
+        "architecture/index.html: broken relative image src='#missing'",
+        "architecture/index.html: broken relative image src='?v=1'",
+        "architecture/index.html: broken relative image src=''",
     ]
 
 
@@ -224,6 +232,15 @@ def test_escaped_marker_sanitizer_and_fail_closed_renderer_requirement(
     assert has_span_escaped is True
     assert sanitized_span == "```inline\ncode```\n\nIntro:\nANVIL_ESCAPED_LIST_MARKER literal"
 
+    sanitized_interrupted, has_interrupted_escaped = hooks._replace_escaped_list_markers(
+        "    ```\n\nLiteral:\n\\- item\n\n    ```"
+    )
+    assert has_interrupted_escaped is True
+    assert (
+        sanitized_interrupted
+        == "    ```\n\nLiteral:\nANVIL_ESCAPED_LIST_MARKER item\n\n    ```"
+    )
+
     monkeypatch.setitem(sys.modules, "markdown", None)
     with pytest.raises(RuntimeError, match="Python-Markdown"):
         hooks.audit_page_collapsed_lists(
@@ -265,16 +282,27 @@ def test_collapsed_list_auditor_escaped_markers_with_markdown() -> None:
         "guide.md: collapsed Markdown list inside <p>: 'Real: - item'"
     ]
 
+
+def test_collapsed_list_auditor_escaped_markers_with_superfences() -> None:
+    """SuperFences assertions run only when `pymdownx.superfences` is also installed."""
+    md_lib = pytest.importorskip("markdown")
+    pytest.importorskip("pymdownx.superfences")
+    hooks = _load_mkdocs_hooks()
+
     sf_cfg = {"markdown_extensions": ["pymdownx.superfences"], "mdx_configs": {}}
     sf_md = md_lib.Markdown(extensions=["pymdownx.superfences"])
-    span_plus_escaped = "```inline\ncode```\n\nIntro:\n\\- literal"
-    span_html = sf_md.convert(span_plus_escaped)
-    assert (
-        hooks.audit_page_collapsed_lists(
-            span_html, page_markdown=span_plus_escaped, page_label="guide.md", config=sf_cfg
+    for sample in (
+        "```inline\ncode```\n\nIntro:\n\\- literal",
+        "    ```\n\nLiteral:\n\\- item\n\n    ```",
+    ):
+        sf_md.reset()
+        rendered_html = sf_md.convert(sample)
+        assert (
+            hooks.audit_page_collapsed_lists(
+                rendered_html, page_markdown=sample, page_label="guide.md", config=sf_cfg
+            )
+            == []
         )
-        == []
-    )
 
 
 def test_hooks_log_warnings_for_page_and_site_issues(
