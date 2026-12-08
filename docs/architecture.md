@@ -4,67 +4,10 @@
 
 Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `models.py`) fronted by deterministic merge-base diff collection and trusted-base policy loading:
 
-```
-              ┌────────────────────────────────────────────┐
-              │ Stage 0: Git Context, Policy & Context Pack│
-              │   • merge-base diff + hunk index           │
-              │   • .anvil-review.toml & contracts from base│
-              │   • Stage 0 Context Pack + auto routing    │
-              └─────────────────────┬──────────────────────┘
-                                    │
-                        (optional Stage 0.5: charter_gate)
-                        └─ stop -> Comment (charter_gate_stopped)
-                                    │ (proceed / disabled / fail-open)
-        ┌───────────────────────────┼───────────────────────────┐
-        ▼                           ▼                           ▼
-   tier == skip            tier in {light, std}             tier == deep
-  (no LLM calls)          (no Stage 1 Explorer)                 │
-                                    │                           ▼
-                                    │             ┌──────────────────────────┐
-                                    │             │ Stage 1: Explorer        │
-                                    │             │ (Round 2+: delta amend)  │
-                                    │             └─────────────┬────────────┘
-                                    └─────────────┬─────────────┘
-                                                  ▼
-                               ┌────────────────────────────────────┐
-                               │ Stage 2: Parallel Blind Specialists│
-                               │   • light: 2 specialists           │
-                               │   • standard: 3 specialists        │
-                               │   • deep: 4 specialists            │
-                               │   • (+ opt-in evidence_provenance  │
-                               │     strictly isolated <pr_body>)   │
-                               └──────────────────┬─────────────────┘
-                                                  ▼
-                               ┌────────────────────────────────────┐
-                               │ Stage 2.5: Deterministic Pre-Filter│
-                               │   • Parse CANDIDATE_CLAIMS_JSON    │
-                               │   • Bounds/suppression/±3-ln dedup │
-                               │   • Clean-PR fast-path routing     │
-                               └──────────────────┬─────────────────┘
-                                                  ▼
-                               ┌────────────────────────────────────┐
-                               │ Stage 3: Skeptical Verifier Judge  │
-                               │   • Re-opens every cited file:line │
-                               │   • Optional medium_high escalation│
-                               │   • Emits JUDGE_VERDICT_SCHEMA JSON│
-                               └──────────────────┬─────────────────┘
-                                                  ▼
-                               ┌────────────────────────────────────┐
-                               │ Stage 4: Deterministic Gate (0 LLM)│
-                               │   • Path/blob/line-bounds check    │
-                               │   • Hunk eligibility & dedup       │
-                               │   • Suppressions & inline cap (5)  │
-                               └──────────────────┬─────────────────┘
-                                                  ▼
-                                   (opt-in Stage 3.5 if Approve:
-                                    blind verification_plan)
-                                                  │
-                                                  ▼
-                               ┌────────────────────────────────────┐
-                               │ Redact + Atomic Case Store +       │
-                               │ Static HTML/MD + GitHub Publisher  │
-                               └────────────────────────────────────┘
-```
+<figure class="ar-diagram ar-diagram--vertical">
+  <img src="img/architecture-dag.png" alt="Block diagram of the Anvil Review tiered adversarial review DAG from Stage 0 Git Context and Base Policy through optional Charter Gate, tier routing, Stage 2 Blind Parallel Specialists with opt-in Evidence Provenance, Stage 2.5 Pre-Filter, Stage 3 Skeptical Judge, Stage 4 Zero-LLM Gate, optional Stage 3.5 Verification Plan, and Case File plus GitHub Publisher">
+  <figcaption>Tiered adversarial review pipeline: Stage 0 base-commit context and routing through blind specialists, skeptical judge verification, and the zero-LLM Stage 4 git gate.</figcaption>
+</figure>
 
 ### Tier Routing Rules (`auto`)
 
@@ -107,16 +50,16 @@ Default Stage 2 specialist tuples (`TIER_SPECIALISTS` in `src/anvil_review/promp
 
 `src/anvil_review/git_context.py` collects read-only git context without mutating the repository:
 
-- **Merge-base diffing:** Computes `merge_base_sha` between `base_sha` and `head_sha` (or `HEAD` when `--head WORKTREE` is used), parses unified diff hunks (`FileDiff`, `Hunk`) including `right_commentable_lines` and `left_commentable_lines`, and prioritizes source files ahead of lockfiles/generated outputs (`_LOCKFILE_NAMES`, `_GENERATED_SUFFIXES`, `_GENERATED_DIRS`) within `MAX_DIFF_CHARS = 120_000` without cutting mid-hunk. Omitted/truncated paths are surfaced in a `Diff Budget Notice`.
+- **Merge-base diffing:** Computes `merge_base_sha` between `base_sha` and `head_sha` (or `HEAD` for `--head WORKTREE`), parses diff hunks (`FileDiff`, `Hunk`) for inline commentability, and budgets diffs at `MAX_DIFF_CHARS = 120_000` ahead of lockfiles and generated outputs without cutting mid-hunk.
 - **Round 2+ incremental delta (`delta_mode`) & convergence guard:**
-  - `_resolve_prior_round_context` and `verify.build_prior_round_context` inspect prior `completed` or `degraded` rounds (excluding `status_reason == "charter_gate_stopped"` short-circuit rounds) in `case.json` to retrieve `prior_head_sha`, a validated non-error `explorer.md` dossier, active `verified_findings` from the latest full verified round, and deduplicated `resolved_findings`, `suppressed_findings`, and `dropped_judge` records (excluding mechanical `dropped_deterministic` drops and active/resolved/suppressed claim matches, with `compute_dropped_fingerprint` SHA-256[:32] fingerprints) across prior rounds.
-  - If `prior_head_sha` is an ancestor of `head_sha`, `_collect_delta_detail` sets `delta_mode = "direct"` and supplies `prior_head_sha..head_sha` to Stage 1 Explorer (when enabled) and to Stage 2/3 via `build_blind_shared_prefix` across `light`, `standard`, and `deep` tiers.
-  - If the PR was rebased, amended, or force-pushed (`merge-base --is-ancestor` fails or commit is missing), `_collect_delta_detail` sets `delta_mode = "rebased_fallback"` and attaches `git range-diff` output for Stage 1 Explorer when available, while blind Stage 2/3 prompts omit `range-diff` (to prevent commit subjects/messages from leaking) and direct reviewers to re-verify against the full merge-base diff without crashing.
-  - Stage 2 specialists receive `## Stage 2 Incremental Focus` directing adversarial depth onto `delta_diff` hunks and affected callers while preserving unresolved persisting findings; Stage 3 `verifier_judge` receives a bounded, sanitized, dynamically fenced `## Convergence Guard (Prior Decisions & Disproved Claims)` suffix to prevent re-raising previously disproved claims or oscillating across rounds.
-- **Blind separation of duties & canonical shared prefix (`context_pack.py`, `prompts.py`):**
-  - Stage 0 (`context_pack.build_context_pack`) pre-stages bounded snapshots of small modified files (`<= 250` lines, `<= 24 KB` total), `collect_function_context_diff` (`git diff -W`, `<= 16 KB`) for skipped large files without altering inline `-U3` hunk parsing, stdlib `ast` / regex symbol caller lookups via `git grep` (`<= 20` matches / `<= 12 KB`), and sibling test filenames, wrapped in dynamic-fence `<untrusted_repo_context>` delimiters. `repo_index.py` also populates bounded sibling PR overlaps, recent base commits, and closed-item FTS5 matches inside `<untrusted_repo_activity>` (max `4 KB`) for Stage 1 `explorer` unless `--no-repo-activity` is passed.
-  - Only Stage 1 (`explorer`) sees the PR `title` and `commit_log`; only opt-in isolated `evidence_provenance` sees `<untrusted_pr_body>` (zero authority to suppress or downgrade code findings).
-  - Stage 2 code specialists, `charter_gate`, `verifier_judge`, `thread_reply`, and Stage 3.5 `verification_plan` stay 100% blind to `pr_body`: `build_blind_shared_prefix` contains only code/diff/policy context (`pr_body` is ignored by `build_stage_prompt` for all blind stages), while `serialize_json_schema` emits canonical `sort_keys=True` schemas and Stage 0/4 `security_audit` telemetry tracks boundary enforcement and neutralized XML markers.
+  - `verify.build_prior_round_context` gathers prior `completed` or `degraded` rounds (skipping `charter_gate_stopped` short-circuits) to carry forward `prior_head_sha`, active findings, resolved/suppressed items, and `dropped_judge` fingerprints (`compute_dropped_fingerprint`).
+  - When `prior_head_sha` is an ancestor of `head_sha`, `delta_mode = "direct"` passes `prior_head_sha..head_sha` to Stage 1 Explorer and Stage 2/3 (`build_blind_shared_prefix`).
+  - On rebases or force-pushes, `delta_mode = "rebased_fallback"` attaches `git range-diff` for Stage 1 Explorer only while keeping commit messages out of blind Stage 2/3 prompts.
+  - Stage 3 receives a bounded `Convergence Guard` section so already-disproved claims do not bounce back unless changed lines reopen them.
+- **Blind separation & Stage 0 Context Pack (`context_pack.py`, `prompts.py`):**
+  - Stage 0 pre-stages modified small files (`<= 250` lines, `<= 24 KB`), `git diff -W` large-file hunks (`<= 16 KB`), stdlib `ast` / `git grep` symbol callers (`<= 20` matches / `<= 12 KB`), and sibling tests inside dynamically fenced `<untrusted_repo_context>`. `repo_index.py` adds bounded (`4 KB`) `<untrusted_repo_activity>` to Stage 1 `explorer` unless `--no-repo-activity` is set.
+  - Stage 1 (`explorer`) receives PR `title`, `commit_log`, and repo activity; opt-in `evidence_provenance` alone sees `<untrusted_pr_body>` (with zero authority to waive code defects).
+  - Stage 2 specialists, `charter_gate`, `verifier_judge`, `thread_reply`, and Stage 3.5 `verification_plan` stay completely blind to `pr_body` and PR framing, sharing an identical `build_blind_shared_prefix` for prompt caching.
 
 ## 3. Stage 2.5 Pre-Filter, Stage 3 Judge Schema & Stage 4 Verification Gate
 
@@ -181,10 +124,10 @@ Prompts are passed on `stdin` (NDJSON envelope for `agy`, plain/formatted text f
 
 ### Layer 2: Execution Isolation (`src/anvil_review/sandbox.py`)
 
-| Backend | Executor Class | Isolation & Custody Guarantees |
+| Backend | Executor Class | Isolation and Custody Guarantees |
 | --- | --- | --- |
-| `local` | `LocalExecutor` | Allowlists environment to `DEFAULT_LOCAL_ENV_ALLOWLIST`; executes each stage in a dedicated session/process group (`start_new_session=True`); cancels deterministically via `SIGTERM` then `SIGKILL` (`_ProcessGroupTracker`); records `custody_verified` and `teardown_status` in `SandboxReceipt`. |
-| `openshell` | `OpenShellExecutor` | **Fail-closed preflight:** verifies binary on `PATH`, policy file existence, and `openshell status -o json` (`status == "connected"`) without falling back to `local`. **Clean archive staging:** rejects `WORKTREE`, creates `git archive --format=tar` of `<ref>^{tree}`, hashes archive (`staged_archive_sha256`), extracts with `filter="data"`, and verifies `.git` is absent. **Protected sandbox guard:** refuses any sandbox name > 19 chars (`MAX_SANDBOX_NAME_LENGTH`) or matching `DEFAULT_PROTECTED_SANDBOXES` (`default`, `main`, `prod`, `production`, `durable`, `shared`) or `_PROTECTED_KEYWORDS` (`primary`, `live`). **Secret env guard:** rejects env keys matching `AUTHORIZATION` (exact, case-insensitive) or containing `API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIAL` (must use `--openshell-provider`); `pipeline.py` narrows OpenShell stage env to `LANG`, `LC_ALL`, `LC_CTYPE`, `PI_OFFLINE`. **Shared per-round lifecycle:** `run_review_pipeline` opens one session via `prepare()` + `run_stage_group()` (`create` -> `upload --no-git-ignore <staged_dir> /sandbox` once, shared across Stage 1/2/3 `sandbox exec -n <name> --no-tty --no-login-shell --workdir /sandbox/workspace --timeout <t> -- <cmd>` under read-only CLI flags, then one `stop` + `delete` + `get -o json` custody check in `cleanup()` at round end or on `cancel_event`; standalone `execute()` retains per-call create/upload/exec/teardown). |
+| `local` | `LocalExecutor` | Allowlists subprocess environment (`DEFAULT_LOCAL_ENV_ALLOWLIST`), isolates each stage into a session process group (`start_new_session=True`), cancels cleanly via `SIGTERM` then `SIGKILL` (`_ProcessGroupTracker`), and records `custody_verified` and `teardown_status` in `SandboxReceipt`. |
+| `openshell` | `OpenShellExecutor` | Runs fail-closed preflight (`openshell status -o json`), stages `.git`-free `git archive <ref>^{tree}` bundles (`staged_archive_sha256`), rejects protected sandboxes (`> 19` chars, `default`/`main`/`prod`/`primary`/`live`), blocks secret-named env vars, shares one `/sandbox/workspace` per round via `prepare()` / `cleanup()`, and verifies `stop` + `delete` + `get -o json` custody. |
 
 ## 6. Output, Queueing, Serving & GitHub Publishing Layer
 
@@ -220,8 +163,9 @@ Every persisted JSON and Markdown file passes through `redact_text` / `redact_da
 - **HTTP server (`github_app.py`):** Binds `127.0.0.1` by default (loopback enforced unless `--allow-non-loopback`). Supports **combined** mode (single port serving `POST /webhook`, `GET /healthz`, and `GET /cases/<case_id>/...`) or **split-port** mode (`--cases-bind-port`, isolating read-only static Case Files on a separate port with no `/webhook` route).
   - Webhook verification checks bounded body size (`DEFAULT_MAX_WEBHOOK_BODY_BYTES = 1_048_576`), constant-time `X-Hub-Signature-256` HMAC-SHA256, `X-GitHub-Delivery` idempotency, and event routing (`pull_request` actions `opened`, `synchronize`, `reopened`, `ready_for_review` on non-draft PRs; `issue_comment` `created` on PRs from non-bot accounts mentioning `@anvil-review`; `pull_request_review_comment` `created` in-thread replies referencing an App-authored `<!-- anvil-review:finding=<fp> -->` parent marker or `@anvil-review` mention routed to `reply_finding`), with `#anvil-review:ignore` suppressing all three event triggers.
   - Static Case File serving blocks path traversal, dotfile access, encoded slashes/NULs, and symlink escapes, and sets `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: private, no-store`, and `X-Frame-Options: DENY`.
-- **SQLite WAL queue (`queue_store.py`):** Persists `webhook_deliveries`, `review_jobs` (`queued`, `debouncing`, `running`, `superseded`, `completed`, `failed`, plus `check_run_id`, `cleanup_pending`, and `cleanup_attempts`), and recovers orphaned `running` rows on startup via `ReviewCoordinator.recover_interrupted()` (`fail_interrupted_jobs()` + `list_pending_interrupted_cleanups()`, bounded by `MAX_INTERRUPTED_CLEANUP_ATTEMPTS = 3`), plus `pr_state` (`case_id`, `living_comment_id`, `last_head_sha`). Concurrent `reply_finding` jobs (`allow_concurrent=True`) bypass PR-level review supersession, deduplicate by `comment.id`, and enforce `DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR = 5` (releasing the delivery ID on cap).
-- **Coordinator (`coordinator.py`):** Debounces rapid PR pushes (`debounce_seconds`, default `15.0` in `serve`), supersedes and cancels older in-flight runs for the same `(repo_full_name, pr_number)`, runs cold anti-sycophancy `thread_reply` verification (`run_thread_reply_check` -> `verify_thread_reply_verdict`, defaulting to `verifier_judge` stage config) for `reply_finding` jobs, prepares isolated ephemeral clones/checkouts (`DefaultGitCheckoutManager`), optionally executes `post_render_command`, and rejects non-mock PR reviews unless `sandbox_backend == "openshell"` or `--allow-unsandboxed-reviews` is explicitly enabled (`host` harness is structurally rejected in `serve`, `eval`, and `compare`).
+- **`init_wizard.py`** powers `anvil-review init`: an interactive six-step TUI (or non-interactive `--yes` deployer) that writes a self-validated `.anvil-review.toml` and deploys skills and read-only `anvil-reviewer` agent specs across Claude Code, Codex, Antigravity, Pi, and Hermes.
+- **SQLite WAL queue (`queue_store.py`):** Persists `webhook_deliveries`, `review_jobs` (plus `check_run_id` and `cleanup_attempts`), recovers orphaned `running` rows via `ReviewCoordinator.recover_interrupted()` (capped at `3` cleanup attempts), and caps concurrent `reply_finding` jobs at `5` per PR (`allow_concurrent=True`, deduplicated by `comment.id`).
+- **Coordinator (`coordinator.py`):** Debounces rapid PR pushes (`15.0` s default), supersedes older in-flight runs for `(repo_full_name, pr_number)`, runs cold anti-sycophancy `thread_reply` verification at `head_sha`, manages ephemeral `git clone --no-checkout` worktrees, and rejects non-mock PR reviews unless `sandbox_backend == "openshell"` or `--allow-unsandboxed-reviews` is set.
 
 ### GitHub REST Client & Publisher (`github_client.py`, `github_publisher.py`)
 
@@ -238,7 +182,7 @@ The second half of the package measures the review engine instead of running it 
 - **`eval_harness.py`** scores verified findings against a frozen corpus of defect-bearing and clean-control PRs using deterministic 1-to-1 bipartite matching, and runs stage-count ablations across built-in profiles (`EVAL_PROFILES`). Optional cross-family adjudication is constrained by `validate_judge_independence` so no model family grades itself. See [Evaluation](evaluation.md) and [Evaluation Results](evaluation-results.md).
 - **`compare.py`** runs head-to-head bakeoffs between pinned model/harness candidates on one diff or a corpus, clusters overlapping findings, and selects a winner with fixed gates and tie-breakers. See [Model Comparison](model-comparison.md).
 - **`validate.py`** re-checks corpora, receipts, comparison bundles, and Case Files with zero LLM calls, so published numbers can be verified offline.
-- **`profile.py`** (`anvil-review profile`) reads Case Files (lock-free via `case_store.read_case`) or evaluation receipts offline with zero LLM calls to compute the Stage 0..4 critical-path waterfall (`RoundRecord.diff_collect_s`, `policy_load_s`, optional `context_pack_s`, `verify_s`, `render_s`), Stage 2 all-specialist barrier (`stage_2_max_s`/`critical_path_s`/`stage_2_failed`, counting non-zero exit codes or empty-output stages as failed) vs completed-specialist straggler skew (`stage_2_min_s`/`stage_2_straggler`/`stage_2_barrier_skew_s`), per-stage `StageTelemetry` token/cache stats (or `None` on pre-M1 artifacts without `telemetry`), `SandboxReceipt.sandbox_setup_s`/`sandbox_teardown_s` rollups, and judge drop ratios.
+- **`profile.py`** (`anvil-review profile`) reads Case Files lock-free via `case_store.read_case` or evaluation receipts offline to summarize Stage 0–4 critical-path latency, Stage 2 straggler skew, `StageTelemetry` token counts, sandbox setup/teardown overhead, and judge drop ratios.
 
 ## 8. CLI Reference
 

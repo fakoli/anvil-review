@@ -21,25 +21,51 @@
 }
 
 .ar-home {
-  --wrap: 62rem;
-  --gutter: clamp(0.9rem, 4vw, 1.8rem);
-  --band-pad: clamp(2.8rem, 6vw, 4.8rem);
+  --wrap: 68rem;
+  --gutter: clamp(1.1rem, 4vw, 2.2rem);
+  --band-pad: clamp(3.5rem, 7vw, 5.5rem);
 
   background: var(--ar-bg);
   color: var(--ar-text);
-  font-size: 0.82rem;
-  line-height: 1.62;
+  font-size: max(16px, 0.88rem);
+  line-height: 1.68;
+  letter-spacing: 0.004em;
   outline: none;
+}
+
+.ar-home a:not(.ar-btn) {
+  color: var(--ar-accent-text);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  text-decoration-thickness: 1px;
+}
+
+.ar-home a:not(.ar-btn):hover {
+  opacity: 0.85;
+}
+
+.ar-home :not(pre):not(.ar-install) > code {
+  padding: 0.14em 0.44em;
+  margin-inline: 0.1em;
+  font-family: var(--md-code-font);
+  font-size: 0.86em;
+  line-height: 1.4;
+  border-radius: var(--ar-radius-sm);
+  background: var(--ar-surface-sunken);
+  border: 1px solid var(--ar-border);
+  color: var(--ar-text);
+  overflow-wrap: break-word;
 }
 
 .ar-ink {
   --ar-bg: var(--ink-950);
   --ar-bg-alt: var(--ink-900);
   --ar-surface: var(--ink-900);
+  --ar-surface-sunken: var(--ink-850);
   --ar-border: var(--ink-800);
   --ar-border-strong: var(--ink-700);
   --ar-text: var(--ink-100);
-  --ar-text-muted: var(--ink-400);
+  --ar-text-muted: var(--ink-300);
   --ar-accent-text: var(--teal-300);
   --ar-accent-solid: var(--teal-400);
   --ar-accent-solid-hover: var(--teal-300);
@@ -69,7 +95,7 @@
 }
 
 .ar-hero {
-  padding-block: clamp(2.6rem, 6vw, 4.4rem);
+  padding-block: clamp(3.2rem, 7vw, 5.2rem);
   background:
     radial-gradient(60% 60% at 85% 20%, rgb(33 173 174 / 0.14), transparent 70%),
     radial-gradient(50% 50% at 15% 80%, rgb(234 138 24 / 0.09), transparent 70%),
@@ -78,7 +104,7 @@
 
 .ar-hero__grid {
   display: grid;
-  gap: 2.2rem;
+  gap: 2.8rem;
   align-items: center;
 }
 
@@ -92,42 +118,43 @@
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  padding: 0.2rem 0.65rem;
+  padding: 0.25rem 0.75rem;
   border-radius: 999px;
-  font-size: 0.66rem;
+  font-size: 0.72rem;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--ember-300);
   background: rgb(248 172 61 / 0.14);
   border: 1px solid rgb(248 172 61 / 0.42);
-  margin-bottom: 0.9rem;
+  margin-bottom: 1.05rem;
 }
 
 .ar-hero__brand {
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  margin-bottom: 0.55rem;
+  gap: 0.75rem;
+  margin-bottom: 0.7rem;
 }
 
 .ar-hero__brand img {
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
 }
 
 .ar-kicker {
-  font-size: 0.68rem;
+  font-size: 0.74rem;
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--ar-accent-text);
 }
 
 .ar-hero__title {
-  margin: 0 0 0.8rem;
-  font-size: clamp(1.9rem, 1.1rem + 2.6vw, 3rem);
-  line-height: 1.1;
+  margin: 0 0 1rem;
+  font-size: clamp(2rem, 1.2rem + 2.6vw, 3.1rem);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
   font-weight: 700;
   color: var(--ink-50);
 }
@@ -137,27 +164,28 @@
 }
 
 .ar-hero__lede {
-  margin: 0 0 1.2rem;
-  font-size: 0.92rem;
-  color: var(--ink-300);
+  margin: 0 0 1.5rem;
+  font-size: max(16px, 1rem);
+  line-height: 1.68;
+  color: var(--ink-200);
   max-inline-size: 56ch;
 }
 
 .ar-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.65rem;
-  margin-bottom: 1rem;
+  gap: 0.8rem;
+  margin-bottom: 1.3rem;
 }
 
 .ar-btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.52rem 0.95rem;
+  gap: 0.45rem;
+  padding: 0.65rem 1.2rem;
   border-radius: var(--ar-radius-sm);
   font-weight: 600;
-  font-size: 0.78rem;
+  font-size: max(15px, 0.84rem);
   text-decoration: none;
   border: 1px solid transparent;
 }
@@ -172,12 +200,23 @@
 }
 
 .ar-btn--ghost {
-  color: var(--ink-100);
-  border-color: var(--ink-700);
-  background: rgb(255 255 255 / 0.03);
+  color: var(--ar-text);
+  border-color: var(--ar-border-strong);
+  background: var(--ar-surface);
 }
 
 .ar-btn--ghost:hover {
+  border-color: var(--ar-accent-solid);
+  color: var(--ar-accent-text);
+}
+
+.ar-ink .ar-btn--ghost {
+  color: var(--ink-100);
+  border-color: var(--ink-700);
+  background: rgb(255 255 255 / 0.04);
+}
+
+.ar-ink .ar-btn--ghost:hover {
   border-color: var(--teal-300);
   color: var(--teal-200);
 }
@@ -186,8 +225,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.6rem;
-  padding: 0.5rem 0.7rem;
+  gap: 0.85rem;
+  padding: 0.72rem 0.9rem;
   border-radius: var(--ar-radius-md);
   background: var(--ink-900);
   border: 1px solid var(--ink-800);
@@ -198,19 +237,20 @@
 .ar-install code {
   background: transparent;
   color: var(--teal-200);
-  font-size: 0.7rem;
+  font-family: var(--md-code-font);
+  font-size: max(14px, 0.78rem);
   white-space: nowrap;
 }
 
 .ar-copy-btn {
   cursor: pointer;
   flex-shrink: 0;
-  padding: 0.25rem 0.58rem;
+  padding: 0.35rem 0.75rem;
   border-radius: var(--ar-radius-sm);
   border: 1px solid var(--ink-700);
   background: var(--ink-850);
   color: var(--ink-100);
-  font-size: 0.66rem;
+  font-size: max(13px, 0.74rem);
   font-weight: 600;
 }
 
@@ -222,12 +262,12 @@
 .ar-facts {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem 1.25rem;
+  gap: 0.7rem 1.7rem;
   list-style: none;
   padding: 0;
-  margin: 0.9rem 0 0;
-  font-size: 0.72rem;
-  color: var(--ink-400);
+  margin: 1.2rem 0 0;
+  font-size: max(14px, 0.82rem);
+  color: var(--ink-300);
 }
 
 .ar-art-frame {
@@ -235,7 +275,7 @@
   overflow: hidden;
   border: 1px solid var(--ink-800);
   box-shadow: var(--ar-shadow);
-  background: var(--ink-900);
+  background: var(--ink-950);
 }
 
 .ar-art-frame img {
@@ -245,50 +285,55 @@
 }
 
 .ar-head {
-  margin-bottom: 1.6rem;
+  margin-bottom: 2.1rem;
 }
 
 .ar-head h2 {
-  margin: 0.25rem 0 0.45rem;
-  font-size: clamp(1.35rem, 1.05rem + 1.1vw, 1.85rem);
-  line-height: 1.2;
+  margin: 0.4rem 0 0.7rem;
+  font-size: clamp(1.5rem, 1.15rem + 1.15vw, 2.05rem);
+  line-height: 1.24;
+  letter-spacing: -0.015em;
 }
 
 .ar-head p {
   margin: 0;
   color: var(--ar-text-muted);
-  max-inline-size: 65ch;
+  max-inline-size: 66ch;
+  line-height: 1.68;
 }
 
+/* Spacious 2-column grid on desktop instead of cramped 4-column squeeze */
 .ar-grid {
   display: grid;
-  gap: 1rem;
-  grid-template-columns: repeat(auto-fit, minmax(14.5rem, 1fr));
+  gap: 1.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
 }
 
 .ar-card {
   background: var(--ar-surface);
   border: 1px solid var(--ar-border);
   border-radius: var(--ar-radius-md);
-  padding: 1.05rem 1.1rem;
+  padding: 1.5rem 1.65rem;
   box-shadow: var(--ar-shadow);
 }
 
 .ar-card h3 {
-  margin: 0 0 0.4rem;
-  font-size: 0.9rem;
+  margin: 0 0 0.65rem;
+  font-size: 1.05rem;
+  line-height: 1.35;
 }
 
 .ar-card p {
   margin: 0;
   color: var(--ar-text-muted);
-  font-size: 0.78rem;
+  font-size: max(15px, 0.84rem);
+  line-height: 1.66;
 }
 
 .ar-card__tag {
   display: inline-block;
-  margin-bottom: 0.45rem;
-  font-size: 0.64rem;
+  margin-bottom: 0.65rem;
+  font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -297,22 +342,23 @@
 
 .ar-metrics {
   display: grid;
-  gap: 0.9rem;
-  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
-  margin: 1.2rem 0 1.4rem;
+  gap: 1.25rem;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  margin: 1.5rem 0 1.85rem;
 }
 
 .ar-metric {
   background: var(--ar-surface);
   border: 1px solid var(--ar-border);
   border-radius: var(--ar-radius-md);
-  padding: 0.95rem 1rem;
+  padding: 1.25rem 1.35rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .ar-metric__val {
-  font-size: 1.65rem;
+  font-size: 1.85rem;
   font-weight: 700;
-  line-height: 1.1;
+  line-height: 1.15;
   color: var(--ar-accent-text);
 }
 
@@ -321,8 +367,9 @@
 }
 
 .ar-metric__label {
-  margin-top: 0.25rem;
-  font-size: 0.72rem;
+  margin-top: 0.45rem;
+  font-size: 0.82rem;
+  line-height: 1.5;
   color: var(--ar-text-muted);
 }
 
@@ -336,19 +383,22 @@
 .ar-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.76rem;
+  font-size: max(15px, 0.84rem);
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
 }
 
 .ar-table th,
 .ar-table td {
-  padding: 0.65rem 0.85rem;
+  padding: 0.9rem 1.15rem;
   text-align: left;
   border-bottom: 1px solid var(--ar-border);
+  vertical-align: top;
 }
 
 .ar-table th {
-  font-size: 0.7rem;
+  font-size: 0.74rem;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
   color: var(--ar-text-muted);
 }

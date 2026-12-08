@@ -11,11 +11,11 @@ Use this workflow to compare candidate models/harnesses against an established b
 
 1. Inspect installed CLIs and confinement modes:
    ```bash
-   PYTHONPATH=src python3 -m anvil_review harnesses --json
+   anvil-review harnesses --json
    ```
 2. Validate the frozen corpus (if evaluating a corpus) and current baseline receipt before spending tokens:
    ```bash
-   PYTHONPATH=src python3 -m anvil_review validate --manifest benchmarks/corpus.json --check-repos --json
+   anvil-review validate --manifest benchmarks/corpus.json --check-repos --json
    ```
 3. Never leave model selection implicit: every non-`mock` candidate must pin an explicit model (`model=...` or `stage_model=...`).
 
@@ -34,7 +34,7 @@ Use this workflow to compare candidate models/harnesses against an established b
 
 Single-diff example:
 ```bash
-PYTHONPATH=src python3 -m anvil_review compare \
+anvil-review compare \
   --repo /path/to/repo \
   --base main \
   --head HEAD \
@@ -47,7 +47,7 @@ PYTHONPATH=src python3 -m anvil_review compare \
 
 Frozen Opus 5.5 baseline matrix example (avoids re-running Claude Opus 5.5):
 ```bash
-PYTHONPATH=src python3 -m anvil_review compare \
+anvil-review compare \
   --manifest benchmarks/corpus.json \
   --matrix benchmarks/opus-baseline-matrix.example.toml \
   --out-dir ./compare-vs-opus \
@@ -57,7 +57,7 @@ PYTHONPATH=src python3 -m anvil_review compare \
 
 Direct CLI single-challenger vs frozen Opus 5.5 receipt:
 ```bash
-PYTHONPATH=src python3 -m anvil_review compare \
+anvil-review compare \
   --manifest benchmarks/corpus.json \
   --baseline-receipt benchmarks/v1-ablation-receipt.json \
   --baseline claude-opus-5-5-medium \
@@ -69,7 +69,7 @@ PYTHONPATH=src python3 -m anvil_review compare \
 
 Full live multi-candidate corpus matrix example:
 ```bash
-PYTHONPATH=src python3 -m anvil_review compare \
+anvil-review compare \
   --manifest benchmarks/corpus.json \
   --matrix benchmarks/model-matrix.example.toml \
   --baseline claude-opus-medium \
@@ -82,7 +82,7 @@ PYTHONPATH=src python3 -m anvil_review compare \
 
 Run the zero-LLM validator on outputs before accepting any promotion:
 ```bash
-PYTHONPATH=src python3 -m anvil_review validate \
+anvil-review validate \
   --manifest benchmarks/corpus.json \
   --comparison-receipt ./compare-corpus-out/comparison.json \
   --require-winner \
