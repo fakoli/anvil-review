@@ -1353,3 +1353,14 @@ def test_judge_prompt_anti_fuzzing_and_round2_convergence_directive() -> None:
     )
     assert "Focus Round 2+ verification strictly on whether prior verified findings were fixed" in guard_section
     assert "do NOT invent brand-new low-impact edge cases in unchanged code" in guard_section
+
+
+def test_prompts_enforce_repository_boundary_instruction() -> None:
+    """Ensure every stage prompt and clean-PR judge prompt forbid searching outside repo root."""
+    from anvil_review.prompts import _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT
+
+    for stage, prompt in _SYSTEM_PROMPTS.items():
+        assert "Repository boundary:" in prompt, f"missing boundary rule on {stage}"
+        assert "site-packages" in prompt, f"missing external-path restriction on {stage}"
+    assert "Repository boundary:" in _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT
+    assert "site-packages" in _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT

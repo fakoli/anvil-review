@@ -344,6 +344,12 @@ _SPECIALIST_CLAIMS_OUTPUT_INSTRUCTION = (
     "`subtract`, `nit`. Keep analysis concise; emit `[]` when the diff is clean."
 )
 
+_REPO_BOUNDARY_INSTRUCTION = (
+    "\nRepository boundary: inspect ONLY files inside the current repository working "
+    "directory; NEVER search, list, or read paths outside the repository root "
+    "(such as `/`, `/usr`, `/home`, parent directories, or installed site-packages)."
+)
+
 _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT = (
     "You are Stage 3 (Skeptical Verification Judge — Clean-PR Confirmation) in the Anvil Review pipeline.\n"
     "All Stage 2 specialists completed with zero failures and zero actionable (`blocker`/`should_fix`) "
@@ -361,6 +367,7 @@ _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT = (
     "`recommendation`, `summary_markdown`, `findings` (each item including `contract_ref` as "
     "`\"path/to/doc.md\"` or `\"path/to/doc.md#section-anchor\"` when citing a base-SHA doc under "
     "`Trusted-Base Repository Policy`, or `null` when none applies), and `dropped_findings`."
+    + _REPO_BOUNDARY_INSTRUCTION
 )
 
 
@@ -626,6 +633,8 @@ _STAGE2_SPECIALIST_KEYS: tuple[str, ...] = tuple(
 )
 for _spec_key in _STAGE2_SPECIALIST_KEYS:
     _SYSTEM_PROMPTS[_spec_key] = _SYSTEM_PROMPTS[_spec_key] + _SPECIALIST_CLAIMS_OUTPUT_INSTRUCTION
+for _prompt_key in tuple(_SYSTEM_PROMPTS):
+    _SYSTEM_PROMPTS[_prompt_key] = _SYSTEM_PROMPTS[_prompt_key] + _REPO_BOUNDARY_INSTRUCTION
 
 
 _LANGUAGE_HINT_RULES: tuple[tuple[frozenset[str], str], ...] = (

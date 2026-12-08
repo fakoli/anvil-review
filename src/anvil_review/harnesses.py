@@ -1136,6 +1136,13 @@ class CodexHarness(ReviewHarness):
         )
 
 
+_AGY_HEADLESS_READONLY_GUARD = (
+    "Headless read-only review mode: use ONLY read-only file inspection tools "
+    "(read/view/grep/find/list). Do NOT invoke run_command, shell commands, or "
+    "write/browser/network tools — headless mode auto-denies command permissions."
+)
+
+
 class AgyHarness(ReviewHarness):
     """Direct Antigravity CLI adapter using NDJSON stdin transport and ``--mode plan --sandbox``."""
 
@@ -1189,7 +1196,12 @@ class AgyHarness(ReviewHarness):
         *,
         json_schema: dict[str, Any] | str | None = None,
     ) -> str:
-        combined = _format_role_and_prompt(prompt, system_prompt)
+        effective_system = (
+            f"{system_prompt}\n\n{_AGY_HEADLESS_READONLY_GUARD}"
+            if system_prompt.strip()
+            else _AGY_HEADLESS_READONLY_GUARD
+        )
+        combined = _format_role_and_prompt(prompt, effective_system)
         envelope = {
             "event": "user",
             "message": {"content": combined},
@@ -1227,6 +1239,7 @@ class AgyHarness(ReviewHarness):
             response = last_result.get("response")
             if isinstance(response, str) and response.strip():
                 return response.strip()
+            return ""
         return text
 
     def _extract_resolved_model(self, stdout: str, stderr: str = "") -> str | None:
@@ -1394,7 +1407,7 @@ class PiHarness(ReviewHarness):
             "--mode",
             "text",
             "--tools",
-            "read,grep,find,ls",
+            "read,grep,ls",
             "--no-extensions",
             "--no-skills",
             "--no-context-files",
