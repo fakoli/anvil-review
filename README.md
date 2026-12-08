@@ -89,7 +89,7 @@ See [Evaluation Results](docs/evaluation-results.md) for per-PR methodology and 
 
 **Requirements:** Python **3.12+**, `git`, and at least one installed coding-agent CLI (`claude`, `codex`, `agy`, or `pi`). Optional: `cryptography>=42` (`[github]` extra for GitHub App JWT signing) and [NVIDIA OpenShell](docs/github-app.md#7-nvidia-openshell-sandbox--review-isolation-policy).
 
-Anvil Review is currently in public beta (`v0.2.3-beta.1` / `0.2.3b1`) and is not yet published to PyPI. Install directly from GitHub `main` (or substitute a pinned release tag when cutting production images):
+Anvil Review is currently in public beta (`v0.2.4-beta.1` / `0.2.4b1`) and is not yet published to PyPI. Install directly from GitHub `main` (or substitute a pinned release tag when cutting production images):
 
 ```bash
 # Core stdlib-only CLI (0 runtime dependencies)

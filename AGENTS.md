@@ -27,7 +27,7 @@
 | Module | Responsibility |
 | --- | --- |
 | `__init__.py`, `__main__.py` | Package exports and `python3 -m anvil_review` entrypoint. |
-| `cli.py` | Thin `argparse` dispatcher (`harnesses`, `init`, `run`, `render`, `webhook-check`, `serve`, `eval`, `compare`, `validate`, `profile`) and JSON/summary output formatting. |
+| `cli.py`, `user_config.py` | Thin `argparse` dispatcher (`harnesses`, `init`, `run`, `render`, `webhook-check`, `serve`, `eval`, `compare`, `validate`, `profile`), operator defaults (`~/.config/anvil-review/config.toml`), and JSON/summary output formatting. |
 | `init_wizard.py`, `templates/` | Interactive six-step stdlib TUI (`anvil-review init`), non-interactive deployer, self-validating `.anvil-review.toml` renderer, and packaged skill/agent templates. |
 | `models.py` | Versioned dataclasses (`SCHEMA_VERSION = "1.0"`): `STAGE_ORDER`, `ReviewTarget`, `StageTelemetry`, `HarnessResult`, `StageArtifact`, `ReviewSummary`, `RoundRecord` (`status_reason`), `CaseRecord`, `WebhookAction`. |
 | `git_context.py` | Read-only merge-base diff collection, unified diff hunk parsing (`FileDiff`, `Hunk`), bounded function-context diff (`collect_function_context_diff`), diff character budgeting (`MAX_DIFF_CHARS = 120_000`), and Round 2+ delta / `range-diff` fallback. |

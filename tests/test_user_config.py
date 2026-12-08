@@ -1,0 +1,135 @@
+"""Tests for operator default configuration loading and CLI override precedence."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from anvil_review.cli import _apply_user_defaults_to_run_args, build_parser
+from anvil_review.user_config import (
+    load_user_review_defaults,
+    resolve_defaults_for_tier,
+    resolve_user_config_path,
+)
+
+
+def test_user_config_load_tier_merge_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANVIL_REVIEW_NO_USER_CONFIG", raising=False)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "anvil/llm.primary"\n'
+        'effort = "low"\n'
+        'concurrency_preset = "local-serialized"\n'
+        'adjudicator_harness = "agy"\n'
+        'adjudicator_model = "gemini-4-neon-high"\n'
+        'adjudicator_effort = "high"\n'
+        'timeout = 300\n'
+        'tier = "standard"\n'
+        '\n'
+        '[defaults.tiers.deep]\n'
+        'effort = "medium"\n'
+        'timeout = 420\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
+    assert resolve_user_config_path() == cfg_path
+
+    cfg = load_user_review_defaults()
+    assert cfg.harness == "pi"
+    assert cfg.adjudicator_harness == "agy"
+    std = resolve_defaults_for_tier(cfg, "standard")
+    assert std["effort"] == "low"
+    assert std["timeout"] == 300
+    deep = resolve_defaults_for_tier(cfg, "deep")
+    assert deep["effort"] == "medium"
+    assert deep["timeout"] == 420
+
+    # Absent file returns empty defaults
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(tmp_path / "missing.toml"))
+    assert load_user_review_defaults().harness is None
+
+    # Invalid key or value fails closed
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text('[defaults]\nunknown_key = "x"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown key"):
+        load_user_review_defaults(bad_cfg)
+
+    bad_tier = tmp_path / "bad-tier.toml"
+    bad_tier.write_text('[defaults.tiers.unknown]\neffort = "low"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="defaults.tiers.unknown"):
+        load_user_review_defaults(bad_tier)
+
+    bad_timeout = tmp_path / "bad-timeout.toml"
+    bad_timeout.write_text('[defaults]\ntimeout = 0\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="timeout"):
+        load_user_review_defaults(bad_timeout)
+
+
+def test_cli_run_defaults_precedence_and_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANVIL_REVIEW_NO_USER_CONFIG", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_MODEL", raising=False)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "anvil/llm.primary"\n'
+        'effort = "low"\n'
+        'concurrency_preset = "local-serialized"\n'
+        'adjudicator_harness = "agy"\n'
+        'adjudicator_model = "gemini-4-neon-high"\n'
+        'adjudicator_effort = "high"\n'
+        'timeout = 300\n'
+        'tier = "auto"\n'
+        '\n'
+        '[defaults.tiers.deep]\n'
+        'effort = "medium"\n'
+        'timeout = 420\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
+    parser = build_parser()
+
+    # Default run picks up pi + agy defaults
+    args_default = parser.parse_args(["run", "--repo", ".", "--base", "main"])
+    _apply_user_defaults_to_run_args(args_default)
+    assert args_default.harness == "pi"
+    assert args_default.model == "anvil/llm.primary"
+    assert args_default.effort == "low"
+    assert args_default.concurrency_preset == "local-serialized"
+    assert args_default.adjudicator_harness == "agy"
+    assert args_default.adjudicator_model == "gemini-4-neon-high"
+    assert args_default.adjudicator_effort == "high"
+    assert args_default.timeout == 300
+
+    # Deep tier merges tier overrides
+    args_deep = parser.parse_args(["run", "--repo", ".", "--base", "main", "--tier", "deep"])
+    _apply_user_defaults_to_run_args(args_deep)
+    assert args_deep.tier == "deep"
+    assert args_deep.effort == "medium"
+    assert args_deep.timeout == 420
+
+    # Explicit --harness codex does NOT inherit pi's model or effort, while keeping adjudicator defaults
+    args_codex = parser.parse_args(["run", "--repo", ".", "--base", "main", "--harness", "codex"])
+    _apply_user_defaults_to_run_args(args_codex)
+    assert args_codex.harness == "codex"
+    assert args_codex.model is None
+    assert args_codex.effort is None
+    assert args_codex.adjudicator_harness == "agy"
+
+    # Explicit --harness mock ignores user config entirely
+    args_mock = parser.parse_args(["run", "--repo", ".", "--base", "main", "--harness", "mock"])
+    _apply_user_defaults_to_run_args(args_mock)
+    assert args_mock.harness == "mock"
+    assert args_mock.model is None
+    assert args_mock.adjudicator_harness is None
+
+    # --no-user-config ignores config file
+    args_nocfg = parser.parse_args(["run", "--repo", ".", "--base", "main", "--no-user-config"])
+    _apply_user_defaults_to_run_args(args_nocfg)
+    assert args_nocfg.harness == "claude"
+    assert args_nocfg.model is None
+    assert args_nocfg.adjudicator_harness is None

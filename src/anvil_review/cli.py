@@ -95,6 +95,7 @@ from .queue_store import QueueStore
 from .redact import redact_data, redact_text
 from .render import render_case_bundle
 from .sandbox import SandboxConfig, SandboxError
+from .user_config import load_user_review_defaults, resolve_defaults_for_tier
 from .validate import (
     combine_validation_reports,
     validate_case_dir,
@@ -276,16 +277,19 @@ def _add_model_selection_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--adjudicator-harness",
         default=None,
+        action=_TrackExplicitIntAction,
         help="Independent Stage 3 frontier adjudicator harness (shorthand for --stage-harness verifier_judge=HARNESS)",
     )
     parser.add_argument(
         "--adjudicator-model",
         default=None,
+        action=_TrackExplicitIntAction,
         help="Stage 3 adjudicator model (shorthand for --stage-model verifier_judge=MODEL)",
     )
     parser.add_argument(
         "--adjudicator-effort",
         default=None,
+        action=_TrackExplicitIntAction,
         help="Stage 3 adjudicator reasoning/effort (shorthand for --stage-effort verifier_judge=EFFORT)",
     )
     parser.add_argument(
@@ -348,6 +352,7 @@ def _add_openshell_flags(parser: argparse.ArgumentParser) -> None:
         "--sandbox-backend",
         choices=("local", "openshell"),
         default="local",
+        action=_TrackExplicitIntAction,
         help="Execution isolation backend",
     )
     parser.add_argument(
@@ -411,7 +416,7 @@ def _build_sandbox_config(args: argparse.Namespace) -> SandboxConfig:
 
 
 class _TrackExplicitIntAction(argparse.Action):
-    """Store integer value while recording whether the flag was explicitly supplied."""
+    """Store value while recording whether the flag was explicitly supplied."""
 
     def __call__(
         self,
@@ -423,6 +428,9 @@ class _TrackExplicitIntAction(argparse.Action):
         del parser, option_string
         setattr(namespace, self.dest, values)
         setattr(namespace, f"_{self.dest}_explicit", True)
+
+
+_TrackExplicitAction = _TrackExplicitIntAction
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -557,18 +565,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Clear an existing Case File directory and start fresh at Round 1",
     )
-    p_run.add_argument("--harness", default="claude", help="Default CLI harness")
+    p_run.add_argument("--harness", default="claude", action=_TrackExplicitIntAction, help="Default CLI harness")
     p_run.add_argument(
         "--stage-harness",
         action="append",
         default=[],
         help="Override harness for one stage (STAGE=HARNESS)",
     )
-    p_run.add_argument("--model", default=None, help="Explicit model for default harness")
-    p_run.add_argument("--effort", default=None, help="Optional reasoning/effort override")
+    p_run.add_argument("--model", default=None, action=_TrackExplicitIntAction, help="Explicit model for default harness")
+    p_run.add_argument("--effort", default=None, action=_TrackExplicitIntAction, help="Optional reasoning/effort override")
     _add_model_selection_flags(p_run)
     p_run.add_argument("--title", default="", help="Optional Case File title")
-    p_run.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
+    p_run.add_argument("--timeout", type=int, default=300, action=_TrackExplicitIntAction, help="Per-stage timeout seconds")
     p_run.add_argument(
         "--max-workers",
         type=int,
@@ -580,12 +588,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--concurrency-preset",
         choices=CONCURRENCY_PRESETS,
         default="auto",
+        action=_TrackExplicitIntAction,
         help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
     )
     p_run.add_argument(
         "--tier",
         choices=REVIEW_TIERS,
         default="auto",
+        action=_TrackExplicitIntAction,
         help="Review depth tier (auto, skip, light, standard, deep)",
     )
     p_run.add_argument(
@@ -636,6 +646,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("trusted", "untrusted"),
         default="trusted",
         help="Input trust classification (default: trusted; 'untrusted' rejects host harness)",
+    )
+    p_run.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
     )
     p_run.add_argument("--json", action="store_true", help="Emit JSON summary")
 
@@ -1446,7 +1462,88 @@ def _handle_init(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
+    if getattr(args, "no_user_config", False):
+        return
+    if getattr(args, "_harness_explicit", False) and args.harness == "mock":
+        return
+
+    user_cfg = load_user_review_defaults()
+    effective_tier = (
+        args.tier
+        if getattr(args, "_tier_explicit", False)
+        else (user_cfg.tier or args.tier)
+    )
+    eff = resolve_defaults_for_tier(user_cfg, effective_tier)
+    if not eff:
+        return
+
+    if not getattr(args, "_tier_explicit", False) and "tier" in eff:
+        args.tier = eff["tier"]
+    if not getattr(args, "_timeout_explicit", False) and "timeout" in eff:
+        args.timeout = eff["timeout"]
+    if not getattr(args, "_concurrency_preset_explicit", False) and "concurrency_preset" in eff:
+        args.concurrency_preset = eff["concurrency_preset"]
+    if not getattr(args, "_sandbox_backend_explicit", False) and "sandbox_backend" in eff:
+        args.sandbox_backend = eff["sandbox_backend"]
+
+    harness_explicit = bool(getattr(args, "_harness_explicit", False))
+    cfg_harness = eff.get("harness")
+    if not harness_explicit and cfg_harness:
+        args.harness = cfg_harness
+    harness_matches_cfg = cfg_harness is None or args.harness == cfg_harness
+    if harness_matches_cfg:
+        if (
+            not getattr(args, "_model_explicit", False)
+            and not os.environ.get("ANVIL_REVIEW_MODEL")
+            and "model" in eff
+        ):
+            args.model = eff["model"]
+        if not getattr(args, "_effort_explicit", False) and "effort" in eff:
+            args.effort = eff["effort"]
+
+    cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
+    cli_stage_models = _parse_kv_overrides(
+        getattr(args, "stage_model", ()),
+        flag_name="--stage-model",
+        spec_label="STAGE=MODEL",
+    )
+    cli_stage_efforts = _parse_kv_overrides(
+        getattr(args, "stage_effort", ()),
+        flag_name="--stage-effort",
+        spec_label="STAGE=EFFORT",
+    )
+
+    adj_harness_explicit = bool(
+        getattr(args, "_adjudicator_harness_explicit", False)
+        or "verifier_judge" in cli_stage_harnesses
+    )
+    cfg_adj_harness = eff.get("adjudicator_harness")
+    if not adj_harness_explicit and cfg_adj_harness:
+        args.adjudicator_harness = cfg_adj_harness
+    resolved_adj_harness = (
+        cli_stage_harnesses.get("verifier_judge") or args.adjudicator_harness
+    )
+    adj_harness_matches_cfg = (
+        cfg_adj_harness is None or resolved_adj_harness == cfg_adj_harness
+    )
+    if adj_harness_matches_cfg:
+        if (
+            not getattr(args, "_adjudicator_model_explicit", False)
+            and "verifier_judge" not in cli_stage_models
+            and "adjudicator_model" in eff
+        ):
+            args.adjudicator_model = eff["adjudicator_model"]
+        if (
+            not getattr(args, "_adjudicator_effort_explicit", False)
+            and "verifier_judge" not in cli_stage_efforts
+            and "adjudicator_effort" in eff
+        ):
+            args.adjudicator_effort = eff["adjudicator_effort"]
+
+
 def _handle_run(args: argparse.Namespace) -> int:
+    _apply_user_defaults_to_run_args(args)
     specialists: tuple[str, ...] | None = None
     if args.stages is not None:
         parsed_stages = tuple(s.strip() for s in args.stages.split(",") if s.strip())

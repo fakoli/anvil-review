@@ -119,6 +119,37 @@ This prose is treated as untrusted data, not instructions. `prompts.py` strips c
 
 ---
 
+## Operator Defaults (`~/.config/anvil-review/config.toml`)
+
+Operator-wide CLI defaults live outside any target repository in `~/.config/anvil-review/config.toml` (overridden by `ANVIL_REVIEW_CONFIG` or `XDG_CONFIG_HOME/anvil-review/config.toml`, and disabled via `--no-user-config` or `ANVIL_REVIEW_NO_USER_CONFIG=1`). `anvil-review run` never reads default harnesses, models, or adjudicators from `.anvil-review.toml`.
+
+```toml
+[defaults]
+harness = "pi"
+model = "anvil/llm.primary"
+effort = "low"
+concurrency_preset = "local-serialized"
+adjudicator_harness = "agy"
+adjudicator_model = "gemini-4-neon-high"
+adjudicator_effort = "high"
+timeout = 300
+tier = "auto"
+
+[defaults.tiers.light]
+effort = "low"
+
+[defaults.tiers.standard]
+effort = "low"
+
+[defaults.tiers.deep]
+effort = "medium"
+timeout = 420
+```
+
+Explicit CLI flags override operator config defaults, and `ANVIL_REVIEW_MODEL` overrides `[defaults].model`. Specifying `--harness <other>` never inherits a `[defaults].model` meant for a different harness.
+
+---
+
 ## Model and Effort Pinning
 
 Model, harness, and reasoning-effort bindings come exclusively from operator CLI flags or operator environment variables—**never** from `.anvil-review.toml` or any repository file—to prevent untrusted branches from downgrading reviewer capability or redirecting inference requests:
@@ -161,6 +192,8 @@ anvil-review run \
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
+| `ANVIL_REVIEW_CONFIG` | `run` | Override operator config TOML path (default `~/.config/anvil-review/config.toml`). |
+| `ANVIL_REVIEW_NO_USER_CONFIG` | `run` | Disable operator config loading when set to `1`/`true`/`yes` (`--no-user-config`). |
 | `ANVIL_REVIEW_MODEL` | `run`, `serve`, `eval` | Default model for `--harness` (overridden by `--model`). |
 | `ANVIL_REVIEW_MODEL_<HARNESS>` | `run`, `serve`, `eval` | Per-harness model pin (overridden by `--harness-model`). |
 | `ANVIL_REVIEW_WEBHOOK_SECRET` | `serve`, `webhook-check` | GitHub webhook HMAC secret (name configurable with `--webhook-secret-env` / `--secret-env`). |

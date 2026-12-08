@@ -13,7 +13,7 @@ hide:
 <section class="ar-hero ar-ink" aria-labelledby="hero-title">
   <div class="ar-wrap ar-hero__grid">
     <div>
-      <span class="ar-badge-beta">Beta · v0.2.3-beta.1</span>
+      <span class="ar-badge-beta">Beta · v0.2.4-beta.1</span>
       <div class="ar-hero__brand">
         <img src="img/logo.svg" alt="Anvil Review mark" width="36" height="36">
         <span class="ar-kicker">Adversarial Code Review Engine</span>
@@ -208,7 +208,7 @@ hide:
 <section class="ar-band ar-band--alt" id="v23" aria-labelledby="v23-title">
   <div class="ar-wrap">
     <div class="ar-head">
-      <p class="ar-kicker">Included in v0.2.3-beta.1</p>
+      <p class="ar-kicker">Included in v0.2.4-beta.1</p>
       <h2 id="v23-title">Controls for production repositories</h2>
       <p>Every feature runs offline-tested checks, strict secret redaction, and explicit trust boundaries.</p>
     </div>

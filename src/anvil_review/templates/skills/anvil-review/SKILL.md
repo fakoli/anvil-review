@@ -24,12 +24,14 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
      --head HEAD \
      --harness pi \
      --model anvil/llm.primary \
-     --adjudicator-harness codex \
-     --adjudicator-model gpt-6-astra \
+     --effort low \
+     --concurrency-preset local-serialized \
+     --adjudicator-harness agy \
+     --adjudicator-model gemini-4-neon-high \
      --adjudicator-effort high \
      --json
    ```
-   Swap `--harness` / `--adjudicator-harness` to `claude`, `codex`, `agy`, or `pi` (and supply pinned `--model`, `--harness-model`, `--stage-model`, or `--adjudicator-*` flags).
+   When `~/.config/anvil-review/config.toml` sets `[defaults]` (including `harness`, `model`, `effort`, `concurrency_preset`, and `adjudicator_*`), you can run `anvil-review run --repo . --base origin/main --head HEAD --json` directly (pass `--no-user-config` to ignore user defaults, or swap `--harness` / `--adjudicator-harness` to `claude`, `codex`, `agy`, or `pi` — e.g. `--adjudicator-harness codex --adjudicator-model gpt-6-astra`).
    **Always reuse the same `--out` directory (or omit `--out`) across follow-up rounds of a PR** so Round 2+ delta review and the Convergence Guard engage; do not delete or wipe `--out` between rounds unless `--fresh` is intentionally requested.
 3. Useful flags:
    - `--tier auto|skip|light|standard|deep`: control specialist breadth.
