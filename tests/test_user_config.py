@@ -94,7 +94,7 @@ def test_cli_run_defaults_precedence_and_overrides(tmp_path: Path, monkeypatch: 
     parser = build_parser()
 
     # Default run picks up pi + agy defaults
-    args_default = parser.parse_args(["run", "--repo", ".", "--base", "main"])
+    args_default = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main"])
     _apply_user_defaults_to_run_args(args_default)
     assert args_default.harness == "pi"
     assert args_default.model == "anvil/llm.primary"
@@ -106,14 +106,14 @@ def test_cli_run_defaults_precedence_and_overrides(tmp_path: Path, monkeypatch: 
     assert args_default.timeout == 300
 
     # Deep tier merges tier overrides
-    args_deep = parser.parse_args(["run", "--repo", ".", "--base", "main", "--tier", "deep"])
+    args_deep = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main", "--tier", "deep"])
     _apply_user_defaults_to_run_args(args_deep)
     assert args_deep.tier == "deep"
     assert args_deep.effort == "medium"
     assert args_deep.timeout == 420
 
     # Explicit --harness codex does NOT inherit pi's model or effort, while keeping adjudicator defaults
-    args_codex = parser.parse_args(["run", "--repo", ".", "--base", "main", "--harness", "codex"])
+    args_codex = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main", "--harness", "codex"])
     _apply_user_defaults_to_run_args(args_codex)
     assert args_codex.harness == "codex"
     assert args_codex.model is None
@@ -121,15 +121,69 @@ def test_cli_run_defaults_precedence_and_overrides(tmp_path: Path, monkeypatch: 
     assert args_codex.adjudicator_harness == "agy"
 
     # Explicit --harness mock ignores user config entirely
-    args_mock = parser.parse_args(["run", "--repo", ".", "--base", "main", "--harness", "mock"])
+    args_mock = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main", "--harness", "mock"])
     _apply_user_defaults_to_run_args(args_mock)
     assert args_mock.harness == "mock"
     assert args_mock.model is None
     assert args_mock.adjudicator_harness is None
 
     # --no-user-config ignores config file
-    args_nocfg = parser.parse_args(["run", "--repo", ".", "--base", "main", "--no-user-config"])
+    args_nocfg = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main", "--no-user-config"])
     _apply_user_defaults_to_run_args(args_nocfg)
     assert args_nocfg.harness == "claude"
     assert args_nocfg.model is None
     assert args_nocfg.adjudicator_harness is None
+
+
+def test_cli_auto_tier_applies_tier_specific_user_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When [defaults].tier = 'auto', tier overrides resolve from the real git diff."""
+    import subprocess
+
+    monkeypatch.delenv("ANVIL_REVIEW_NO_USER_CONFIG", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_MODEL", raising=False)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, stdout=subprocess.DEVNULL)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # Large >= 1000-line change triggers 'deep' tier under auto classification.
+    (repo / "app.py").write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(1050)) + "\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "big"], check=True, stdout=subprocess.DEVNULL)
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "anvil/llm.primary"\n'
+        'effort = "low"\n'
+        'timeout = 300\n'
+        'tier = "auto"\n'
+        '\n'
+        '[defaults.tiers.deep]\n'
+        'effort = "medium"\n'
+        'timeout = 420\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
+    parser = build_parser()
+    args = parser.parse_args(["run", "--repo", str(repo), "--base", base_sha])
+    _apply_user_defaults_to_run_args(args)
+    assert args.tier == "auto"
+    assert args.effort == "medium"
+    assert args.timeout == 420

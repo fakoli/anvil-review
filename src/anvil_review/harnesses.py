@@ -1178,7 +1178,7 @@ class AgyHarness(ReviewHarness):
             "stream-json",
             "--disable-slash-commands",
             "--settings",
-            '{"enableTerminalSandbox":true}',
+            '{"enableTerminalSandbox":true,"permissions":{"deny":["command(*)"]}}',
         ]
         schema_str = _normalize_json_schema(json_schema)
         if schema_str:

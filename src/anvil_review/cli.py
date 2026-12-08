@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -60,6 +61,7 @@ from .github_client import (
     load_private_key_pem,
 )
 from .github_publisher import GitHubReviewPublisher
+from .git_context import collect_diff_context
 from .harnesses import (
     HarnessError,
     probe_harnesses,
@@ -86,9 +88,11 @@ from .init_wizard import (
 from .models import REVIEW_TIERS, SCHEMA_VERSION
 from .pipeline import (
     CONCURRENCY_PRESETS,
+    _resolve_tier_and_diff_summary,
     resolve_concurrency_settings,
     run_review_pipeline,
 )
+from .policy import load_repo_policy
 from .profile import format_profile_text, profile_case_dir, profile_eval_receipt
 from .prompts import TIER_SPECIALISTS
 from .queue_store import QueueStore
@@ -277,19 +281,19 @@ def _add_model_selection_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--adjudicator-harness",
         default=None,
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Independent Stage 3 frontier adjudicator harness (shorthand for --stage-harness verifier_judge=HARNESS)",
     )
     parser.add_argument(
         "--adjudicator-model",
         default=None,
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Stage 3 adjudicator model (shorthand for --stage-model verifier_judge=MODEL)",
     )
     parser.add_argument(
         "--adjudicator-effort",
         default=None,
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Stage 3 adjudicator reasoning/effort (shorthand for --stage-effort verifier_judge=EFFORT)",
     )
     parser.add_argument(
@@ -352,7 +356,7 @@ def _add_openshell_flags(parser: argparse.ArgumentParser) -> None:
         "--sandbox-backend",
         choices=("local", "openshell"),
         default="local",
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Execution isolation backend",
     )
     parser.add_argument(
@@ -415,7 +419,7 @@ def _build_sandbox_config(args: argparse.Namespace) -> SandboxConfig:
         raise ValueError(str(exc)) from exc
 
 
-class _TrackExplicitIntAction(argparse.Action):
+class _TrackExplicitAction(argparse.Action):
     """Store value while recording whether the flag was explicitly supplied."""
 
     def __call__(
@@ -428,9 +432,6 @@ class _TrackExplicitIntAction(argparse.Action):
         del parser, option_string
         setattr(namespace, self.dest, values)
         setattr(namespace, f"_{self.dest}_explicit", True)
-
-
-_TrackExplicitAction = _TrackExplicitIntAction
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -565,37 +566,37 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Clear an existing Case File directory and start fresh at Round 1",
     )
-    p_run.add_argument("--harness", default="claude", action=_TrackExplicitIntAction, help="Default CLI harness")
+    p_run.add_argument("--harness", default="claude", action=_TrackExplicitAction, help="Default CLI harness")
     p_run.add_argument(
         "--stage-harness",
         action="append",
         default=[],
         help="Override harness for one stage (STAGE=HARNESS)",
     )
-    p_run.add_argument("--model", default=None, action=_TrackExplicitIntAction, help="Explicit model for default harness")
-    p_run.add_argument("--effort", default=None, action=_TrackExplicitIntAction, help="Optional reasoning/effort override")
+    p_run.add_argument("--model", default=None, action=_TrackExplicitAction, help="Explicit model for default harness")
+    p_run.add_argument("--effort", default=None, action=_TrackExplicitAction, help="Optional reasoning/effort override")
     _add_model_selection_flags(p_run)
     p_run.add_argument("--title", default="", help="Optional Case File title")
-    p_run.add_argument("--timeout", type=int, default=300, action=_TrackExplicitIntAction, help="Per-stage timeout seconds")
+    p_run.add_argument("--timeout", type=int, default=300, action=_TrackExplicitAction, help="Per-stage timeout seconds")
     p_run.add_argument(
         "--max-workers",
         type=int,
         default=4,
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Max parallel specialists",
     )
     p_run.add_argument(
         "--concurrency-preset",
         choices=CONCURRENCY_PRESETS,
         default="auto",
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
     )
     p_run.add_argument(
         "--tier",
         choices=REVIEW_TIERS,
         default="auto",
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Review depth tier (auto, skip, light, standard, deep)",
     )
     p_run.add_argument(
@@ -881,7 +882,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-workers",
         type=int,
         default=4,
-        action=_TrackExplicitIntAction,
+        action=_TrackExplicitAction,
         help="Max parallel specialists",
     )
     p_eval.add_argument(
@@ -1462,6 +1463,27 @@ def _handle_init(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+def _resolve_tier_for_user_defaults(
+    args: argparse.Namespace,
+    tier_overrides: Mapping[str, Any],
+    base_tier: str,
+) -> str:
+    if base_tier != "auto" or not tier_overrides:
+        return base_tier
+    repo = getattr(args, "repo", None)
+    base_ref = getattr(args, "base", None)
+    head_ref = getattr(args, "head", "HEAD")
+    if not repo or not base_ref:
+        return base_tier
+    try:
+        diff_ctx = collect_diff_context(repo, str(base_ref), str(head_ref))
+        policy = load_repo_policy(repo, diff_ctx.base_sha or str(base_ref))
+        resolved_tier, _, _, _ = _resolve_tier_and_diff_summary("auto", diff_ctx, policy)
+        return resolved_tier
+    except Exception:
+        return base_tier
+
+
 def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
     if getattr(args, "no_user_config", False):
         return
@@ -1474,7 +1496,10 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         if getattr(args, "_tier_explicit", False)
         else (user_cfg.tier or args.tier)
     )
-    eff = resolve_defaults_for_tier(user_cfg, effective_tier)
+    resolved_tier = _resolve_tier_for_user_defaults(
+        args, user_cfg.tier_overrides, str(effective_tier)
+    )
+    eff = resolve_defaults_for_tier(user_cfg, resolved_tier)
     if not eff:
         return
 

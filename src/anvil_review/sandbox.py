@@ -574,16 +574,49 @@ class LocalExecutor(SandboxExecutor):
                 )
 
         try:
-            head_proc = subprocess.run(
-                ["git", "-C", str(repo_path), "rev-parse", "--verify", "HEAD"],
+            git_dir_proc = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--git-dir"],
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
         except (OSError, subprocess.SubprocessError):
             return None
-        if head_proc.returncode != 0:
+        if git_dir_proc.returncode != 0:
             return None
+
+        try:
+            head_proc = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--verify", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=1,
+                stdout="",
+                stderr=f"Failed to resolve checked-out HEAD in git repo: {exc}",
+                duration_s=0.0,
+                custody_verified=True,
+                teardown_status="failed",
+                sandbox_setup_s=0.0,
+            )
+        if head_proc.returncode != 0:
+            err = (head_proc.stderr or head_proc.stdout or "").strip()
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=head_proc.returncode or 1,
+                stdout="",
+                stderr=err or "Failed to resolve checked-out HEAD for local worktree staging.",
+                duration_s=0.0,
+                custody_verified=True,
+                teardown_status="failed",
+                sandbox_setup_s=0.0,
+            )
         checked_out_sha = (head_proc.stdout or "").strip()
 
         try:
@@ -601,10 +634,31 @@ class LocalExecutor(SandboxExecutor):
                 text=True,
                 timeout=15,
             )
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except (OSError, subprocess.SubprocessError) as exc:
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=1,
+                stdout="",
+                stderr=f"Failed to resolve target ref {clean_sha!r}: {exc}",
+                duration_s=0.0,
+                custody_verified=True,
+                teardown_status="failed",
+                sandbox_setup_s=0.0,
+            )
         if target_proc.returncode != 0:
-            return None
+            err = (target_proc.stderr or target_proc.stdout or "").strip()
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=target_proc.returncode or 1,
+                stdout="",
+                stderr=err or f"Failed to resolve target commit {clean_sha!r} for local worktree staging.",
+                duration_s=0.0,
+                custody_verified=True,
+                teardown_status="failed",
+                sandbox_setup_s=0.0,
+            )
         resolved_target_sha = (target_proc.stdout or "").strip() or clean_sha
         if checked_out_sha == resolved_target_sha:
             return None

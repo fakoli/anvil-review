@@ -780,3 +780,38 @@ def test_diff_rooted_impact_map_hierarchy_calls_importers_and_sanitization(
     assert "</untrusted_repo_context>" == poisoned_md.strip().splitlines()[-1]
     assert poisoned_md.count("</untrusted_repo_context>") == 1
     assert "&lt;/untrusted_repo_context" in poisoned_md
+
+    # Strict byte cap enforcement even when the very first entry (idx == 0) is huge
+    from anvil_review.context_pack import MAX_IMPACT_MAP_BYTES
+
+    huge_calls = [f"very_long_call_target_{i}_" + ("x" * 60) for i in range(8)]
+    huge_imports = [f"very_long_module_import_{i}_" + ("y" * 95) for i in range(12)]
+    huge_syms = [
+        SymbolChange(
+            path="pkg/huge.py",
+            qualname=f"MassiveClass.method_{i}_" + ("z" * 40),
+            kind="method",
+            line_start=i + 1,
+            line_end=i + 5,
+            signature="(" + ", ".join(f"arg_{k}: str" for k in range(12)) + ") -> dict[str, Any]",
+            calls=huge_calls,
+        )
+        for i in range(16)
+    ]
+    huge_pack = ContextPack(
+        head_ref="HEAD",
+        impact_map=[
+            FileImpact(
+                path="pkg/huge.py",
+                changed_symbols=huge_syms,
+                imports=huge_imports,
+                imported_by=[f"caller_{i}.py" for i in range(8)],
+            ),
+            FileImpact(path="pkg/second.py", imports=["os"]),
+        ],
+    )
+    huge_md = format_context_pack_markdown(huge_pack)
+    start_marker = "### Diff-Rooted Impact Map"
+    end_marker = "</untrusted_repo_context>"
+    impact_slice = huge_md[huge_md.index(start_marker) : huge_md.rindex(end_marker)].rstrip("\n")
+    assert len(impact_slice.encode("utf-8")) <= MAX_IMPACT_MAP_BYTES

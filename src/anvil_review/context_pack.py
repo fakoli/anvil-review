@@ -596,17 +596,35 @@ def _format_call_target(func_node: ast.AST) -> str | None:
     return None
 
 
+def _clip_impact_token(value: str, max_chars: int) -> str:
+    cleaned = " ".join(value.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 3)] + "..."
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 0:
+        return ""
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _extract_python_calls(node: ast.AST, *, max_calls: int = 12) -> list[str]:
     calls: list[str] = []
     seen: set[str] = set()
     for child in ast.walk(node):
         if isinstance(child, ast.Call):
             target = _format_call_target(child.func)
-            if target and target not in seen:
-                seen.add(target)
-                calls.append(target)
-                if len(calls) >= max_calls:
-                    break
+            if target:
+                clipped = _clip_impact_token(target, 64)
+                if clipped not in seen:
+                    seen.add(clipped)
+                    calls.append(clipped)
+                    if len(calls) >= max_calls:
+                        break
     return calls
 
 
@@ -625,7 +643,7 @@ def _extract_python_file_impact(
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                mod = alias.name
+                mod = _clip_impact_token(alias.name, 100) if alias.name else ""
                 if mod and mod not in seen_imports:
                     seen_imports.add(mod)
                     imports.append(mod)
@@ -634,7 +652,8 @@ def _extract_python_file_impact(
             mod = f"{prefix}{node.module or ''}"
             names = [alias.name for alias in node.names[:4] if alias.name != "*"]
             suffix = f" ({', '.join(names)}{', ...' if len(node.names) > 4 else ''})" if names else ""
-            entry = f"{mod}{suffix}".strip() or prefix
+            raw_entry = f"{mod}{suffix}".strip() or prefix
+            entry = _clip_impact_token(raw_entry, 100) if raw_entry else ""
             if entry and entry not in seen_imports:
                 seen_imports.add(entry)
                 imports.append(entry)
@@ -714,9 +733,11 @@ def _extract_regex_file_impact(
             im = _GO_IMPORT_RE.match(line)
             if im and ("import" in line or "/" in im.group(1)):
                 imp = im.group(1)
-        if imp and imp not in seen_imports and len(imports) < 16:
-            seen_imports.add(imp)
-            imports.append(imp)
+        if imp:
+            clipped_imp = _clip_impact_token(imp, 100)
+            if clipped_imp and clipped_imp not in seen_imports and len(imports) < 16:
+                seen_imports.add(clipped_imp)
+                imports.append(clipped_imp)
 
         name: str | None = None
         if suffix in _JS_TS_SUFFIXES:
@@ -843,6 +864,8 @@ def _scan_files_for_pack(
     diff_ctx: DiffContext,
     candidates: Sequence[str],
     warnings: list[str],
+    *,
+    include_impact: bool = True,
 ) -> tuple[
     list[tuple[str, str, int]],
     list[str],
@@ -874,20 +897,25 @@ def _scan_files_for_pack(
                 prev = symbol_priorities.get(sym)
                 if prev is None or prio < prev:
                     symbol_priorities[sym] = prio
-        sym_changes, file_imports = _extract_file_impact_symbols(relpath, text, line_ranges)
-        if sym_changes or file_imports:
-            raw_impacts[relpath] = (sym_changes, file_imports)
+        if include_impact:
+            sym_changes, file_imports = _extract_file_impact_symbols(relpath, text, line_ranges)
+            if sym_changes or file_imports:
+                raw_impacts[relpath] = (sym_changes, file_imports)
         read_files.append((relpath, text, byte_size))
 
-    prelim_impacts: list[FileImpact] = [
-        FileImpact(
-            path=relpath,
-            changed_symbols=raw_impacts[relpath][0],
-            imports=raw_impacts[relpath][1],
-        )
-        for relpath in candidates
-        if relpath in raw_impacts
-    ]
+    prelim_impacts: list[FileImpact] = (
+        [
+            FileImpact(
+                path=relpath,
+                changed_symbols=raw_impacts[relpath][0],
+                imports=raw_impacts[relpath][1],
+            )
+            for relpath in candidates
+            if relpath in raw_impacts
+        ]
+        if include_impact
+        else []
+    )
     return read_files, oversized_paths, mod_lines_by_path, symbol_priorities, prelim_impacts
 
 
@@ -917,7 +945,7 @@ def extract_modified_symbols(
     )
     warnings: list[str] = []
     _, _, _, symbol_priorities, _ = _scan_files_for_pack(
-        repo_path, target_ref, diff_ctx, candidates, warnings
+        repo_path, target_ref, diff_ctx, candidates, warnings, include_impact=False
     )
     return _select_top_symbols(symbol_priorities, max_symbols)
 
@@ -1231,6 +1259,11 @@ def _sanitize_inline_path(text: str) -> str:
 def _format_impact_map_section(impact_map: Sequence[FileImpact]) -> str:
     if not impact_map:
         return ""
+    budget_label = (
+        f"{MAX_IMPACT_MAP_BYTES // 1024} KB"
+        if MAX_IMPACT_MAP_BYTES >= 1024 and MAX_IMPACT_MAP_BYTES % 1024 == 0
+        else f"{MAX_IMPACT_MAP_BYTES} bytes"
+    )
     header = "### Diff-Rooted Impact Map (Hierarchy, Dependencies & 1-Hop Callers)"
     entries: list[str] = [header]
     used_bytes = len(header.encode("utf-8"))
@@ -1239,7 +1272,9 @@ def _format_impact_map_section(impact_map: Sequence[FileImpact]) -> str:
     for idx, item in enumerate(impact_map):
         block_lines = [f"- `{_sanitize_inline_path(item.path)}`"]
         if item.imports:
-            imp_str = ", ".join(_sanitize_inline_path(imp) for imp in item.imports[:12])
+            imp_str = ", ".join(
+                _sanitize_inline_path(_clip_impact_token(imp, 100)) for imp in item.imports[:12]
+            )
             extra_imp = f" (+{len(item.imports) - 12})" if len(item.imports) > 12 else ""
             block_lines.append(f"  - imports: `{imp_str}`{extra_imp}")
         if item.imported_by:
@@ -1250,7 +1285,11 @@ def _format_impact_map_section(impact_map: Sequence[FileImpact]) -> str:
                 sig = _neutralize_context_prose(sym.signature) if sym.signature else ""
                 sig_part = f"`{sig}` " if sig else ""
                 calls_part = (
-                    " -> calls: " + ", ".join(f"`{_sanitize_inline_path(c)}`" for c in sym.calls[:8])
+                    " -> calls: "
+                    + ", ".join(
+                        f"`{_sanitize_inline_path(_clip_impact_token(c, 64))}`"
+                        for c in sym.calls[:8]
+                    )
                     if sym.calls
                     else ""
                 )
@@ -1259,16 +1298,38 @@ def _format_impact_map_section(impact_map: Sequence[FileImpact]) -> str:
                     f"(L{sym.line_start}-L{sym.line_end}) {sig_part}{calls_part}".rstrip()
                 )
         entry_text = "\n".join(block_lines)
+        notice_reserve = 96
+        available = MAX_IMPACT_MAP_BYTES - used_bytes - 1 - notice_reserve
         entry_bytes = len(entry_text.encode("utf-8")) + 1
-        if used_bytes + entry_bytes > MAX_IMPACT_MAP_BYTES and idx > 0:
+        if used_bytes + entry_bytes + notice_reserve > MAX_IMPACT_MAP_BYTES:
+            if idx == 0 and available > 64:
+                trimmed_lines: list[str] = []
+                cur_bytes = 0
+                for raw_line in block_lines:
+                    line_bytes = len(raw_line.encode("utf-8")) + (1 if trimmed_lines else 0)
+                    if cur_bytes + line_bytes > available:
+                        if not trimmed_lines:
+                            trimmed_lines.append(_truncate_utf8_bytes(raw_line, available))
+                        break
+                    trimmed_lines.append(raw_line)
+                    cur_bytes += line_bytes
+                entries.append("\n".join(trimmed_lines))
+                truncated = max(0, len(impact_map) - 1)
+                entries.append(
+                    f"- ... (impact map truncated to fit {budget_label} budget"
+                    + (f"; {truncated} file(s) omitted)" if truncated else ")")
+                )
+                return _truncate_utf8_bytes("\n".join(entries), MAX_IMPACT_MAP_BYTES)
             truncated = len(impact_map) - idx
             break
         entries.append(entry_text)
         used_bytes += entry_bytes
 
     if truncated > 0:
-        entries.append(f"- ... ({truncated} additional changed file(s) omitted by 8 KB impact-map budget)")
-    return "\n".join(entries)
+        entries.append(
+            f"- ... ({truncated} additional changed file(s) omitted by {budget_label} impact-map budget)"
+        )
+    return _truncate_utf8_bytes("\n".join(entries), MAX_IMPACT_MAP_BYTES)
 
 
 def format_context_pack_markdown(pack: ContextPack) -> str:

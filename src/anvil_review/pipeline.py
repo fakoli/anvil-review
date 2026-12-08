@@ -752,6 +752,18 @@ def validate_explicit_stage_models(
     return resolved
 
 
+_MAX_SANDBOX_RECEIPT_STREAM_CHARS = 8192
+
+
+def _bound_receipt_stream(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    if len(text) <= _MAX_SANDBOX_RECEIPT_STREAM_CHARS:
+        return text
+    omitted = len(text) - _MAX_SANDBOX_RECEIPT_STREAM_CHARS
+    return text[:_MAX_SANDBOX_RECEIPT_STREAM_CHARS] + f"\n... [truncated {omitted} chars]"
+
+
 def _make_stage_command_executor(
     stage: str,
     sandbox_executor: SandboxExecutor,
@@ -811,7 +823,10 @@ def _make_stage_command_executor(
                 }
             raise
         with receipts_lock:
-            receipts_out[stage] = receipt.to_dict()
+            rec = receipt.to_dict()
+            rec["stdout"] = _bound_receipt_stream(rec.get("stdout", ""))
+            rec["stderr"] = _bound_receipt_stream(rec.get("stderr", ""))
+            receipts_out[stage] = rec
         return receipt.exit_code, receipt.stdout, receipt.stderr
 
     return _exec
@@ -2764,7 +2779,6 @@ def run_review_pipeline(
 
         executor_prepared = False
         stage_repo_path = repo_path
-        local_worktree_staged = False
         try:
             if _is_cancelled(cancel_event):
                 _trigger_executor_cancel()

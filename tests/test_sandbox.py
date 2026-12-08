@@ -1341,3 +1341,11 @@ def test_local_executor_auto_stages_detached_worktree_when_head_differs(tmp_path
     ).stdout
     assert str(wt_path) not in wt_list
 
+    # Unresolvable target commit inside a real git repo must fail closed instead of
+    # silently reviewing checked-out HEAD.
+    bad_prep = executor.prepare(cwd=repo, head_sha="deadbeefdeadbeefdeadbeef")
+    assert bad_prep is not None
+    assert bad_prep.exit_code != 0
+    assert bad_prep.teardown_status == "failed"
+    assert executor.staged_worktree_path is None
+

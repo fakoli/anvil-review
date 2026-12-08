@@ -328,7 +328,7 @@ def test_agy_uses_real_stream_json_wire_format(
     assert cmd[cmd.index("--input-format") + 1] == "stream-json"
     assert cmd[cmd.index("--output-format") + 1] == "stream-json"
     assert "--disable-slash-commands" in cmd
-    assert cmd[cmd.index("--settings") + 1] == '{"enableTerminalSandbox":true}'
+    assert cmd[cmd.index("--settings") + 1] == '{"enableTerminalSandbox":true,"permissions":{"deny":["command(*)"]}}'
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == schema
     assert all("LARGE_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
     assert all("SYS_PROMPT_NEVER_IN_ARGV" not in arg for arg in cmd)
