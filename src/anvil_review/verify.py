@@ -3063,11 +3063,58 @@ _SOURCE_CODE_CITATION_EXTENSIONS = frozenset(
         ".zsh",
     }
 )
-_COMMENT_AND_STRING_RE = re.compile(
-    r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|/\*[\s\S]*?\*/'
-    r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\\n])*`'
-    r'|(?:#|//|-- )[^\n]*'
-)
+def _strip_code_comments_and_strings(text: str) -> str:
+    """Strip comments and string literals in a single O(n) pass while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            delim = text[i : i + 3]
+            end = text.find(delim, i + 3)
+            seg_end = n if end == -1 else end + 3
+            nl_count = text.count("\n", i, seg_end)
+            out.append("\n" * nl_count if nl_count else " ")
+            i = seg_end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            seg_end = n if end == -1 else end + 2
+            nl_count = text.count("\n", i, seg_end)
+            out.append("\n" * nl_count if nl_count else " ")
+            i = seg_end
+            continue
+        if ch == "#" or text.startswith("//", i) or text.startswith("-- ", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                out.append(" ")
+                i = n
+            else:
+                out.append(" ")
+                i = nl
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                cur = text[j]
+                if cur == "\\" and j + 1 < n and text[j + 1] != "\n":
+                    j += 2
+                    continue
+                if cur == quote:
+                    j += 1
+                    break
+                if cur == "\n" and quote != "`":
+                    break
+                j += 1
+            nl_count = text.count("\n", i, j)
+            out.append("\n" * nl_count if nl_count else " ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _is_test_citation_path(relpath: str) -> bool:
@@ -3085,14 +3132,6 @@ def _is_test_citation_path(relpath: str) -> bool:
         or stem_lower.endswith(("_test", "_tests", "_spec", ".test", ".spec"))
         or stem.endswith(("Test", "Tests", "Spec"))
     )
-
-
-def _strip_code_comments_and_strings(text: str) -> str:
-    def _preserve_newlines(match: re.Match[str]) -> str:
-        nl_count = match.group(0).count("\n")
-        return "\n" * nl_count if nl_count else " "
-
-    return _COMMENT_AND_STRING_RE.sub(_preserve_newlines, text)
 
 
 def _is_linkable_symbol(sym: str | None) -> bool:
@@ -3164,35 +3203,66 @@ def _is_cited_path_linked_to_finding(
     if enclosing_idx is not None:
         def_line = finding_lines[enclosing_idx]
         def_indent = len(def_line) - len(def_line.lstrip())
-        # Skip past multi-line / Black-style wrapped signatures before checking body dedent.
+        # Track bracket balance so multi-line/Black-style signatures advance to the body
+        # opener, while one-line defs (`def f(x): return x`) stop on enclosing_idx.
         header_end_idx = enclosing_idx
-        for idx in range(enclosing_idx, min(len(finding_lines), enclosing_idx + 25)):
+        paren_depth = 0
+        one_line_body = False
+        scan_limit = min(len(finding_lines), enclosing_idx + 25)
+        for idx in range(enclosing_idx, scan_limit):
             s_code = _strip_code_comments_and_strings(finding_lines[idx]).strip()
-            if s_code.endswith((":", "{")):
+            paren_depth += (
+                s_code.count("(")
+                - s_code.count(")")
+                + s_code.count("[")
+                - s_code.count("]")
+            )
+            if idx == enclosing_idx and paren_depth <= 0:
+                if s_code.endswith((":", "{")):
+                    header_end_idx = idx
+                    break
+                if ":" in s_code or "{" in s_code:
+                    header_end_idx = idx
+                    one_line_body = True
+                    break
+                if idx + 1 < scan_limit:
+                    next_code = _strip_code_comments_and_strings(
+                        finding_lines[idx + 1]
+                    ).strip()
+                    if next_code.startswith("{"):
+                        header_end_idx = idx + 1
+                break
+            if paren_depth <= 0 and idx > enclosing_idx:
                 header_end_idx = idx
+                if not s_code.endswith((":", "{")) and (":" in s_code or "{" in s_code):
+                    one_line_body = True
                 break
-        block_end_idx = header_end_idx
-        for idx in range(header_end_idx + 1, min(len(finding_lines), header_end_idx + 200)):
-            raw = finding_lines[idx]
-            stripped = raw.lstrip()
-            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
-                continue
-            if stripped.startswith((")", "]", "{", "->")):
-                block_end_idx = idx
-                continue
-            indent = len(raw) - len(stripped)
-            if indent <= def_indent:
-                break
-            block_end_idx = idx
 
-        # If a dedent ended the block before the finding starts, it is a module-level
-        # finding outside that earlier function.
+        block_end_idx = header_end_idx
+        if not one_line_body:
+            for idx in range(
+                header_end_idx + 1, min(len(finding_lines), header_end_idx + 200)
+            ):
+                raw = finding_lines[idx]
+                stripped = raw.lstrip()
+                if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                    continue
+                if stripped.startswith((")", "]", "{", "->")):
+                    block_end_idx = idx
+                    continue
+                indent = len(raw) - len(stripped)
+                if indent <= def_indent:
+                    break
+                block_end_idx = idx
+
+        # If a dedent or one-line body ended the function before the finding starts,
+        # treat it as a module-level finding outside that earlier function.
         if start_idx > block_end_idx:
             enclosing_idx = None
             enclosing_sym = None
             block_end_idx = None
         elif end_idx - 1 > block_end_idx:
-            block_end_idx = len(finding_lines) - 1 if end_idx > len(finding_lines) else end_idx - 1
+            block_end_idx = end_idx - 1
 
     if verified_path == norm_finding_path:
         if enclosing_idx is not None and block_end_idx is not None:
@@ -3215,7 +3285,8 @@ def _is_cited_path_linked_to_finding(
         return False
 
     symbols: set[str] = set()
-    if enclosing_sym and _is_linkable_symbol(enclosing_sym):
+    if _is_linkable_symbol(enclosing_sym):
+        assert enclosing_sym is not None
         symbols.add(enclosing_sym)
 
     ctx_top = max(0, start_idx - 2)
@@ -3229,12 +3300,14 @@ def _is_cited_path_linked_to_finding(
     if not symbols:
         return False
 
-    # Strip comments & string literals across the full file first (preserving newlines)
-    # so windows starting mid-docstring or mid-block-comment cannot misread closing delimiters.
-    stripped_lines = _strip_code_comments_and_strings("\n".join(cited_lines)).split("\n")
+    # Strip comments & string literals over the bounded prefix (up to cited_line + 10)
+    # using the O(n) single-pass scanner so unclosed delimiters stay linear-time.
+    prefix_end = min(len(cited_lines), verified_line + 10)
+    stripped_lines = _strip_code_comments_and_strings(
+        "\n".join(cited_lines[:prefix_end])
+    ).split("\n")
     cite_win_top = max(0, verified_line - 1 - 10)
-    cite_win_bot = min(len(stripped_lines), verified_line + 10)
-    cited_window_text = "\n".join(stripped_lines[cite_win_top:cite_win_bot])
+    cited_window_text = "\n".join(stripped_lines[cite_win_top:prefix_end])
     pattern = re.compile(
         r"\b(?:" + "|".join(re.escape(sym) for sym in sorted(symbols)) + r")\b"
     )

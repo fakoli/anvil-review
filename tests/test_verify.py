@@ -1660,6 +1660,7 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
             "src/foo_spec.rb": "describe('check') { check(1) }\n",
             "src/FooTest.java": "class FooTest { void t() { check(1); } }\n",
             "src/app/tests.py": "from src.guard import check\nassert check(1) == 1\n",
+            "src/unclosed.js": "/* " * 5000 + "check(1);\n",
             "src/dunder_a.py": "class A:\n    def __init__(self, x):\n        self.x = x\n",
             "src/dunder_b.py": "class B:\n    def __init__(self, y):\n        self.y = y\n",
             "tests/test_caller.py": "from src.guard import check\n\ndef test_neg():\n    assert check(1) == 1\n",
@@ -1740,6 +1741,7 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         {"cited_path": "src/foo_spec.rb", "cited_line": 1, "unreachability_proof": "spec filename"},
         {"cited_path": "src/FooTest.java", "cited_line": 1, "unreachability_proof": "java test filename"},
         {"cited_path": "src/app/tests.py", "cited_line": 2, "unreachability_proof": "tests.py filename"},
+        {"cited_path": "src/unclosed.js", "cited_line": 1, "unreachability_proof": "5000 unclosed block openers"},
         {"cited_path": "src/multiline_doc.py", "cited_line": 15, "unreachability_proof": "window opens mid-docstring"},
         {"cited_path": "config.yaml", "cited_line": 2, "unreachability_proof": "yaml file mentioning check()"},
         {"cited_path": "CHANGELOG", "cited_line": 1, "unreachability_proof": "extensionless file mentioning check()"},
@@ -1948,3 +1950,50 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert wrapped_neighbor.verdict == "maintained"
     assert wrapped_neighbor.downgraded is True
+
+    # 8. One-line def followed by top-level block stays module-level (+-15 lines, not expanded).
+    _commit_files(
+        repo,
+        {
+            "src/one_line_def.py": (
+                "def helper(x): return x\n"
+                "GAP = 0\n"
+                + "\n" * 16
+                + "if __name__ == '__main__':\n"
+                + "    res = helper(1)\n"
+            ),
+        },
+        "one_line_def",
+    )
+    head_sha_one_line = _git(repo, "rev-parse", "HEAD")
+    one_line_finding = Finding(
+        finding_id="F7",
+        severity="blocker",
+        category="correctness",
+        path="src/one_line_def.py",
+        line_start=20,
+        line_end=20,
+        side="RIGHT",
+        title="Top-level main block issue",
+        evidence="res = helper(1)",
+        why_it_matters="Bad main",
+        suggested_fix="Fix",
+        verification_proof="src/one_line_def.py:20",
+    )
+    one_line_far = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed guarded at `src/one_line_def.py:2`.",
+                "cited_path": "src/one_line_def.py",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in gap >15 lines away.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_one_line,
+        finding=one_line_finding,
+    )
+    assert one_line_far.verdict == "maintained"
+    assert one_line_far.downgraded is True
