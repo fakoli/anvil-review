@@ -2170,6 +2170,24 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
                 {
                     "schema_version": "1.0",
                     "verdict": "withdrawn",
+                    "reply_markdown": "Guarded in target_rs at `src/sample.rs:7`.",
+                    "cited_path": "src/sample.rs",
+                    "cited_line": 7,
+                    "unreachability_proof": "Line 7 inside Rust target_rs.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rs_finding,
+        ).verdict
+        == "withdrawn"
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
                     "reply_markdown": "Claimed in prev_rs at `src/sample.rs:1`.",
                     "cited_path": "src/sample.rs",
                     "cited_line": 1,
@@ -2182,3 +2200,93 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         ).verdict
         == "maintained"
     )
+
+    # 11. Ruby `{}` default args, TS `Promise<{...}>`, and Scala `def f(...): Int =` preserve spans.
+    _commit_files(
+        repo,
+        {
+            "src/default_hash.rb": (
+                "def prev_rb()\n"
+                "  0\n"
+                "end\n"
+                "\n"
+                "def initialize(attrs = {})\n"
+                "  return unless attrs\n"
+                "  use_attrs(attrs)\n"
+                "end\n"
+            ),
+            "src/promise_ret.ts": (
+                "function prevTs(): void {}\n"
+                "\n"
+                "function fetchItem(): Promise<{ a: number }>\n"
+                "{\n"
+                "  const ok = true;\n"
+                "  return Promise.resolve({ a: 1 });\n"
+                "}\n"
+            ),
+            "src/expr.scala": (
+                "def prevSc(): Int = 0\n"
+                "\n"
+                "def compute(x: Int): Int =\n"
+                "  if (x <= 0) 0\n"
+                "  else x + 1\n"
+            ),
+        },
+        "hdr_braces_and_scala",
+    )
+    head_sha_multi = _git(repo, "rev-parse", "HEAD")
+    for fpath, fline, good_line, bad_line in (
+        ("src/default_hash.rb", 7, 6, 2),
+        ("src/promise_ret.ts", 6, 5, 1),
+        ("src/expr.scala", 5, 4, 1),
+    ):
+        f_obj = Finding(
+            finding_id="FM",
+            severity="blocker",
+            category="correctness",
+            path=fpath,
+            line_start=fline,
+            line_end=fline,
+            side="RIGHT",
+            title=f"Bug in {fpath}",
+            evidence="expr",
+            why_it_matters="test",
+            suggested_fix="fix",
+            verification_proof=f"{fpath}:{fline}",
+        )
+        assert (
+            verify_thread_reply_verdict(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "verdict": "withdrawn",
+                        "reply_markdown": f"Guarded at `{fpath}:{good_line}`.",
+                        "cited_path": fpath,
+                        "cited_line": good_line,
+                        "unreachability_proof": "Guard in same function.",
+                    }
+                ),
+                repo=repo,
+                head_sha=head_sha_multi,
+                finding=f_obj,
+            ).verdict
+            == "withdrawn"
+        )
+        assert (
+            verify_thread_reply_verdict(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "verdict": "withdrawn",
+                        "reply_markdown": f"Claimed in prev fn at `{fpath}:{bad_line}`.",
+                        "cited_path": fpath,
+                        "cited_line": bad_line,
+                        "unreachability_proof": "Line in previous unrelated function.",
+                    }
+                ),
+                repo=repo,
+                head_sha=head_sha_multi,
+                finding=f_obj,
+            ).verdict
+            == "maintained"
+        )

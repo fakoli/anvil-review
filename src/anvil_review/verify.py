@@ -2946,6 +2946,10 @@ _ANTI_SYCOPHANCY_NOTE = "anti_sycophancy_downgrade: withdrawal lacked verified f
 _DEF_SYMBOL_RE = re.compile(
     r"\b(?:async\s+def|def|class|function|func|fn)\s+([A-Za-z_][A-Za-z0-9_]{2,})\b"
 )
+_WHERE_CLAUSE_RE = re.compile(r"\bwhere\b")
+_DECL_OR_CTRL_START_RE = re.compile(
+    r"(?:async\s+def|def|class|function|func|fn|if|for|while)\b"
+)
 _CALL_SYMBOL_RE = re.compile(r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]{2,})\s*\(")
 _GENERIC_CALL_NAMES = frozenset(
     {
@@ -3206,7 +3210,6 @@ def _is_cited_path_linked_to_finding(
         def_line = finding_lines[enclosing_idx]
         def_indent = len(def_line) - len(def_line.lstrip())
         header_end_idx = enclosing_idx
-        one_line_body = False
         paren_depth = 0
         scan_limit = min(len(finding_lines), enclosing_idx + 25)
         for idx in range(enclosing_idx, scan_limit):
@@ -3224,14 +3227,8 @@ def _is_cited_path_linked_to_finding(
             if s_code.endswith((":", "{")):
                 break
 
-            if "{" in s_code:
-                one_line_body = "}" in s_code[s_code.find("{") :]
-                break
-
-            rparen = s_code.rfind(")")
-            tail = s_code[rparen + 1 :] if rparen != -1 else s_code
-            in_where = bool(re.search(r"\bwhere\b", tail))
-            found_brace = False
+            # Look ahead only for Allman `{` (or multi-line `where` clauses preceding `{`).
+            in_where = bool(_WHERE_CLAUSE_RE.search(s_code))
             for look in range(idx + 1, scan_limit):
                 next_code = _strip_code_comments_and_strings(
                     finding_lines[look]
@@ -3240,39 +3237,30 @@ def _is_cited_path_linked_to_finding(
                     continue
                 if next_code.startswith("{"):
                     header_end_idx = look
-                    one_line_body = "}" in next_code[1:]
-                    found_brace = True
                     break
-                if re.match(r"where\b", next_code):
+                if next_code.startswith("where") and _WHERE_CLAUSE_RE.match(next_code):
                     in_where = True
                     continue
-                if in_where and not re.match(
-                    r"(?:async\s+def|def|class|function|func|fn|if|for|while)\b",
-                    next_code,
-                ):
+                if in_where and not _DECL_OR_CTRL_START_RE.match(next_code):
                     continue
                 break
-
-            if not found_brace and def_line.lstrip().startswith(("def ", "async def ")):
-                one_line_body = ":" in tail and not tail.endswith(":")
             break
 
         block_end_idx = header_end_idx
-        if not one_line_body:
-            for idx in range(
-                header_end_idx + 1, min(len(finding_lines), header_end_idx + 200)
-            ):
-                raw = finding_lines[idx]
-                stripped = raw.lstrip()
-                if not stripped or stripped.startswith(("#", "//", "/*", "*")):
-                    continue
-                if stripped.startswith((")", "]", "{", "->")):
-                    block_end_idx = idx
-                    continue
-                indent = len(raw) - len(stripped)
-                if indent <= def_indent:
-                    break
+        for idx in range(
+            header_end_idx + 1, min(len(finding_lines), header_end_idx + 200)
+        ):
+            raw = finding_lines[idx]
+            stripped = raw.lstrip()
+            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                continue
+            if stripped.startswith((")", "]", "{", "->")):
                 block_end_idx = idx
+                continue
+            indent = len(raw) - len(stripped)
+            if indent <= def_indent:
+                break
+            block_end_idx = idx
 
         # If a dedent or one-line body ended the function before the finding starts,
         # treat it as a module-level finding outside that earlier function.
