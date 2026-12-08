@@ -1243,7 +1243,7 @@ class GitHubReviewPublisher:
                         )
                     )
                 if not labels_applied:
-                    labels_applied = ordered_requested or list(labels_to_apply)
+                    labels_applied = ordered_requested
             except Exception as exc:
                 warn_msg = redact_text(
                     f"Failed to apply PR labels {labels_to_apply!r} on {repo}#{pr_number}: "
