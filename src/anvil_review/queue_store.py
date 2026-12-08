@@ -103,7 +103,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         error TEXT,
         check_run_id INTEGER,
         cleanup_pending INTEGER NOT NULL DEFAULT 0,
-        cleanup_attempts INTEGER NOT NULL DEFAULT 0
+        cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+        verification_plan_requested INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -203,6 +204,7 @@ class ReviewJob:
     check_run_id: int | None = None
     cleanup_pending: bool = False
     cleanup_attempts: int = 0
+    verification_plan_requested: bool = False
 
     @property
     def payload(self) -> dict[str, Any]:
@@ -236,6 +238,7 @@ def _row_to_job(row: sqlite3.Row) -> ReviewJob:
         ),
         cleanup_pending=bool(row["cleanup_pending"]),
         cleanup_attempts=int(row["cleanup_attempts"]),
+        verification_plan_requested=bool(row["verification_plan_requested"]),
     )
 
 
@@ -348,6 +351,11 @@ class QueueStore:
                 if "cleanup_attempts" not in existing_cols:
                     conn.execute(
                         "ALTER TABLE review_jobs ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "verification_plan_requested" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE review_jobs "
+                        "ADD COLUMN verification_plan_requested INTEGER NOT NULL DEFAULT 0"
                     )
                 try:
                     conn.execute(_ISSUE_FTS_SCHEMA_STATEMENT)
@@ -543,6 +551,7 @@ class QueueStore:
                             f"Active reply job limit ({cap}) reached for {repo_full_name}#{pr_num}"
                         )
                 stale_rows = []
+                carry_verification_plan = False
             elif not allow_rerun:
                 existing = conn.execute(
                     f"""
@@ -562,7 +571,7 @@ class QueueStore:
 
                 stale_rows = conn.execute(
                     f"""
-                    SELECT job_id FROM review_jobs
+                    SELECT job_id, action_reason, verification_plan_requested FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND head_sha != ?
@@ -572,10 +581,15 @@ class QueueStore:
                     """,
                     (repo_full_name, pr_num, head_sha),
                 ).fetchall()
+                carry_verification_plan = any(
+                    str(row["action_reason"]) == "issue_comment.test_plan"
+                    or bool(row["verification_plan_requested"])
+                    for row in stale_rows
+                )
             else:
                 stale_rows = conn.execute(
                     f"""
-                    SELECT job_id FROM review_jobs
+                    SELECT job_id, action_reason, verification_plan_requested FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND status IN ('queued', 'debouncing', 'running')
@@ -584,6 +598,11 @@ class QueueStore:
                     """,
                     (repo_full_name, pr_num),
                 ).fetchall()
+                carry_verification_plan = any(
+                    str(row["action_reason"]) == "issue_comment.test_plan"
+                    or bool(row["verification_plan_requested"])
+                    for row in stale_rows
+                )
 
             superseded_ids = [str(row["job_id"]) for row in stale_rows]
             if superseded_ids:
@@ -597,6 +616,13 @@ class QueueStore:
                     [now_iso, *superseded_ids],
                 )
 
+            verification_plan_requested = (
+                not is_reply_finding_reason(action_reason)
+                and (
+                    action_reason == "issue_comment.test_plan"
+                    or carry_verification_plan
+                )
+            )
             job = ReviewJob(
                 job_id=str(uuid.uuid4()),
                 repo_full_name=repo_full_name,
@@ -616,6 +642,7 @@ class QueueStore:
                 check_run_id=None,
                 cleanup_pending=False,
                 cleanup_attempts=0,
+                verification_plan_requested=verification_plan_requested,
             )
             conn.execute(
                 """
@@ -637,8 +664,9 @@ class QueueStore:
                     error,
                     check_run_id,
                     cleanup_pending,
-                    cleanup_attempts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cleanup_attempts,
+                    verification_plan_requested
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job.job_id,
@@ -659,6 +687,7 @@ class QueueStore:
                     job.check_run_id,
                     0,
                     0,
+                    1 if job.verification_plan_requested else 0,
                 ),
             )
             return job, superseded_ids

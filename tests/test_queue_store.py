@@ -827,3 +827,33 @@ def test_queue_store_reply_dedup_cap_and_delivery_release(tmp_path: Path) -> Non
             allow_concurrent=True,
         )
         assert retried.job_id != jobs[1].job_id
+
+        # A test-plan request carried across superseding synchronize/mention jobs.
+        tp_job, _ = store.enqueue_job(
+            "org/repo",
+            22,
+            "sha-tp-1",
+            action_reason="issue_comment.test_plan",
+            allow_rerun=True,
+        )
+        assert tp_job.verification_plan_requested is True
+
+        sync_job, superseded_tp = store.enqueue_job(
+            "org/repo",
+            22,
+            "sha-tp-2",
+            action_reason="pull_request.synchronize",
+            allow_rerun=False,
+        )
+        assert tp_job.job_id in superseded_tp
+        assert sync_job.verification_plan_requested is True
+
+        mention_job, superseded_sync = store.enqueue_job(
+            "org/repo",
+            22,
+            "sha-tp-2",
+            action_reason="issue_comment.mention",
+            allow_rerun=True,
+        )
+        assert sync_job.job_id in superseded_sync
+        assert mention_job.verification_plan_requested is True

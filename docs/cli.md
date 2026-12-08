@@ -91,7 +91,7 @@ Run adversarial review and render Case File.
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
 | `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
 | `--evidence-provenance` | `False` | Enable opt-in isolated `evidence_provenance` pass comparing `pr_body` against `diff_ctx` facts (blind stages still exclude `pr_body`). |
-| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds (`high_risk_files`, `total_lines >= 400`, `active_files >= 10`, `subsystems >= 3`, or `prefilter_blockers > 0`). |
+| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds (`high_risk_files`, `total_changed_lines >= 400`, `active_files >= 10`, `subsystems >= 3` non-root directories, or `prefilter_blockers > 0`) when `verifier_judge` uses the default `--harness`. |
 | `--verification-plan` | `False` | Generate a blind Stage 3.5 post-`Approve` live/hardware verification plan when `blockers == 0`. |
 | `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
 | `--host-dir HOST_DIR` | `None` | Work-order directory for `host`-delegated stages (default: `<out>/.host`; must be outside `--repo` and must not equal or enclose `--repo` or `--out`). |
@@ -171,7 +171,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--check-name CHECK_NAME` | `"Anvil Review"` | GitHub Check Run name. |
 | `--max-inline-comments N` | `5` | Maximum inline review comments per round. |
 | `--no-repo-activity` | `False` | Disable bounded Stage 0 repo activity / overlap surfacing in explorer prompts. |
-| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds. |
+| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds when using the default `--harness`. |
 | `--check-config` | `False` | Validate configuration (OpenShell enforcement, `host` harness rejection, model pinning, and GitHub App credentials) and exit without binding ports (`2` on invalid config). |
 | `--json` | `False` | Emit JSON output. |
 

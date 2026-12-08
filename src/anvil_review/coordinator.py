@@ -2066,6 +2066,7 @@ class ReviewCoordinator:
                 run_verification_plan = bool(
                     self.config.generate_verification_plan
                     or job.action_reason == "issue_comment.test_plan"
+                    or getattr(job, "verification_plan_requested", False)
                 )
                 raw_result = self._review_runner(
                     repo=prepared.checkout_dir,

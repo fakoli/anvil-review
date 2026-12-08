@@ -1293,7 +1293,7 @@ def _format_security_audit_text(audit: Mapping[str, Any]) -> str:
         f"base_sha policy isolated (`{base_iso}`) · "
         f"blind code stages (`pr_body` excluded: `{blind_iso}`) · "
         f"repo activity fenced (`{fenced}`) · "
-        f"neutralized delimiters: `{neutralized}`"
+        f"neutralized markers: `{neutralized}`"
     )
 
 
@@ -2023,7 +2023,7 @@ def render_case_bundle(
                     f"base-SHA policy isolated (<code>{'yes' if security_audit['base_sha_policy_isolated'] else 'no'}</code>) · "
                     f"blind code stages / <code>pr_body</code> excluded (<code>{'yes' if security_audit['pr_body_blind_code_isolated'] else 'no'}</code>) · "
                     f"repo activity fenced (<code>{'yes' if security_audit['repo_activity_fenced'] else 'no'}</code>) · "
-                    f"neutralized delimiters: <code>{neut_count}</code>"
+                    f"neutralized markers: <code>{neut_count}</code>"
                     "</div>"
                 )
             stages_table = (

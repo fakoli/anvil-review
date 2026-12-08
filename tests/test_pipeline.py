@@ -4523,20 +4523,23 @@ def test_classify_round_risk_triggers_and_escalation_routing(tmp_path: Path) -> 
         )[0]
         == "medium_high"
     )
+    assert (
+        classify_round_risk(
+            {"active_files": ["README.md", "src/a.py", "tests/b.py"]}
+        )[0]
+        == "low"
+    )
     assert classify_round_risk({"total_changed_lines": 5}, prefilter_blockers=1)[0] == "medium_high"
 
-    # validate_explicit_stage_models accepts escalation_stage_model cleanly
-    resolved_models = validate_explicit_stage_models(
-        ["correctness_invariants", "verifier_judge"],
-        default_harness="claude",
-        stage_harnesses=None,
-        model="claude-sonnet",
-        harness_models=None,
-        stage_models=None,
-        allow_default_model=False,
-        escalation_stage_model="claude-opus-escalated",
-    )
-    assert resolved_models["verifier_judge"] == "claude-sonnet"
+    # Invalid escalation_stage_model fails closed at run_review_pipeline entry.
+    with pytest.raises(ValueError, match="escalation_stage_model"):
+        run_review_pipeline(
+            repo=tmp_path,
+            base_ref="HEAD",
+            out_dir=tmp_path / "case-bad-esc",
+            harness_name="mock",
+            escalation_stage_model="--bad-flag",
+        )
 
     # Pipeline routing: low risk retains baseline model; medium_high escalates Stage 3.
     repo, base_sha = _init_sample_repo(tmp_path)
@@ -4614,6 +4617,33 @@ def test_classify_round_risk_triggers_and_escalation_routing(tmp_path: Path) -> 
     assert res_explicit["diff_summary"]["stage3_model"] == "claude-pinned-judge"
     assert res_explicit["stage_models"]["verifier_judge"] == "claude-pinned-judge"
 
+    # Mixed verifier_judge harness (--stage-harness verifier_judge=codex) must NOT receive default escalation model.
+    calls_mixed: list[dict[str, Any]] = []
+    res_mixed = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-risk-mixed-harness",
+        harness_name="claude",
+        model="claude-sonnet-base",
+        stage_harnesses={"verifier_judge": "codex"},
+        harness_models={"codex": "codex-judge-model"},
+        escalation_stage_model="claude-opus-escalated",
+        tier="light",
+        harness_instances={
+            "claude": _RecordingHarness("claude", respond_blocker, calls_mixed),
+            "codex": _RecordingHarness("codex", respond_blocker, calls_mixed),
+        },
+    )
+    assert res_mixed["diff_summary"]["risk_level"] == "medium_high"
+    assert res_mixed["diff_summary"]["stage3_escalated"] is False
+    assert res_mixed["diff_summary"]["stage3_model"] == "codex-judge-model"
+    assert res_mixed["stage_models"]["verifier_judge"] == "codex-judge-model"
+    mixed_judge_calls = [c for c in calls_mixed if "Verification Judge" in c["system_prompt"]]
+    assert len(mixed_judge_calls) == 1
+    assert mixed_judge_calls[0]["model"] == "codex-judge-model"
+    assert any("differs from default harness" in n for n in res_mixed["notes"])
+
 
 def test_labels_security_audit_and_verification_plan_pipeline(tmp_path: Path) -> None:
     repo, base_sha = _setup_charter_repo(
@@ -4679,8 +4709,8 @@ def test_labels_security_audit_and_verification_plan_pipeline(tmp_path: Path) ->
     assert sec_audit["base_sha_policy_isolated"] is True
     assert sec_audit["pr_body_blind_code_isolated"] is True
     assert sec_audit["repo_activity_fenced"] is True
-    # AGENTS.md had \x00 + </untrusted_repo_policy> (2), pr_body had \x00 + </untrusted_pr_body> (2), raw_activity had </untrusted_repo_activity> (1)
-    assert sec_audit["neutralized_markers_count"] >= 5
+    # Provenance disabled: only AGENTS.md (2) and raw_activity (1) reach Stage 0/1 prompts; pr_body is excluded.
+    assert sec_audit["neutralized_markers_count"] == 3
 
     vp_calls = [c for c in calls if "Verification Plan" in c["system_prompt"]]
     assert len(vp_calls) == 1
@@ -4767,6 +4797,44 @@ def test_labels_security_audit_and_verification_plan_pipeline(tmp_path: Path) ->
     assert res_bad_vp["summary"]["recommendation"] == "Approve"
     assert "verification_plan" not in res_bad_vp["verification_report"]
     assert any("verification_plan output failed JSON parsing" in n for n in res_bad_vp["notes"])
+
+    # When evidence_provenance IS enabled, pr_body neutralized markers ARE counted too.
+    res_with_prov = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-vp-prov-audit",
+        harness_name="claude",
+        model="claude-test",
+        tier="light",
+        pr_body=canary_pr_body,
+        repo_activity=raw_activity,
+        run_evidence_provenance=True,
+        harness_instances={"claude": _RecordingHarness("claude", respond_approve, [])},
+    )
+    assert res_with_prov["diff_summary"]["security_audit"]["neutralized_markers_count"] >= 5
+    assert res_with_prov["diff_summary"]["security_audit"]["base_sha_policy_isolated"] is True
+    assert res_with_prov["diff_summary"]["security_audit"]["pr_body_blind_code_isolated"] is True
+
+    # Mismatched policy base_sha fails base_sha_policy_isolated dynamically.
+    from anvil_review.policy import RepoPolicy
+
+    tampered_policy = RepoPolicy(
+        base_sha="0" * 40,
+        wrapped_policy_block='<untrusted_repo_policy source="head">\nBad\n</untrusted_repo_policy>',
+    )
+    res_bad_pol = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-bad-policy-audit",
+        harness_name="claude",
+        model="claude-test",
+        tier="light",
+        repo_policy=tampered_policy,
+        harness_instances={"claude": _RecordingHarness("claude", respond_approve, [])},
+    )
+    assert res_bad_pol["diff_summary"]["security_audit"]["base_sha_policy_isolated"] is False
 
 
 

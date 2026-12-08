@@ -2634,3 +2634,82 @@ def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
         assert _read_head_context_excerpt(tmp_path / "missing-repo", head_sha, finding) == ""
     finally:
         store.close()
+
+
+def test_coordinator_preserves_verification_plan_when_superseded(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "demo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "ci@example.test")
+    _git(repo_dir, "config", "user.name", "CI Bot")
+    (repo_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "init")
+    _git(repo_dir, "checkout", "-b", "pr-vp")
+    (repo_dir / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "change")
+    head_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+    store = QueueStore(tmp_path / "queue.db")
+    seen_vp_flags: list[bool] = []
+
+    def fake_review_runner(**kwargs: Any) -> dict[str, Any]:
+        seen_vp_flags.append(bool(kwargs.get("generate_verification_plan")))
+        return {
+            "round_number": 1,
+            "status": "completed",
+            "tier": "light",
+            "summary": {"recommendation": "Approve", "blockers": 0},
+            "outputs": {},
+        }
+
+    try:
+        tp_job, _ = store.enqueue_job(
+            "org/demo",
+            55,
+            head_sha,
+            base_ref="main",
+            action_reason="issue_comment.test_plan",
+            payload={"pull_request": {"title": "PR"}, "installation": {"id": 1}},
+            debounce_seconds=0.0,
+            allow_rerun=True,
+        )
+        sync_job, superseded = store.enqueue_job(
+            "org/demo",
+            55,
+            head_sha + "next",
+            base_ref="main",
+            action_reason="pull_request.synchronize",
+            payload={"pull_request": {"title": "PR"}, "installation": {"id": 1}},
+            debounce_seconds=0.0,
+            allow_rerun=False,
+        )
+        assert tp_job.job_id in superseded
+        assert sync_job.verification_plan_requested is True
+
+        # Update head_sha on sync_job to real commit so checkout succeeds cleanly.
+        with store._write_tx() as conn:  # noqa: SLF001
+            conn.execute(
+                "UPDATE review_jobs SET head_sha = ? WHERE job_id = ?",
+                (head_sha, sync_job.job_id),
+            )
+
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="mock",
+            ),
+            review_runner=fake_review_runner,
+        )
+        outcome = coord.run_once(now_ts=time.time() + 10.0)
+        assert outcome is not None and outcome["status"] == "completed"
+        assert seen_vp_flags == [True]
+    finally:
+        store.close()

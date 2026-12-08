@@ -743,7 +743,7 @@ class GitHubAppClient:
         issue_number: int,
         *,
         labels: Sequence[str],
-    ) -> Any:
+    ) -> list[dict[str, Any]]:
         """Add labels to a PR/issue via ``POST /repos/{repo}/issues/{issue_number}/labels``."""
         repo = _validate_repo_full_name(repo_full_name)
         issue_num = _validate_positive_int(issue_number, "issue_number")
@@ -766,12 +766,13 @@ class GitHubAppClient:
                 validated_labels.append(cleaned)
         if not validated_labels:
             raise ValueError("labels must be a non-empty sequence of valid label strings")
-        return self.request(
+        resp = self.request(
             "POST",
             f"/repos/{repo}/issues/{issue_num}/labels",
             installation_id=installation_id,
             json_body={"labels": validated_labels},
         )
+        return list(resp) if isinstance(resp, list) else []
 
     def update_issue_comment(
         self,

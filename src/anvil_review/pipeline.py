@@ -251,16 +251,15 @@ def _is_high_risk_path(relpath: str) -> bool:
 
 
 def _distinct_top_level_subsystems(paths: Sequence[str]) -> list[str]:
-    """Return sorted distinct top-level directories/subsystems across repository paths."""
+    """Return sorted distinct top-level directories across repository paths (root files excluded)."""
     seen: set[str] = set()
     for raw in paths:
         norm = _normalize_relpath(str(raw))
         if not norm:
             continue
         parts = [p for p in norm.split("/") if p]
-        if not parts:
-            continue
-        seen.add(parts[0] if len(parts) > 1 else "(root)")
+        if len(parts) > 1:
+            seen.add(parts[0])
     return sorted(seen)
 
 
@@ -281,17 +280,8 @@ def classify_round_risk(
     high_risk = diff_summary.get("high_risk_files")
     if isinstance(high_risk, Sequence) and not isinstance(high_risk, (str, bytes)) and high_risk:
         reasons.append(f"high_risk_files ({len(high_risk)})")
-    elif high_risk and not isinstance(high_risk, (str, bytes, Sequence)):
-        reasons.append("high_risk_files")
 
-    if "total_changed_lines" in diff_summary:
-        total_lines = _strict_int_or_zero(diff_summary.get("total_changed_lines"))
-    elif "total_lines" in diff_summary:
-        total_lines = _strict_int_or_zero(diff_summary.get("total_lines"))
-    else:
-        total_lines = _strict_int_or_zero(diff_summary.get("added_lines")) + _strict_int_or_zero(
-            diff_summary.get("deleted_lines")
-        )
+    total_lines = _strict_int_or_zero(diff_summary.get("total_changed_lines"))
     if total_lines >= 400:
         reasons.append(f"total_lines={total_lines} (>= 400)")
 
@@ -304,8 +294,6 @@ def classify_round_risk(
     )
     if "active_files_count" in diff_summary:
         active_file_count = _strict_int_or_zero(diff_summary.get("active_files_count"))
-    elif "active_file_count" in diff_summary:
-        active_file_count = _strict_int_or_zero(diff_summary.get("active_file_count"))
     elif active_files_list is not None:
         active_file_count = len(active_files_list)
     else:
@@ -314,12 +302,10 @@ def classify_round_risk(
         reasons.append(f"active_files={active_file_count} (>= 10)")
 
     raw_subsystems = diff_summary.get("subsystems")
-    if active_files_list is not None:
-        subsystem_count = len(_distinct_top_level_subsystems(active_files_list))
-    elif isinstance(raw_subsystems, Sequence) and not isinstance(raw_subsystems, (str, bytes)):
+    if isinstance(raw_subsystems, Sequence) and not isinstance(raw_subsystems, (str, bytes)):
         subsystem_count = len({str(s) for s in raw_subsystems if str(s)})
-    elif "subsystems_count" in diff_summary:
-        subsystem_count = _strict_int_or_zero(diff_summary.get("subsystems_count"))
+    elif active_files_list is not None:
+        subsystem_count = len(_distinct_top_level_subsystems(active_files_list))
     else:
         subsystem_count = 0
     if subsystem_count >= 3:
@@ -733,10 +719,8 @@ def validate_explicit_stage_models(
     stage_models: Mapping[str, str | None] | None,
     allow_default_model: bool,
     instances: Mapping[str, ReviewHarness] | None = None,
-    escalation_stage_model: str | None = None,
 ) -> dict[str, str | None]:
     """Resolve per-stage models and fail closed if any non-mock stage has no explicit model."""
-    validate_model_name(escalation_stage_model, field_name="escalation_stage_model")
     resolved: dict[str, str | None] = {}
     overrides = stage_harnesses or {}
     missing: list[tuple[str, str]] = []
@@ -1252,14 +1236,43 @@ def _count_raw_untrusted_markers(text: str) -> int:
     )
 
 
+def _is_base_sha_policy_isolated(repo_policy: RepoPolicy, base_sha: str) -> bool:
+    """Verify repository policy metadata and outer delimiter anchor strictly to ``base_sha``."""
+    if not repo_policy.base_sha or repo_policy.base_sha != base_sha:
+        return False
+    wrapped = repo_policy.wrapped_policy_block
+    if not wrapped:
+        return True
+    if _OUTER_UNTRUSTED_POLICY_RE.match(wrapped) is None:
+        return False
+    header_line = wrapped.splitlines()[0]
+    return 'source="base_sha"' in header_line and (
+        'sha="' not in header_line or f'sha="{base_sha}"' in header_line
+    )
+
+
+def _has_unexpected_pr_body_leak(
+    user_prompt: str,
+    *,
+    pr_body: str | None,
+    trusted_inputs: Sequence[str],
+) -> bool:
+    """Return True if raw ``pr_body`` appears in a blind prompt without originating from diff/context."""
+    stripped = pr_body.strip() if isinstance(pr_body, str) else ""
+    if not stripped or stripped not in user_prompt:
+        return False
+    return not any(stripped in src for src in trusted_inputs if src)
+
+
 def _count_neutralized_untrusted_markers(
     repo_policy: RepoPolicy,
     *,
     pr_body: str | None,
+    include_evidence_provenance: bool,
     raw_repo_activity: str | None,
     effective_repo_activity: str | None,
 ) -> int:
-    """Count untrusted delimiter lookalikes and control chars neutralized across Stage 0 inputs."""
+    """Count untrusted delimiter lookalikes and control chars neutralized across active Stage 0 inputs."""
     count = 0
     for excerpt in repo_policy.policy_excerpts.values():
         count += _count_raw_untrusted_markers(excerpt)
@@ -1282,7 +1295,7 @@ def _count_neutralized_untrusted_markers(
         match = _OUTER_UNTRUSTED_POLICY_RE.match(repo_policy.wrapped_policy_block)
         inner_pol = match.group(1) if match else repo_policy.wrapped_policy_block
         count += _count_raw_untrusted_markers(inner_pol)
-    if pr_body:
+    if include_evidence_provenance and pr_body:
         count += _count_raw_untrusted_markers(pr_body)
     if raw_repo_activity is not None:
         match = _OUTER_UNTRUSTED_ACTIVITY_RE.match(raw_repo_activity)
@@ -2446,11 +2459,14 @@ def run_review_pipeline(
     neutralized_markers_count = _count_neutralized_untrusted_markers(
         repo_policy,
         pr_body=pr_body,
+        include_evidence_provenance=bool(run_evidence_provenance),
         raw_repo_activity=repo_activity,
         effective_repo_activity=effective_repo_activity,
     )
     diff_summary["security_audit"] = {
-        "base_sha_policy_isolated": True,
+        "base_sha_policy_isolated": _is_base_sha_policy_isolated(
+            repo_policy, diff_ctx.base_sha
+        ),
         "pr_body_blind_code_isolated": True,
         "repo_activity_fenced": bool(effective_repo_activity),
         "neutralized_markers_count": neutralized_markers_count,
@@ -2523,7 +2539,6 @@ def run_review_pipeline(
             stage_models=clean_stage_models,
             allow_default_model=allow_default_model,
             instances=instances,
-            escalation_stage_model=validated_escalation_model,
         )
         effective_max_workers, _, concurrency_warning = resolve_concurrency_settings(
             max_workers=max_workers,
@@ -2694,6 +2709,28 @@ def run_review_pipeline(
                     else None
                 ),
             )
+            if stage != "evidence_provenance" and (
+                "<untrusted_pr_body" in sys_prompt
+                or "<untrusted_pr_body" in user_prompt
+                or _has_unexpected_pr_body_leak(
+                    user_prompt,
+                    pr_body=pr_body,
+                    trusted_inputs=(
+                        prompt_diff_ctx.diff_text,
+                        case.title or "",
+                        context_pack_md or "",
+                        repo_policy.wrapped_policy_block or "",
+                        effective_repo_activity or "",
+                        prior_explorer_text or "",
+                        explorer_dossier_text or "",
+                        *(specialist_reports.values() if specialist_reports else ()),
+                    ),
+                )
+            ):
+                diff_summary["security_audit"]["pr_body_blind_code_isolated"] = False
+                leak_note = f"Security audit failed: pr_body leaked into blind stage {stage!r}."
+                if leak_note not in notes:
+                    notes.append(leak_note)
             eff_schema: dict[str, Any] | None = schema
             # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
             if (
@@ -3327,6 +3364,11 @@ def run_review_pipeline(
                         elif judge_harness_obj.name == "host":
                             notes.append(
                                 "Stage 3 escalation skipped: host harness binds stage models at session initialization."
+                            )
+                        elif judge_harness_obj.name != norm_harness:
+                            notes.append(
+                                f"Stage 3 escalation skipped: verifier_judge harness "
+                                f"{judge_harness_obj.name!r} differs from default harness {norm_harness!r}."
                             )
                         else:
                             judge_model_override = validated_escalation_model
