@@ -3629,3 +3629,198 @@ def test_cli_m12_escalation_stage_model_and_verification_plan_flags(
 
 
 
+
+def test_adjudicator_shorthand_flags_and_conflict_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run_pipeline(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "round_number": 1,
+            "status": "completed",
+            "head_sha": "abc123def456",
+            "tier": "standard",
+            "adjudicator_independent": True,
+            "convergence_guard_active": False,
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run_pipeline)
+    repo, base_sha = _init_sample_repo(tmp_path)
+    rc = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-adj"),
+            "--harness",
+            "pi",
+            "--model",
+            "anvil/llm.primary",
+            "--adjudicator-harness",
+            "codex",
+            "--adjudicator-model",
+            "gpt-6-astra",
+            "--adjudicator-effort",
+            "high",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert captured["stage_harnesses"] == {"verifier_judge": "codex"}
+    assert captured["stage_models"] == {"verifier_judge": "gpt-6-astra"}
+    assert captured["stage_efforts"] == {"verifier_judge": "high"}
+
+    rc_conflict = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-adj-conflict"),
+            "--harness",
+            "pi",
+            "--stage-harness",
+            "verifier_judge=claude",
+            "--adjudicator-harness",
+            "codex",
+        ]
+    )
+    assert rc_conflict == 2
+    err_conflict = json.loads(capsys.readouterr().err)
+    assert "Conflicting Stage 3 verifier_judge harness" in err_conflict["error"]
+
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_adj")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+    rc_serve_host = main(
+        [
+            "serve",
+            "--harness",
+            "claude",
+            "--model",
+            "claude-sonnet-base",
+            "--adjudicator-harness",
+            "host",
+            "--sandbox-backend",
+            "openshell",
+            "--cases-dir",
+            str(tmp_path / "cases-adj"),
+            "--db-path",
+            str(tmp_path / "queue-adj.sqlite3"),
+            "--check-config",
+        ]
+    )
+    assert rc_serve_host == 2
+    _ = capsys.readouterr()
+
+
+def test_run_omitted_out_uses_persistent_branch_dir_and_fresh_resets_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen_out_dirs: list[str] = []
+
+    def fake_run_pipeline(**kwargs: Any) -> dict[str, Any]:
+        out_dir = Path(str(kwargs["out_dir"]))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "case.json").write_text('{"schema_version":"1.0"}', encoding="utf-8")
+        seen_out_dirs.append(str(out_dir))
+        return {
+            "ok": True,
+            "round_number": 1,
+            "status": "completed",
+            "head_sha": "abc123def456",
+            "tier": "light",
+            "adjudicator_independent": False,
+            "convergence_guard_active": False,
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    import tempfile
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run_pipeline)
+    fake_tmp = tmp_path / "sys-tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    rc1 = main(["run", "--repo", str(repo), "--base", base_sha, "--harness", "mock"])
+    assert rc1 == 0
+    _ = capsys.readouterr()
+
+    # Subsequent commit on the same branch resolves to the same persistent dir.
+    (repo / "extra.txt").write_text("more\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "extra.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "second commit"], check=True)
+    rc2 = main(["run", "--repo", str(repo), "--base", base_sha, "--harness", "mock"])
+    assert rc2 == 0
+    _ = capsys.readouterr()
+
+    assert len(seen_out_dirs) == 2
+    assert seen_out_dirs[0] == seen_out_dirs[1]
+    assert Path(seen_out_dirs[0]).parent == fake_tmp / "anvil-review-cases"
+
+    # --fresh clears existing case files cleanly.
+    persisted = Path(seen_out_dirs[0])
+    (persisted / "rounds" / "round-01").mkdir(parents=True)
+    (persisted / "rounds" / "round-01" / "round.json").write_text("{}", encoding="utf-8")
+    rc_fresh = main(
+        ["run", "--repo", str(repo), "--base", base_sha, "--harness", "mock", "--fresh"]
+    )
+    assert rc_fresh == 0
+    _ = capsys.readouterr()
+    assert not (persisted / "rounds" / "round-01" / "round.json").exists()
+
+    # --fresh refuses to wipe non-case non-empty directories.
+    unrelated = tmp_path / "important-dir"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("do not delete", encoding="utf-8")
+    rc_refused = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(unrelated),
+            "--harness",
+            "mock",
+            "--fresh",
+        ]
+    )
+    assert rc_refused == 2
+    err_refused = json.loads(capsys.readouterr().err)
+    assert "--fresh refused" in err_refused["error"]
+    assert (unrelated / "keep.txt").exists()

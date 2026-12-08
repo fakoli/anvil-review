@@ -15,22 +15,26 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
    ```bash
    anvil-review harnesses --json
    ```
-2. Run a deterministic zero-LLM smoke check or real review (keep `--out` outside `--repo`):
+2. Run a deterministic zero-LLM smoke check or real review (omit `--out` to use the persistent per-branch Case File directory, or pass `--out` outside `--repo`):
    ```bash
-   # Use --head WORKTREE for uncommitted local changes, or HEAD for branch commits
+   # Single-vendor run, or pair fast base reviewers with an independent frontier adjudicator:
    anvil-review run \
      --repo . \
      --base origin/main \
      --head HEAD \
-     --harness claude \
-     --model claude-opus-5-5 \
-     --effort medium \
-     --out ../anvil-review-case \
+     --harness pi \
+     --model anvil/llm.primary \
+     --adjudicator-harness codex \
+     --adjudicator-model gpt-6-astra \
+     --adjudicator-effort high \
      --json
    ```
-   Swap `--harness` to `codex`, `agy`, or `pi` (and supply a matching pinned `--model`, or `--harness-model`, `--stage-model`, or `--escalation-stage-model`).
+   Swap `--harness` / `--adjudicator-harness` to `claude`, `codex`, `agy`, or `pi` (and supply pinned `--model`, `--harness-model`, `--stage-model`, or `--adjudicator-*` flags).
+   **Always reuse the same `--out` directory (or omit `--out`) across follow-up rounds of a PR** so Round 2+ delta review and the Convergence Guard engage; do not delete or wipe `--out` between rounds unless `--fresh` is intentionally requested.
 3. Useful flags:
    - `--tier auto|skip|light|standard|deep`: control specialist breadth.
+   - `--adjudicator-harness <harness>` / `--adjudicator-model <model>` / `--adjudicator-effort <effort>`: route Stage 3 `verifier_judge` to an independent frontier adjudicator.
+   - `--fresh`: reset an existing Case File directory and restart at Round 1.
    - `--evidence-provenance`: add isolated PR-description claim-vs-diff checking (never waives code defects).
    - `--escalation-stage-model <model>`: escalate Stage 3 `verifier_judge` on medium/high-risk diffs.
    - `--verification-plan`: synthesize a post-`Approve` live verification checklist.
@@ -92,4 +96,5 @@ Pending stages in the same group (such as parallel Stage 2 specialists) may run 
 
 - Never modify `--repo` between `exit 3` and `exit 0` in `--harness host` mode.
 - Never place `--out` or `--host-dir` inside `--repo` when running `--harness host`.
+- Never wipe or delete `--out` between follow-up rounds of the same PR (reuse the directory or omit `--out` so Round 2+ Convergence Guard activates).
 - Never fork or reuse stage subagents, paraphrase verbatim answers, or pass `host` against untrusted PRs.

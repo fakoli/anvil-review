@@ -210,6 +210,8 @@ def test_codex_command_hardened_and_run_tempfiles_and_executor(
     assert "project_doc_max_bytes=0" in cmd
     assert "features.hooks=false" in cmd
     assert "features.plugins=false" in cmd
+    assert "features.memories=false" in cmd
+    assert "mcp_servers={}" in cmd
     assert cmd[cmd.index("-o") + 1] == "/tmp/out.md"
     assert cmd[cmd.index("--output-schema") + 1] == "/tmp/schema.json"
     assert cmd[cmd.index("-C") + 1] == "/tmp/repo"
@@ -372,12 +374,11 @@ def test_agy_uses_real_stream_json_wire_format(
     assert res.exit_code == 0
     assert json.loads(res.stdout) == {"summary": "clean"}
     payload = json.loads(str(seen["stdin"]))
-    assert payload == {
-        "event": "user",
-        "message": {
-            "content": "LARGE_PROMPT_NEVER_IN_ARGV\n\n---\n\n## System Role\n\nSYS_PROMPT_NEVER_IN_ARGV",
-        },
-    }
+    assert payload["event"] == "user"
+    content = payload["message"]["content"]
+    assert "LARGE_PROMPT_NEVER_IN_ARGV" in content
+    assert "SYS_PROMPT_NEVER_IN_ARGV" in content
+    assert "Do NOT invoke run_command" in content
     env = dict(seen["env"])  # type: ignore[arg-type]
     assert "GITHUB_TOKEN" not in env
     assert "AWS_SECRET_ACCESS_KEY" not in env
@@ -395,6 +396,25 @@ def test_agy_uses_real_stream_json_wire_format(
     )
     assert resp_only.stdout == "ok text"
 
+    # When a result event has empty response (e.g., auto-denied action) and no
+    # structured_output, _extract_stdout must return "" rather than raw NDJSON.
+    denied_ndjson = "\n".join(
+        [
+            json.dumps({"event": "init", "model": "gemini-4-neon-high"}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "",
+                        "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                    },
+                }
+            ),
+        ]
+    )
+    assert harness._extract_stdout(denied_ndjson) == ""
+
 
 def test_pi_command_hardened_stdin_and_schema_prompt_fallback(tmp_path: Path) -> None:
     cmd = PiHarness().build_command(
@@ -409,7 +429,8 @@ def test_pi_command_hardened_stdin_and_schema_prompt_fallback(tmp_path: Path) ->
     assert "-p" in cmd
     assert "--no-session" in cmd
     assert cmd[cmd.index("--mode") + 1] == "text"
-    assert cmd[cmd.index("--tools") + 1] == "read,grep,find,ls"
+    assert cmd[cmd.index("--tools") + 1] == "read,grep,ls"
+    assert "find" not in cmd[cmd.index("--tools") + 1].split(",")
     assert "--no-extensions" in cmd
     assert "--no-skills" in cmd
     assert "--no-context-files" in cmd
