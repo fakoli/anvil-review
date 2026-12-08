@@ -1539,7 +1539,7 @@ class PiHarness(ReviewHarness):
         turn_count = 0
         tool_calls = 0
         saw_events = False
-        total_uncached = 0
+        total_input = 0
         total_cached = 0
         total_out = 0
         saw_in = False
@@ -1561,34 +1561,45 @@ class PiHarness(ReviewHarness):
                 usage = msg.get("usage")
                 if not isinstance(usage, Mapping):
                     continue
-                ui = _nonneg_int(usage.get("input"))
-                if ui is None:
-                    ui = _nonneg_int(usage.get("input_tokens"))
-                uc = _nonneg_int(usage.get("cacheRead"))
-                if uc is None:
-                    uc = _nonneg_int(usage.get("cached_input_tokens"))
-                uo = _nonneg_int(usage.get("output"))
-                if uo is None:
-                    uo = _nonneg_int(usage.get("output_tokens"))
-                if ui is not None:
-                    total_uncached += ui
-                    saw_in = True
-                if uc is not None:
-                    total_cached += uc
-                    saw_cached = True
-                if uo is not None:
-                    total_out += uo
-                    saw_out = True
+                if (
+                    "input" in usage
+                    or "cacheRead" in usage
+                    or "cacheWrite" in usage
+                    or "output" in usage
+                ):
+                    ui = _nonneg_int(usage.get("input"))
+                    uc = _nonneg_int(usage.get("cacheRead"))
+                    uw = _nonneg_int(usage.get("cacheWrite"))
+                    uo = _nonneg_int(usage.get("output"))
+                    if ui is not None or uc is not None or uw is not None:
+                        total_input += (ui or 0) + (uc or 0) + (uw or 0)
+                        saw_in = True
+                    if uc is not None:
+                        total_cached += uc
+                        saw_cached = True
+                    if uo is not None:
+                        total_out += uo
+                        saw_out = True
+                else:
+                    ui, uc, uo = _extract_usage_tokens(usage)
+                    if ui is not None:
+                        total_input += ui
+                        saw_in = True
+                    if uc is not None:
+                        total_cached += uc
+                        saw_cached = True
+                    if uo is not None:
+                        total_out += uo
+                        saw_out = True
 
         if not saw_events:
             return StageTelemetry(prompt_chars=prompt_chars, output_chars=output_chars)
-        total_in = (total_uncached + total_cached) if (saw_in or saw_cached) else None
         return StageTelemetry(
             prompt_chars=prompt_chars,
             output_chars=output_chars,
             turn_count=turn_count if turn_count > 0 else None,
             tool_call_count=tool_calls,
-            input_tokens=total_in,
+            input_tokens=total_input if saw_in else None,
             cached_input_tokens=total_cached if saw_cached else None,
             output_tokens=total_out if saw_out else None,
         )

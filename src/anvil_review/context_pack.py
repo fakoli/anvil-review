@@ -589,8 +589,6 @@ def _format_call_target(func_node: ast.AST) -> str | None:
             return None
         if isinstance(func_node.value, ast.Name):
             base = func_node.value.id
-            if base in {"self", "cls"}:
-                return f"{base}.{attr}"
             return f"{base}.{attr}"
         return attr
     return None
@@ -816,7 +814,13 @@ def _collect_module_importers(
         if len(stem) < 3 or stem.lower() in _GENERIC_STEMS or not re.fullmatch(r"[A-Za-z0-9_-]+", stem):
             continue
         if suffix in _PYTHON_SUFFIXES:
-            pattern = rf"^[[:space:]]*(from[[:space:]]+[A-Za-z0-9_.]*\b{re.escape(stem)}\b|import[[:space:]]+[A-Za-z0-9_.,[:space:]]*\b{re.escape(stem)}\b)"
+            escaped_stem = re.escape(stem)
+            pattern = (
+                rf"^[[:space:]]*("
+                rf"from[[:space:]]+([A-Za-z0-9_.]*\.)?{escaped_stem}([[:space:]]+import|[[:space:]]*$)"
+                rf"|import[[:space:]]+([A-Za-z0-9_.,[:space:]]*[[:space:].,])?{escaped_stem}([^A-Za-z0-9_]|$)"
+                rf")"
+            )
         elif suffix in _JS_TS_SUFFIXES:
             pattern = rf"""(from[[:space:]]+['"][^'"]*/{re.escape(stem)}(['"/]|\.)|require\(['"][^'"]*/{re.escape(stem)})"""
         else:
@@ -1282,7 +1286,11 @@ def _format_impact_map_section(impact_map: Sequence[FileImpact]) -> str:
             block_lines.append(f"  - imported_by (1-hop): {by_str}")
         if item.changed_symbols:
             for sym in item.changed_symbols[:16]:
-                sig = _neutralize_context_prose(sym.signature) if sym.signature else ""
+                sig = (
+                    _sanitize_inline_path(_neutralize_context_prose(sym.signature))
+                    if sym.signature
+                    else ""
+                )
                 sig_part = f"`{sig}` " if sig else ""
                 calls_part = (
                     " -> calls: "

@@ -522,6 +522,53 @@ def test_pi_command_hardened_stdin_and_schema_prompt_fallback(tmp_path: Path) ->
     assert pi_json_res.telemetry.cached_input_tokens == 2000
     assert pi_json_res.telemetry.output_tokens == 200
 
+    # Split cacheWrite accounting and OpenAI-inclusive non-double-counting
+    pi_split_and_openai = "\n".join(
+        [
+            json.dumps({"type": "session", "version": 3}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input": 100,
+                            "cacheRead": 500,
+                            "cacheWrite": 400,
+                            "output": 50,
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 800,
+                            "output_tokens": 25,
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    pi_split_res = PiHarness().run(
+        prompt="p",
+        system_prompt="s",
+        cwd=tmp_path,
+        executor=lambda *_: (0, pi_split_and_openai, ""),
+    )
+    assert pi_split_res.telemetry is not None
+    assert pi_split_res.telemetry.input_tokens == 2000
+    assert pi_split_res.telemetry.cached_input_tokens == 1300
+    assert pi_split_res.telemetry.output_tokens == 75
+
 
 def test_mock_harness_schema_and_custom_executor(tmp_path: Path) -> None:
     seen: list[str] = []

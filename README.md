@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/fakoli/anvil-review/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/fakoli/anvil-review/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/fakoli/anvil-review/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.3--beta.1%20(Beta)-orange"></a>
+  <a href="https://github.com/fakoli/anvil-review/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.4--beta.1%20(Beta)-orange"></a>
   <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-blue?logo=python&logoColor=white"></a>
   <a href="pyproject.toml"><img alt="Runtime dependencies: 0" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/fakoli/anvil-review"></a>

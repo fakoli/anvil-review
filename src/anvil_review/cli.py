@@ -1487,7 +1487,10 @@ def _resolve_tier_for_user_defaults(
 def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
     if getattr(args, "no_user_config", False):
         return
-    if getattr(args, "_harness_explicit", False) and args.harness == "mock":
+    if (
+        getattr(args, "_harness_explicit", False)
+        and str(args.harness).strip().lower() in {"mock", "host"}
+    ):
         return
 
     user_cfg = load_user_review_defaults()
@@ -1507,7 +1510,11 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         args.tier = eff["tier"]
     if not getattr(args, "_timeout_explicit", False) and "timeout" in eff:
         args.timeout = eff["timeout"]
-    if not getattr(args, "_concurrency_preset_explicit", False) and "concurrency_preset" in eff:
+    if (
+        not getattr(args, "_concurrency_preset_explicit", False)
+        and not getattr(args, "_max_workers_explicit", False)
+        and "concurrency_preset" in eff
+    ):
         args.concurrency_preset = eff["concurrency_preset"]
     if not getattr(args, "_sandbox_backend_explicit", False) and "sandbox_backend" in eff:
         args.sandbox_backend = eff["sandbox_backend"]
@@ -1516,7 +1523,8 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
     cfg_harness = eff.get("harness")
     if not harness_explicit and cfg_harness:
         args.harness = cfg_harness
-    harness_matches_cfg = cfg_harness is None or args.harness == cfg_harness
+    expected_cfg_harness = cfg_harness or "claude"
+    harness_matches_cfg = args.harness == expected_cfg_harness
     if harness_matches_cfg:
         if (
             not getattr(args, "_model_explicit", False)
@@ -1546,12 +1554,13 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
     cfg_adj_harness = eff.get("adjudicator_harness")
     if not adj_harness_explicit and cfg_adj_harness:
         args.adjudicator_harness = cfg_adj_harness
-    resolved_adj_harness = (
-        cli_stage_harnesses.get("verifier_judge") or args.adjudicator_harness
+    expected_cfg_adj_harness = cfg_adj_harness or expected_cfg_harness
+    actual_adj_harness = (
+        cli_stage_harnesses.get("verifier_judge")
+        or args.adjudicator_harness
+        or args.harness
     )
-    adj_harness_matches_cfg = (
-        cfg_adj_harness is None or resolved_adj_harness == cfg_adj_harness
-    )
+    adj_harness_matches_cfg = actual_adj_harness == expected_cfg_adj_harness
     if adj_harness_matches_cfg:
         if (
             not getattr(args, "_adjudicator_model_explicit", False)

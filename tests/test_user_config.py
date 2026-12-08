@@ -187,3 +187,62 @@ def test_cli_auto_tier_applies_tier_specific_user_defaults(
     assert args.tier == "auto"
     assert args.effort == "medium"
     assert args.timeout == 420
+
+
+def test_cli_host_max_workers_and_wildcard_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ANVIL_REVIEW_NO_USER_CONFIG", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_MODEL", raising=False)
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "anvil/llm.primary"\n'
+        'effort = "low"\n'
+        'concurrency_preset = "local-serialized"\n'
+        'adjudicator_harness = "agy"\n'
+        'adjudicator_model = "gemini-4-neon-high"\n'
+        'adjudicator_effort = "high"\n'
+        'timeout = 300\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
+    parser = build_parser()
+
+    # --harness host bypasses user config completely
+    args_host = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main", "--harness", "host"])
+    _apply_user_defaults_to_run_args(args_host)
+    assert args_host.harness == "host"
+    assert args_host.model is None
+    assert args_host.concurrency_preset == "auto"
+    assert args_host.adjudicator_harness is None
+
+    # --max-workers suppresses config concurrency_preset override
+    args_workers = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main", "--max-workers", "4"])
+    _apply_user_defaults_to_run_args(args_workers)
+    assert args_workers.max_workers == 4
+    assert args_workers.concurrency_preset == "auto"
+
+    # Config with model/adjudicator_model ONLY (no harness/adjudicator_harness) does not leak to other harnesses
+    scoped_cfg = tmp_path / "scoped.toml"
+    scoped_cfg.write_text(
+        '[defaults]\n'
+        'model = "claude-sonnet-4-6"\n'
+        'adjudicator_model = "claude-opus-4-6"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(scoped_cfg))
+
+    args_other = parser.parse_args(
+        ["run", "--repo", str(tmp_path), "--base", "main", "--harness", "codex"]
+    )
+    _apply_user_defaults_to_run_args(args_other)
+    assert args_other.model is None
+    assert args_other.adjudicator_model is None
+
+    args_claude = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main"])
+    _apply_user_defaults_to_run_args(args_claude)
+    assert args_claude.model == "claude-sonnet-4-6"
+    assert args_claude.adjudicator_model == "claude-opus-4-6"

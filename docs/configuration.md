@@ -129,6 +129,7 @@ harness = "pi"
 model = "anvil/llm.primary"
 effort = "low"
 concurrency_preset = "local-serialized"
+sandbox_backend = "local"
 adjudicator_harness = "agy"
 adjudicator_model = "gemini-4-neon-high"
 adjudicator_effort = "high"
@@ -146,7 +147,7 @@ effort = "medium"
 timeout = 420
 ```
 
-Explicit CLI flags override operator config defaults, and `ANVIL_REVIEW_MODEL` overrides `[defaults].model`. Specifying `--harness <other>` never inherits a `[defaults].model` meant for a different harness.
+Explicit CLI flags override operator config defaults (for example, `--max-workers` keeps `concurrency_preset` untouched unless explicitly overridden, and `--harness mock` or `--harness host` bypasses config defaults completely). `ANVIL_REVIEW_MODEL` overrides `[defaults].model`. Specifying `--harness <other>` never inherits a `[defaults].model` meant for a different harness, and setting `[defaults].model` without `[defaults].harness` only binds to the default `claude` harness.
 
 ---
 
