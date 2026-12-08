@@ -30,6 +30,6 @@ Product design, documentation, and CLI UX rules learned from user corrections in
 
 ## Typography & Spacing
 
-- **Maintain readable body typography (`max(16px, 0.85rem)` in `docs/stylesheets/anvil-review.css` and `max(16px, 0.88rem)` in `docs/stylesheets/home.css`, `line-height: 1.68`–`1.72`), bordered pill padding and margins on inline `<code>` (`padding: 0.14em 0.44em; margin-inline: 0.1em`), max 2-column desktop text cards, `minmax(0, ...)` + `min-width: 0` on CSS grids holding nowrap code, and a blank line before every Markdown list.** (Enforced in part by `tests/test_docs_hygiene.py`.)
+- **Maintain readable body typography (`max(16px, 0.85rem)` in `docs/stylesheets/anvil-review.css` and `max(16px, 0.88rem)` in `docs/stylesheets/home.css`, `line-height: 1.68`–`1.72`), bordered pill padding and margins on inline `<code>` (`padding: 0.14em 0.44em; margin-inline: 0.1em`), max 2-column desktop text cards, `minmax(0, ...)` + `min-width: 0` on CSS grids holding nowrap code, and a blank line before every Markdown list.** (Enforced by `tests/test_docs_hygiene.py` and `scripts/mkdocs_hooks.py`.)
   Why: tight wording, unpadded inline code, narrow multi-column cards, and collapsed Python-Markdown lists make words run together and look crammed.
   <!-- 2026-12-07: "Some of the spacing in the wording is really tight, and that's across the board. You'll see a bunch of words mixed together and they run together. It looks crammed." -->
