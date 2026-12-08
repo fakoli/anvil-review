@@ -1086,3 +1086,86 @@ def test_render_charter_gate_stopped_banner_and_xss_escaping(tmp_path: Path) -> 
     assert "Split `billing` changes into a separate PR" in pr_comment
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in pr_comment
     assert "<img " not in pr_comment
+
+
+def test_render_untrusted_content_audit_and_verification_plan(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case-m12-render"
+    rel_vp, _ = save_round_artifact(
+        case_dir,
+        1,
+        "verification_plan",
+        "### Stage 3.5 Post-Approve Verification Plan\n\nRun pytest.\n",
+    )
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-07T12:00:00+00:00",
+        base_sha="aaaa1111bbbb2222",
+        head_sha="cccc3333dddd4444",
+        prior_head_sha=None,
+        harness="claude",
+        stages={
+            "verification_plan": StageArtifact(
+                stage="verification_plan",
+                harness="claude",
+                model="claude-test",
+                exit_code=0,
+                duration_s=0.4,
+                report_relpath=rel_vp,
+            ),
+        },
+        summary=ReviewSummary(recommendation="Approve"),
+        status="completed",
+        diff_summary={
+            "security_audit": {
+                "base_sha_policy_isolated": True,
+                "pr_body_blind_code_isolated": True,
+                "repo_activity_fenced": True,
+                "neutralized_markers_count": 3,
+            },
+        },
+        verification_report={
+            "schema_version": "1.0",
+            "recommendation": "Approve",
+            "summary_markdown": "Clean change.",
+            "verified_findings": [],
+            "inline_findings": [],
+            "suppressed_findings": [],
+            "resolved_findings": [],
+            "dropped_deterministic": [],
+            "dropped_judge": [],
+            "dropped_judge_count": 0,
+            "counts": {"blockers": 0, "should_fix": 0, "subtract": 0, "nits": 0, "dropped": 0},
+            "notes": [],
+            "verification_plan": {
+                "schema_version": "1.0",
+                "summary": "Verify throughput <script>alert(1)</script> on single GPU.",
+                "ab_configurations": ["baseline (batch=1) vs candidate (batch=4)"],
+                "repo_commands": ["pytest -q tests/test_router.py"],
+                "observability_metrics": ["ttft_p95_ms", "kv_cache_hit_ratio"],
+                "referenced_files": ["src/router.py", "tests/test_router.py"],
+                "stop_criteria": ["Stop immediately if OOM or p95 latency > 500ms <img src=x>"],
+            },
+        },
+    )
+    outs = render_case_bundle(
+        case_dir,
+        CaseRecord("c-m12", "M12 Render", "org/repo", "main", "2026-12-07T12:00:00+00:00", [rnd]),
+    )
+    case_html = Path(outs["case_html"]).read_text(encoding="utf-8")
+    case_md = Path(outs["case_md"]).read_text(encoding="utf-8")
+    pr_comment = Path(outs["pr_comment_md"]).read_text(encoding="utf-8")
+
+    _assert_strict_csp_html(case_html)
+    for rendered in (case_html, case_md, pr_comment):
+        assert "Untrusted-Content Audit" in rendered
+        assert "3" in rendered
+        assert "Post-Approve Verification Plan" in rendered
+        assert "pytest -q tests/test_router.py" in rendered
+        assert "ttft_p95_ms" in rendered
+        assert "src/router.py" in rendered
+        assert "<script>" not in rendered
+        assert "<img " not in rendered
+    assert "neutralized=3" in case_html
+    assert "`pr_body` excluded: `yes`" in case_md
+    assert "`pr_body` excluded: `yes`" in pr_comment
+

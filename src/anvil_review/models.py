@@ -26,7 +26,9 @@ STAGE_ORDER: tuple[str, ...] = (
     "correctness_invariants",
     "contracts_gates",
     "code_correctness",
+    "evidence_provenance",
     "verifier_judge",
+    "verification_plan",
 )
 
 SPECIALIST_STAGES: tuple[str, ...] = (

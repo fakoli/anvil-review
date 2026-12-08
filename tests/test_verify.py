@@ -20,6 +20,7 @@ from anvil_review.verify import (
     JudgeVerdict,
     PreFilterResult,
     PriorRoundContext,
+    ThreadReplyVerdict,
     VerificationReport,
     build_prior_round_context,
     compute_dropped_fingerprint,
@@ -29,6 +30,7 @@ from anvil_review.verify import (
     parse_judge_verdict,
     prefilter_candidate_claims,
     verify_judge_verdict,
+    verify_thread_reply_verdict,
 )
 
 
@@ -1599,3 +1601,692 @@ def test_verify_judge_verdict_contract_ref_base_sha_grounding(tmp_path: Path) ->
             "stripped_invalid_contract_ref:" in n and fid in n and expected_reason in n
             for n in rep.notes
         ), f"Expected stripped note ({expected_reason}) for {fid}, got {rep.notes}"
+
+
+def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "thread-reply-repo")
+    caller_lines = [
+        "from .guard import check",
+        "",
+        "def filler():",
+        *[f"    x_{i} = {i}" for i in range(25)],
+        "    return 0",
+        "",
+        "def entry(val):",
+        "    return check(val)",
+    ]
+    _commit_files(
+        repo,
+        {
+            "src/guard.py": (
+                "import os\n\n"
+                "def helper(cfg):\n"
+                "    return cfg.get('k')\n\n"
+                "def check(x, cfg=None):\n"
+                "    if x <= 0:\n"
+                "        raise ValueError('bad')\n"
+                "    if cfg is not None:\n"
+                "        return cfg.get('ok', x)\n"
+                "    return x\n"
+            ),
+            "src/caller.py": "\n".join(caller_lines) + "\n",
+            "src/unrelated.py": "def read_cfg(cfg):\n    return cfg.get('k')\n",
+            "src/comment_only.py": (
+                "x = 1  # check(x) guards positive input\n"
+                "msg = 'check(x) string literal'\n"
+                '"""check(x) docstring"""\n'
+            ),
+            "src/multiline_doc.py": (
+                '"""Module documentation header.\n'
+                "\n"
+                + "Filler line.\n" * 10
+                + "Example: check(x) validates positive input.\n"
+                + '"""\n'
+                + "def unrelated():\n"
+                + "    return 1\n"
+            ),
+            "src/wrapped_sig.py": (
+                "def neighbor(z):\n"
+                "    return z + 1\n"
+                "\n"
+                "def wrapped(\n"
+                "    x: int,\n"
+                "    y: int,\n"
+                ") -> int:\n"
+                "    if x <= 0:\n"
+                "        return 0\n"
+                "    return x + y\n"
+            ),
+            "src/foo_spec.rb": "describe('check') { check(1) }\n",
+            "src/FooTest.java": "class FooTest { void t() { check(1); } }\n",
+            "src/app/tests.py": "from src.guard import check\nassert check(1) == 1\n",
+            "src/unclosed.js": "/* " * 5000 + "check(1);\n",
+            "src/dunder_a.py": "class A:\n    def __init__(self, x):\n        self.x = x\n",
+            "src/dunder_b.py": "class B:\n    def __init__(self, y):\n        self.y = y\n",
+            "tests/test_caller.py": "from src.guard import check\n\ndef test_neg():\n    assert check(1) == 1\n",
+            "config.yaml": "check: true\nfn: check(x)\n",
+            "CHANGELOG": "Fixed check(x) boundary\n",
+            "docs/notes.md": "The function `check(x)` enforces `x > 0`.\n",
+            "README.md": "# Demo repo\n\nNothing to see here.\n",
+            "assets/bin.dat": b"\x00\x01\x02\x03",
+        },
+        "base",
+    )
+    (repo / "src/link.py").symlink_to("guard.py")
+    _git(repo, "add", "src/link.py")
+    _git(repo, "commit", "-m", "add symlink")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    finding = Finding(
+        finding_id="F1",
+        severity="blocker",
+        category="correctness",
+        path="src/guard.py",
+        line_start=11,
+        line_end=11,
+        side="RIGHT",
+        title="Guard check edge case",
+        evidence="return x can violate contract",
+        why_it_matters="Guard precondition matters",
+        suggested_fix="Validate x before returning",
+        verification_proof="src/guard.py:11",
+    )
+
+    # 1. Valid withdrawal citing guard inside same enclosing function stays withdrawn.
+    valid_withdraw = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "withdrawn",
+            "reply_markdown": "Verified guard at `src/guard.py:7` rejects non-positive inputs.",
+            "cited_path": "src/guard.py",
+            "cited_line": 7,
+            "unreachability_proof": "Caller check() raises ValueError at src/guard.py:7-8 before returning.",
+        }
+    )
+    ok_res = verify_thread_reply_verdict(
+        valid_withdraw, repo=repo, head_sha=head_sha, finding=finding
+    )
+    assert isinstance(ok_res, ThreadReplyVerdict)
+    assert ok_res.verdict == "withdrawn"
+    assert ok_res.downgraded is False
+    assert ok_res.cited_path == "src/guard.py"
+    assert ok_res.cited_line == 7
+
+    # 1b. Linked caller file referencing the finding's symbol near cited_line is also accepted.
+    caller_line_num = len(caller_lines)
+    caller_withdraw = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "withdrawn",
+            "reply_markdown": f"Caller `entry` calls `check(val)` at `src/caller.py:{caller_line_num}`.",
+            "cited_path": "src/caller.py",
+            "cited_line": caller_line_num,
+            "unreachability_proof": f"src/caller.py:{caller_line_num} always validates input via check().",
+        }
+    )
+    caller_res = verify_thread_reply_verdict(
+        caller_withdraw, repo=repo, head_sha=head_sha, finding=finding
+    )
+    assert caller_res.verdict == "withdrawn"
+    assert caller_res.downgraded is False
+    assert caller_res.cited_path == "src/caller.py"
+
+    # 2. Invalid, same-file-unrelated, common-method, far-line, or unrelated-file withdrawals downgrade.
+    bad_cases = [
+        {"cited_path": "src/guard.py", "cited_line": 1, "unreachability_proof": "import line"},
+        {"cited_path": "src/guard.py", "cited_line": 4, "unreachability_proof": "other function"},
+        {"cited_path": "src/unrelated.py", "cited_line": 2, "unreachability_proof": "shares .get()"},
+        {"cited_path": "src/caller.py", "cited_line": 15, "unreachability_proof": "far from check()"},
+        {"cited_path": "tests/test_caller.py", "cited_line": 4, "unreachability_proof": "test file calling check()"},
+        {"cited_path": "src/foo_spec.rb", "cited_line": 1, "unreachability_proof": "spec filename"},
+        {"cited_path": "src/FooTest.java", "cited_line": 1, "unreachability_proof": "java test filename"},
+        {"cited_path": "src/app/tests.py", "cited_line": 2, "unreachability_proof": "tests.py filename"},
+        {"cited_path": "src/unclosed.js", "cited_line": 1, "unreachability_proof": "5000 unclosed block openers"},
+        {"cited_path": "src/multiline_doc.py", "cited_line": 15, "unreachability_proof": "window opens mid-docstring"},
+        {"cited_path": "config.yaml", "cited_line": 2, "unreachability_proof": "yaml file mentioning check()"},
+        {"cited_path": "CHANGELOG", "cited_line": 1, "unreachability_proof": "extensionless file mentioning check()"},
+        {"cited_path": "docs/notes.md", "cited_line": 1, "unreachability_proof": "markdown doc naming check()"},
+        {"cited_path": "src/comment_only.py", "cited_line": 1, "unreachability_proof": "trailing comment naming check()"},
+        {"cited_path": "src/comment_only.py", "cited_line": 2, "unreachability_proof": "string literal naming check()"},
+        {"cited_path": "src/comment_only.py", "cited_line": 3, "unreachability_proof": "docstring naming check()"},
+        {"cited_path": "README.md", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "src/missing.py", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "../etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "/etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "src/link.py", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "assets/bin.dat", "cited_line": 1, "unreachability_proof": "proof"},
+        {"cited_path": "src/guard.py", "cited_line": 999, "unreachability_proof": "proof"},
+        {"cited_path": "src/guard.py", "cited_line": 0, "unreachability_proof": "proof"},
+        {"cited_path": "src/guard.py", "cited_line": 7, "unreachability_proof": "   "},
+        {"cited_path": None, "cited_line": 7, "unreachability_proof": "proof"},
+    ]
+    for overrides in bad_cases:
+        raw = json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Author says it is unreachable.",
+                **overrides,
+            }
+        )
+        res = verify_thread_reply_verdict(
+            raw, repo=repo, head_sha=head_sha, finding=finding
+        )
+        assert res.verdict == "maintained", f"Expected downgrade for {overrides}"
+        assert res.downgraded is True
+        assert any(
+            "anti_sycophancy_downgrade: withdrawal lacked verified file:line at head_sha" in n
+            for n in res.notes
+        )
+        assert "anti_sycophancy_downgrade" in res.reply_markdown
+
+    # 3. Malformed JSON falls back safely to "maintained".
+    malformed = verify_thread_reply_verdict(
+        "not valid json {{{", repo=repo, head_sha=head_sha, finding=finding
+    )
+    assert malformed.verdict == "maintained"
+    assert malformed.parse_mode == "fallback"
+
+    # 4. Clarified verdict is preserved without downgrade.
+    clarified = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "clarified",
+            "reply_markdown": "Clarified call path at `src/guard.py:11`.",
+            "cited_path": "src/guard.py",
+            "cited_line": 11,
+            "unreachability_proof": None,
+        }
+    )
+    clar_res = verify_thread_reply_verdict(
+        clarified, repo=repo, head_sha=head_sha, finding=finding
+    )
+    assert clar_res.verdict == "clarified"
+    assert clar_res.downgraded is False
+
+    # 5. Dunder enclosing symbol (__init__) cannot link across unrelated files.
+    dunder_finding = Finding(
+        finding_id="F2",
+        severity="blocker",
+        category="correctness",
+        path="src/dunder_a.py",
+        line_start=3,
+        line_end=3,
+        side="RIGHT",
+        title="Missing validation in A.__init__",
+        evidence="self.x = x unchecked",
+        why_it_matters="Bad state",
+        suggested_fix="Validate x",
+        verification_proof="src/dunder_a.py:3",
+    )
+    dunder_withdraw = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "withdrawn",
+            "reply_markdown": "Claimed guarded by `src/dunder_b.py:2`.",
+            "cited_path": "src/dunder_b.py",
+            "cited_line": 2,
+            "unreachability_proof": "Unrelated __init__ cited.",
+        }
+    )
+    dunder_res = verify_thread_reply_verdict(
+        dunder_withdraw, repo=repo, head_sha=head_sha, finding=dunder_finding
+    )
+    assert dunder_res.verdict == "maintained"
+    assert dunder_res.downgraded is True
+
+    # 6. Module-level finding below an already-ended function must not treat that function as enclosing.
+    _commit_files(
+        repo,
+        {
+            "src/module_far.py": (
+                "def foo(z):\n"
+                "    if z < 0:\n"
+                "        return 0\n"
+                "    return z\n"
+                + "\n" * 19
+                + "A = 1\n"
+                + "C = A + 1\n"
+            ),
+        },
+        "module_far",
+    )
+    head_sha_far = _git(repo, "rev-parse", "HEAD")
+    far_mod_finding = Finding(
+        finding_id="F5",
+        severity="blocker",
+        category="correctness",
+        path="src/module_far.py",
+        line_start=25,
+        line_end=25,
+        side="RIGHT",
+        title="Module-level C bug",
+        evidence="C = A + 1",
+        why_it_matters="Bad constant",
+        suggested_fix="Fix C",
+        verification_proof="src/module_far.py:25",
+    )
+    near_mod_res = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Guarded at `src/module_far.py:24`.",
+                "cited_path": "src/module_far.py",
+                "cited_line": 24,
+                "unreachability_proof": "A = 1 right above line 25.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_far,
+        finding=far_mod_finding,
+    )
+    assert near_mod_res.verdict == "withdrawn"
+    far_mod_res = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed inside ended `foo` at `src/module_far.py:2`.",
+                "cited_path": "src/module_far.py",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in ended foo().",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_far,
+        finding=far_mod_finding,
+    )
+    assert far_mod_res.verdict == "maintained"
+    assert far_mod_res.downgraded is True
+
+    # 7. Black-style wrapped signature keeps enclosing block intact without bleeding into neighbor().
+    wrapped_finding = Finding(
+        finding_id="F6",
+        severity="blocker",
+        category="correctness",
+        path="src/wrapped_sig.py",
+        line_start=10,
+        line_end=10,
+        side="RIGHT",
+        title="Wrapped signature finding",
+        evidence="x + y",
+        why_it_matters="Wrap test",
+        suggested_fix="Guard",
+        verification_proof="src/wrapped_sig.py:10",
+    )
+    wrapped_ok = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Guarded at `src/wrapped_sig.py:8`.",
+                "cited_path": "src/wrapped_sig.py",
+                "cited_line": 8,
+                "unreachability_proof": "Guard in wrapped() body.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha,
+        finding=wrapped_finding,
+    )
+    assert wrapped_ok.verdict == "withdrawn"
+    assert wrapped_ok.downgraded is False
+
+    wrapped_neighbor = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed guarded in neighbor at `src/wrapped_sig.py:2`.",
+                "cited_path": "src/wrapped_sig.py",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in unrelated neighbor() within 15 lines.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha,
+        finding=wrapped_finding,
+    )
+    assert wrapped_neighbor.verdict == "maintained"
+    assert wrapped_neighbor.downgraded is True
+
+    # 8. One-line def followed by top-level block stays module-level (+-15 lines, not expanded).
+    _commit_files(
+        repo,
+        {
+            "src/one_line_def.py": (
+                "def helper(x): return x\n"
+                "GAP = 0\n"
+                + "\n" * 16
+                + "if __name__ == '__main__':\n"
+                + "    res = helper(1)\n"
+            ),
+        },
+        "one_line_def",
+    )
+    head_sha_one_line = _git(repo, "rev-parse", "HEAD")
+    one_line_finding = Finding(
+        finding_id="F7",
+        severity="blocker",
+        category="correctness",
+        path="src/one_line_def.py",
+        line_start=20,
+        line_end=20,
+        side="RIGHT",
+        title="Top-level main block issue",
+        evidence="res = helper(1)",
+        why_it_matters="Bad main",
+        suggested_fix="Fix",
+        verification_proof="src/one_line_def.py:20",
+    )
+    one_line_far = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed guarded at `src/one_line_def.py:2`.",
+                "cited_path": "src/one_line_def.py",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in gap >15 lines away.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_one_line,
+        finding=one_line_finding,
+    )
+    assert one_line_far.verdict == "maintained"
+    assert one_line_far.downgraded is True
+
+    # 9. Typed TS/Allman signature with `{` on next line preserves enclosing block.
+    _commit_files(
+        repo,
+        {
+            "src/allman.ts": (
+                "function unrelated(v: number): number {\n"
+                "    return v + 1;\n"
+                "}\n"
+                "\n"
+                "function checkTyped(\n"
+                "    a: string\n"
+                "): Promise<void>\n"
+                "{\n"
+                "    if (!a) {\n"
+                "        return;\n"
+                "    }\n"
+                "    use(a);\n"
+                "}\n"
+            ),
+        },
+        "allman_ts",
+    )
+    head_sha_ts = _git(repo, "rev-parse", "HEAD")
+    ts_finding = Finding(
+        finding_id="F8",
+        severity="blocker",
+        category="correctness",
+        path="src/allman.ts",
+        line_start=12,
+        line_end=12,
+        side="RIGHT",
+        title="Unchecked use(a)",
+        evidence="use(a)",
+        why_it_matters="Allman TS test",
+        suggested_fix="Guard a",
+        verification_proof="src/allman.ts:12",
+    )
+    ts_ok = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Guarded inside `src/allman.ts:9`.",
+                "cited_path": "src/allman.ts",
+                "cited_line": 9,
+                "unreachability_proof": "Null guard at line 9 returns early.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_ts,
+        finding=ts_finding,
+    )
+    assert ts_ok.verdict == "withdrawn"
+    assert ts_ok.downgraded is False
+
+    ts_above = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed guarded in unrelated function at `src/allman.ts:2`.",
+                "cited_path": "src/allman.ts",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in previous unrelated function within 10 lines.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_ts,
+        finding=ts_finding,
+    )
+    assert ts_above.verdict == "maintained"
+    assert ts_above.downgraded is True
+
+    # 10. Ruby `def` without `:`/`{` and Rust `rustfmt` multi-line `where` clauses preserve spans.
+    _commit_files(
+        repo,
+        {
+            "src/sample.rb": (
+                "def prev_fn(y)\n"
+                "  y + 1\n"
+                "end\n"
+                "\n"
+                "def target_fn(x)\n"
+                "  return 0 if x <= 0\n"
+                "  x + 2\n"
+                "end\n"
+            ),
+            "src/sample.rs": (
+                "fn prev_rs() -> i32 { 1 }\n"
+                "\n"
+                "fn target_rs<T>(x: T) -> T\n"
+                "where\n"
+                "    T: Clone,\n"
+                "{\n"
+                "    x.clone()\n"
+                "}\n"
+            ),
+        },
+        "ruby_rust",
+    )
+    head_sha_rr = _git(repo, "rev-parse", "HEAD")
+    rb_finding = Finding(
+        finding_id="F9",
+        severity="blocker",
+        category="correctness",
+        path="src/sample.rb",
+        line_start=7,
+        line_end=7,
+        side="RIGHT",
+        title="Ruby target_fn check",
+        evidence="x + 2",
+        why_it_matters="Ruby span test",
+        suggested_fix="Guard",
+        verification_proof="src/sample.rb:7",
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Guarded inside `src/sample.rb:6`.",
+                    "cited_path": "src/sample.rb",
+                    "cited_line": 6,
+                    "unreachability_proof": "Line 6 returns early in target_fn.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rb_finding,
+        ).verdict
+        == "withdrawn"
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Claimed in prev_fn at `src/sample.rb:2`.",
+                    "cited_path": "src/sample.rb",
+                    "cited_line": 2,
+                    "unreachability_proof": "Line 2 is in prev_fn within 15 lines.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rb_finding,
+        ).verdict
+        == "maintained"
+    )
+
+    rs_finding = Finding(
+        finding_id="F10",
+        severity="blocker",
+        category="correctness",
+        path="src/sample.rs",
+        line_start=7,
+        line_end=7,
+        side="RIGHT",
+        title="Rust target_rs check",
+        evidence="x.clone()",
+        why_it_matters="Rust where span test",
+        suggested_fix="Guard",
+        verification_proof="src/sample.rs:7",
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Guarded in target_rs at `src/sample.rs:7`.",
+                    "cited_path": "src/sample.rs",
+                    "cited_line": 7,
+                    "unreachability_proof": "Line 7 inside Rust target_rs.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rs_finding,
+        ).verdict
+        == "withdrawn"
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Claimed in prev_rs at `src/sample.rs:1`.",
+                    "cited_path": "src/sample.rs",
+                    "cited_line": 1,
+                    "unreachability_proof": "Line 1 in unrelated prev_rs within 15 lines.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rs_finding,
+        ).verdict
+        == "maintained"
+    )
+
+    # 11. Ruby `{}` default args, TS `Promise<{...}>`, and Scala `def f(...): Int =` preserve spans.
+    _commit_files(
+        repo,
+        {
+            "src/default_hash.rb": (
+                "def prev_rb()\n"
+                "  0\n"
+                "end\n"
+                "\n"
+                "def initialize(attrs = {})\n"
+                "  return unless attrs\n"
+                "  use_attrs(attrs)\n"
+                "end\n"
+            ),
+            "src/promise_ret.ts": (
+                "function prevTs(): void {}\n"
+                "\n"
+                "function fetchItem(): Promise<{ a: number }>\n"
+                "{\n"
+                "  const ok = true;\n"
+                "  return Promise.resolve({ a: 1 });\n"
+                "}\n"
+            ),
+            "src/expr.scala": (
+                "def prevSc(): Int = 0\n"
+                "\n"
+                "def compute(x: Int): Int =\n"
+                "  if (x <= 0) 0\n"
+                "  else x + 1\n"
+            ),
+        },
+        "hdr_braces_and_scala",
+    )
+    head_sha_multi = _git(repo, "rev-parse", "HEAD")
+    for fpath, fline, good_line, bad_line in (
+        ("src/default_hash.rb", 7, 6, 2),
+        ("src/promise_ret.ts", 6, 5, 1),
+        ("src/expr.scala", 5, 4, 1),
+    ):
+        f_obj = Finding(
+            finding_id="FM",
+            severity="blocker",
+            category="correctness",
+            path=fpath,
+            line_start=fline,
+            line_end=fline,
+            side="RIGHT",
+            title=f"Bug in {fpath}",
+            evidence="expr",
+            why_it_matters="test",
+            suggested_fix="fix",
+            verification_proof=f"{fpath}:{fline}",
+        )
+        assert (
+            verify_thread_reply_verdict(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "verdict": "withdrawn",
+                        "reply_markdown": f"Guarded at `{fpath}:{good_line}`.",
+                        "cited_path": fpath,
+                        "cited_line": good_line,
+                        "unreachability_proof": "Guard in same function.",
+                    }
+                ),
+                repo=repo,
+                head_sha=head_sha_multi,
+                finding=f_obj,
+            ).verdict
+            == "withdrawn"
+        )
+        assert (
+            verify_thread_reply_verdict(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "verdict": "withdrawn",
+                        "reply_markdown": f"Claimed in prev fn at `{fpath}:{bad_line}`.",
+                        "cited_path": fpath,
+                        "cited_line": bad_line,
+                        "unreachability_proof": "Line in previous unrelated function.",
+                    }
+                ),
+                repo=repo,
+                head_sha=head_sha_multi,
+                finding=f_obj,
+            ).verdict
+            == "maintained"
+        )

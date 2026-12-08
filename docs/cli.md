@@ -41,7 +41,7 @@ anvil-review run ... \
   --stage-effort verifier_judge=high
 ```
 
-Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), and `verifier_judge`. See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
+Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), opt-in isolated `evidence_provenance`, `verifier_judge`, Stage 3.5 `verification_plan`, and (on `serve` PR review-thread replies) `thread_reply` (which falls back to `verifier_judge` when unset). See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
 
 ---
 
@@ -90,6 +90,9 @@ Run adversarial review and render Case File.
 | `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
 | `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
+| `--evidence-provenance` | `False` | Enable opt-in isolated `evidence_provenance` pass comparing `pr_body` against `diff_ctx` facts (blind stages still exclude `pr_body`). |
+| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds (`high_risk_files`, `total_changed_lines >= 400`, `active_files >= 10`, `subsystems >= 3` non-root directories, or `prefilter_blockers > 0`) when `verifier_judge` uses the default `--harness`. |
+| `--verification-plan` | `False` | Generate a blind Stage 3.5 post-`Approve` live/hardware verification plan when `blockers == 0`. |
 | `--strict-specialists` | `False` | Fail the review round if any Stage 2 specialist fails. |
 | `--host-dir HOST_DIR` | `None` | Work-order directory for `host`-delegated stages (default: `<out>/.host`; must be outside `--repo` and must not equal or enclose `--repo` or `--out`). |
 | `--trust {trusted,untrusted}` | `"trusted"` | Input trust classification (`untrusted` rejects `--harness host` with exit `2`). |
@@ -115,7 +118,7 @@ Dry-run GitHub webhook signature & routing. Always emits JSON output regardless 
 | `--payload PAYLOAD` | *(required)* | Path to JSON payload file. |
 | `--signature SIGNATURE` | `None` | Optional `X-Hub-Signature-256` value. |
 | `--secret-env SECRET_ENV` | `None` | Env var holding webhook secret. |
-| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
+| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger (also sets the trusted `<slug>[bot]` author for parent finding markers). |
 | `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
 | `--json` | `False` | Emit JSON output (accepted for CLI consistency; `webhook-check` always outputs JSON). |
 
@@ -136,13 +139,13 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--max-webhook-body-bytes BYTES` | `1048576` | Maximum allowed webhook request body size in bytes. |
 | `--max-workers MAX_WORKERS` | `2` | Maximum concurrent PR review jobs. |
 | `--harness HARNESS` | `"claude"` | Default CLI harness. |
-| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
+| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable; `serve` also supports `thread_reply=HARNESS`, falling back to `verifier_judge`). |
 | `--tier {auto,skip,light,standard,deep}` | `"auto"` | Default review depth tier. |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
-| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
-| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable; `serve` also supports `thread_reply=MODEL`, falling back to `verifier_judge`). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable; `serve` also supports `thread_reply=EFFORT`, falling back to `verifier_judge`). |
 | `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |
@@ -157,7 +160,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--allow-unsandboxed-reviews` | `False` | Allow running non-mock `serve` PR reviews without OpenShell isolation (all-`mock` configs are exempt; otherwise exits `2`). |
 | `--repos-dir REPOS_DIR` | `None` | Optional local bare/mirror repos root. |
 | `--repo-url-template TEMPLATE` | `None` | Optional git clone URL template (`{repo_full_name}`, `{owner}`, `{repo}`). |
-| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
+| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger (also sets the trusted `<slug>[bot]` author for parent finding markers). |
 | `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
 | `--app-id APP_ID` | `None` | Optional GitHub App ID. |
 | `--app-id-env APP_ID_ENV` | `"ANVIL_REVIEW_APP_ID"` | Env var holding GitHub App ID. |
@@ -167,6 +170,8 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--api-base-url URL` | `"https://api.github.com"` | GitHub REST API base URL. |
 | `--check-name CHECK_NAME` | `"Anvil Review"` | GitHub Check Run name. |
 | `--max-inline-comments N` | `5` | Maximum inline review comments per round. |
+| `--no-repo-activity` | `False` | Disable bounded Stage 0 repo activity / overlap surfacing in explorer prompts. |
+| `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds when using the default `--harness`. |
 | `--check-config` | `False` | Validate configuration (OpenShell enforcement, `host` harness rejection, model pinning, and GitHub App credentials) and exit without binding ports (`2` on invalid config). |
 | `--json` | `False` | Emit JSON output. |
 

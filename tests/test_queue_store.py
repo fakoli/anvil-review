@@ -625,3 +625,235 @@ def test_fail_interrupted_jobs_transitions_only_running_and_allows_redelivery(
         assert redelivery.job_id != r1.job_id
         assert redelivery.status == "queued"
         assert sup_redeliv == []
+
+
+def test_repo_index_tables_initialized_and_migrated_on_legacy_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v22.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE webhook_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                event_name TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            );
+            CREATE TABLE review_jobs (
+                job_id TEXT PRIMARY KEY,
+                repo_full_name TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL,
+                base_ref TEXT NOT NULL,
+                action_reason TEXT NOT NULL,
+                requester TEXT,
+                is_fork INTEGER NOT NULL DEFAULT 0,
+                tier_override TEXT,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                debounce_until REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                error TEXT,
+                check_run_id INTEGER,
+                cleanup_pending INTEGER NOT NULL DEFAULT 0,
+                cleanup_attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE pr_state (
+                repo_full_name TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                case_id TEXT NOT NULL,
+                living_comment_id INTEGER,
+                last_head_sha TEXT,
+                PRIMARY KEY (repo_full_name, pr_number)
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with QueueStore(db_path) as store:
+        tables = {
+            row[0]
+            for row in store._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table';"
+            ).fetchall()
+        }
+        assert {"pr_index", "pr_files", "issue_index", "issue_fts"}.issubset(tables)
+        # Verify FTS5 virtual table is operational after migration
+        with store._write_tx() as tx:
+            tx.execute(
+                "INSERT INTO issue_fts (repo_full_name, kind, item_number, title, summary) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("org/repo", "issue", 1, "Auth token check", "Migrated FTS5 works"),
+            )
+        hits = store._conn.execute(
+            'SELECT item_number FROM issue_fts WHERE issue_fts MATCH \'"Migrated"\''
+        ).fetchall()
+        assert [int(r[0]) for r in hits] == [1]
+
+
+def test_queue_store_degrades_gracefully_without_fts5(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anvil_review import queue_store as qs_mod
+    from anvil_review.repo_index import RepoIndex
+
+    monkeypatch.setattr(
+        qs_mod,
+        "_ISSUE_FTS_SCHEMA_STATEMENT",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING nonexistent_fts5_module(title)",
+    )
+    db_path = tmp_path / "no-fts5.db"
+    with QueueStore(db_path) as store:
+        assert store.fts_available is False
+        idx = RepoIndex(store)
+        idx.upsert_pr("org/repo", 7, state="open", title="No FTS", head_sha="abc123", files=["a.py"])
+        assert len(idx.find_overlapping_open_prs("org/repo", ["a.py"], exclude_pr_number=8)) == 1
+        idx.upsert_issue(
+            "org/repo",
+            12,
+            kind="issue",
+            state="open",
+            title="Issue works without FTS5",
+            summary="No crash",
+        )
+        assert idx.search_related_items("org/repo", ["Issue"]) == []
+
+
+def test_queue_store_reply_dedup_cap_and_delivery_release(tmp_path: Path) -> None:
+    from anvil_review.queue_store import (
+        DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR,
+        REPLY_FINDING_REASON,
+        ReplyConcurrencyLimitError,
+        is_reply_finding_reason,
+    )
+
+    assert is_reply_finding_reason(REPLY_FINDING_REASON) is True
+    assert is_reply_finding_reason("reply_finding") is True
+    assert is_reply_finding_reason("pull_request.opened") is False
+
+    with QueueStore(tmp_path / "reply-cap.sqlite3") as store:
+        assert store.record_delivery_if_new("deliv-1", "pull_request_review_comment") is True
+        assert store.record_delivery_if_new("deliv-1", "pull_request_review_comment") is False
+        store.release_delivery("deliv-1")
+        assert store.record_delivery_if_new("deliv-1", "pull_request_review_comment") is True
+
+        pr_job, _ = store.enqueue_job(
+            "org/repo", 9, "sha1", action_reason="pull_request.opened"
+        )
+        jobs = []
+        for idx in range(DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR):
+            cid = 100 + idx
+            j, sup = store.enqueue_job(
+                "org/repo",
+                9,
+                "sha1",
+                action_reason=REPLY_FINDING_REASON,
+                payload={"comment": {"id": cid}},
+                allow_rerun=True,
+                allow_concurrent=True,
+            )
+            assert sup == []
+            jobs.append(j)
+
+        # Deduplicates queued/running/completed reply job with the same comment_id.
+        dup_q, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 100}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert dup_q.job_id == jobs[0].job_id
+
+        # Non-reply PR review job stays active without being superseded by concurrent replies.
+        assert store.get_job(pr_job.job_id).status == "queued"
+
+        with pytest.raises(ReplyConcurrencyLimitError):
+            store.enqueue_job(
+                "org/repo",
+                9,
+                "sha1",
+                action_reason=REPLY_FINDING_REASON,
+                payload={"comment": {"id": 999}},
+                allow_rerun=True,
+                allow_concurrent=True,
+            )
+
+        # Completing one reply frees a slot, while keeping dedup for that completed comment_id.
+        claimed_pr = store.claim_next_ready_job()
+        assert claimed_pr is not None and claimed_pr.job_id == pr_job.job_id
+        claimed = store.claim_next_ready_job()
+        assert claimed is not None and claimed.job_id == jobs[0].job_id
+        assert store.complete_job(jobs[0].job_id, status="completed") is True
+
+        dup_done, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 100}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert dup_done.job_id == jobs[0].job_id
+
+        freed, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 999}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert freed.job_id != jobs[0].job_id
+
+        # A failed reply job does NOT block retrying that comment_id.
+        claimed_fail = store.claim_next_ready_job()
+        assert claimed_fail is not None and claimed_fail.job_id == jobs[1].job_id
+        assert store.complete_job(jobs[1].job_id, status="failed", error="boom") is True
+        retried, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 101}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert retried.job_id != jobs[1].job_id
+
+        # A test-plan request carried across superseding synchronize/mention jobs.
+        tp_job, _ = store.enqueue_job(
+            "org/repo",
+            22,
+            "sha-tp-1",
+            action_reason="issue_comment.test_plan",
+            allow_rerun=True,
+        )
+        assert tp_job.verification_plan_requested is True
+
+        sync_job, superseded_tp = store.enqueue_job(
+            "org/repo",
+            22,
+            "sha-tp-2",
+            action_reason="pull_request.synchronize",
+            allow_rerun=False,
+        )
+        assert tp_job.job_id in superseded_tp
+        assert sync_job.verification_plan_requested is True
+
+        mention_job, superseded_sync = store.enqueue_job(
+            "org/repo",
+            22,
+            "sha-tp-2",
+            action_reason="issue_comment.mention",
+            allow_rerun=True,
+        )
+        assert sync_job.job_id in superseded_sync
+        assert mention_job.verification_plan_requested is True

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from typing import Any
@@ -35,6 +35,17 @@ VALID_RECOMMENDATIONS: tuple[str, ...] = ("Approve", "Changes Requested", "Comme
 VALID_STATUSES: tuple[str, ...] = ("new", "persisting", "resolved", "suppressed")
 INLINE_ELIGIBLE_SEVERITIES: frozenset[str] = frozenset({"blocker", "should_fix"})
 DEFAULT_MAX_INLINE_COMMENTS = 5
+
+PROVENANCE_STAGE_NAME = "evidence_provenance"
+PROVENANCE_CATEGORIES: frozenset[str] = frozenset({"governance", "evidence"})
+PROVENANCE_SEVERITIES: tuple[str, ...] = ("blocker", "should_fix", "nit")
+_PROVENANCE_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "summary_markdown",
+        "findings",
+    }
+)
 
 _TOP_LEVEL_REQUIRED_KEYS: frozenset[str] = frozenset(
     {
@@ -76,6 +87,9 @@ _FINDING_REQUIRED_KEYS: frozenset[str] = frozenset(
         "verification_proof",
         "source_stages",
     }
+)
+_PROVENANCE_FINDING_REQUIRED_KEYS: frozenset[str] = (
+    _FINDING_REQUIRED_KEYS - {"source_stages"}
 )
 
 _MAX_JUDGE_OUTPUT_CHARS = 2_000_000
@@ -580,13 +594,16 @@ def _make_dropped_from_finding(
 def _candidate_verdict_rank(
     candidate: dict[str, Any],
     source_priority: int,
+    *,
+    required_keys: frozenset[str] = _TOP_LEVEL_REQUIRED_KEYS,
+    signal_keys: tuple[str, ...] = ("findings", "recommendation", "schema_version"),
 ) -> tuple[int, int]:
     keys = set(candidate.keys())
-    if _TOP_LEVEL_REQUIRED_KEYS <= keys and candidate.get("schema_version") == SCHEMA_VERSION:
+    if required_keys <= keys and candidate.get("schema_version") == SCHEMA_VERSION:
         tier = 0
-    elif _TOP_LEVEL_REQUIRED_KEYS <= keys:
+    elif required_keys <= keys:
         tier = 1
-    elif any(key in keys for key in ("findings", "recommendation", "schema_version")):
+    elif any(key in keys for key in signal_keys):
         tier = 2
     else:
         tier = 3
@@ -600,12 +617,18 @@ def _has_closing_fence(text: str, pos: int) -> bool:
     return text.startswith("```", pos)
 
 
-def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
+def _extract_json_payload(
+    raw_output: str,
+    *,
+    required_keys: frozenset[str] = _TOP_LEVEL_REQUIRED_KEYS,
+    signal_keys: tuple[str, ...] = ("findings", "recommendation", "schema_version"),
+    error_label: str = "Judge",
+) -> tuple[dict[str, Any], str]:
     if not isinstance(raw_output, str) or not raw_output.strip():
-        raise JudgeParseError("Judge output is empty")
+        raise JudgeParseError(f"{error_label} output is empty")
     if len(raw_output) > _MAX_JUDGE_OUTPUT_CHARS:
         raise JudgeParseError(
-            f"Judge output exceeds maximum size ({len(raw_output)} > {_MAX_JUDGE_OUTPUT_CHARS})"
+            f"{error_label} output exceeds maximum size ({len(raw_output)} > {_MAX_JUDGE_OUTPUT_CHARS})"
         )
 
     stripped = raw_output.strip()
@@ -617,7 +640,7 @@ def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
         if isinstance(direct, dict):
             return direct, "json"
         raise JudgeParseError(
-            f"Judge JSON root must be an object, got {type(direct).__name__}"
+            f"{error_label} JSON root must be an object, got {type(direct).__name__}"
         )
 
     decoder = json.JSONDecoder()
@@ -643,7 +666,12 @@ def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
             decode_failures += 1
             continue
         if isinstance(parsed, dict) and _has_closing_fence(raw_output, end_idx):
-            rank = _candidate_verdict_rank(parsed, priority)
+            rank = _candidate_verdict_rank(
+                parsed,
+                priority,
+                required_keys=required_keys,
+                signal_keys=signal_keys,
+            )
             candidates.append((rank, order, parsed, "fenced_json"))
             order += 1
 
@@ -672,7 +700,12 @@ def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
             idx = brace_idx + 1
             continue
         if isinstance(parsed, dict):
-            rank = _candidate_verdict_rank(parsed, 3)
+            rank = _candidate_verdict_rank(
+                parsed,
+                3,
+                required_keys=required_keys,
+                signal_keys=signal_keys,
+            )
             candidates.append((rank, order, parsed, "extracted_json"))
             order += 1
         idx = max(end_idx, brace_idx + 1)
@@ -682,18 +715,30 @@ def _extract_json_payload(raw_output: str) -> tuple[dict[str, Any], str]:
         if best[0][0] <= 2 or len(candidates) == 1:
             return best[2], best[3]
 
-    raise JudgeParseError(f"Could not parse Judge JSON verdict: {direct_err}")
+    raise JudgeParseError(f"Could not parse {error_label} JSON output: {direct_err}")
 
 
-def _validate_candidate_finding(raw: Any) -> tuple[Finding | None, DroppedFinding | None]:
+def _validate_candidate_finding(
+    raw: Any,
+    *,
+    provenance_mode: bool = False,
+) -> tuple[Finding | None, DroppedFinding | None]:
+    def _drop(reason: str) -> DroppedFinding:
+        dropped = _make_dropped_from_raw(raw, reason=reason)
+        if provenance_mode:
+            dropped.source_stage = PROVENANCE_STAGE_NAME
+            dropped.source_stages = [PROVENANCE_STAGE_NAME]
+        return dropped
+
     if not isinstance(raw, Mapping):
-        return None, _make_dropped_from_raw(raw, reason="invalid_schema_fields")
+        return None, _drop("invalid_schema_fields")
 
-    missing = sorted(_FINDING_REQUIRED_KEYS - set(raw.keys()))
+    required_keys = (
+        _PROVENANCE_FINDING_REQUIRED_KEYS if provenance_mode else _FINDING_REQUIRED_KEYS
+    )
+    missing = sorted(required_keys - set(raw.keys()))
     if missing:
-        return None, _make_dropped_from_raw(
-            raw, reason=f"invalid_schema_fields: missing {', '.join(missing)}"
-        )
+        return None, _drop(f"invalid_schema_fields: missing {', '.join(missing)}")
 
     str_fields = (
         "finding_id",
@@ -707,47 +752,51 @@ def _validate_candidate_finding(raw: Any) -> tuple[Finding | None, DroppedFindin
         "suggested_fix",
         "verification_proof",
     )
-    non_empty_str_fields = ("finding_id", "category", "path", "title")
+    non_empty_str_fields = (
+        ("finding_id", "path", "title")
+        if provenance_mode
+        else ("finding_id", "category", "path", "title")
+    )
     for field_name in str_fields:
         val = raw.get(field_name)
         if not isinstance(val, str):
-            return None, _make_dropped_from_raw(
-                raw, reason=f"invalid_schema_fields: {field_name} must be a string"
-            )
+            return None, _drop(f"invalid_schema_fields: {field_name} must be a string")
         if field_name in non_empty_str_fields and not val.strip():
-            return None, _make_dropped_from_raw(
-                raw, reason=f"invalid_schema_fields: {field_name} must be non-empty"
-            )
+            return None, _drop(f"invalid_schema_fields: {field_name} must be non-empty")
 
     severity = raw["severity"]
-    if severity not in VALID_SEVERITIES:
-        return None, _make_dropped_from_raw(raw, reason="invalid_severity")
+    allowed_sevs = PROVENANCE_SEVERITIES if provenance_mode else VALID_SEVERITIES
+    if severity not in allowed_sevs:
+        return None, _drop("invalid_severity")
 
     side = raw["side"]
     if side not in VALID_SIDES:
-        return None, _make_dropped_from_raw(raw, reason="invalid_side")
+        return None, _drop("invalid_side")
 
     line_start = raw["line_start"]
     line_end = raw["line_end"]
     if not _is_strict_int(line_start) or not _is_strict_int(line_end):
-        return None, _make_dropped_from_raw(
-            raw, reason="invalid_schema_fields: line_start/line_end must be integers"
-        )
+        return None, _drop("invalid_schema_fields: line_start/line_end must be integers")
     if line_start < 1 or line_end < 1 or line_start > line_end:
-        return None, _make_dropped_from_raw(raw, reason="invalid_line_range")
+        return None, _drop("invalid_line_range")
 
-    source_stages = raw["source_stages"]
-    if not isinstance(source_stages, list) or not all(
-        isinstance(item, str) for item in source_stages
-    ):
-        return None, _make_dropped_from_raw(
-            raw, reason="invalid_schema_fields: source_stages must be a list of strings"
-        )
+    if provenance_mode:
+        raw_cat = raw["category"].strip().lower()
+        category = raw_cat if raw_cat in PROVENANCE_CATEGORIES else "evidence"
+        norm_stages = [PROVENANCE_STAGE_NAME]
+    else:
+        category = raw["category"].strip()
+        source_stages = raw["source_stages"]
+        if not isinstance(source_stages, list) or not all(
+            isinstance(item, str) for item in source_stages
+        ):
+            return None, _drop("invalid_schema_fields: source_stages must be a list of strings")
+        norm_stages = list(source_stages)
 
     finding = Finding(
         finding_id=raw["finding_id"].strip(),
         severity=severity,
-        category=raw["category"].strip(),
+        category=category,
         path=raw["path"],
         line_start=line_start,
         line_end=line_end,
@@ -757,7 +806,7 @@ def _validate_candidate_finding(raw: Any) -> tuple[Finding | None, DroppedFindin
         why_it_matters=raw["why_it_matters"],
         suggested_fix=raw["suggested_fix"],
         verification_proof=raw["verification_proof"],
-        source_stages=list(source_stages),
+        source_stages=norm_stages,
         schema_version=SCHEMA_VERSION,
         contract_ref=_normalize_raw_contract_ref(raw.get("contract_ref")),
     )
@@ -1520,22 +1569,30 @@ def _ranges_overlap(a: Finding, b: Finding) -> bool:
     return a.line_start <= b.line_end and b.line_start <= a.line_end
 
 
-def _are_duplicates(a: Finding, b: Finding) -> bool:
+def _are_duplicates(
+    a: Finding,
+    b: Finding,
+    *,
+    match_category_overlap: bool = True,
+) -> bool:
     if a.path != b.path or a.side != b.side:
         return False
     if a.fingerprint == b.fingerprint:
         return True
     if not _ranges_overlap(a, b):
         return False
-    norm_cat_a = _WS_RE.sub(" ", a.category.strip().lower())
-    norm_cat_b = _WS_RE.sub(" ", b.category.strip().lower())
-    if norm_cat_a == norm_cat_b:
-        return True
+    if match_category_overlap:
+        norm_cat_a = _WS_RE.sub(" ", a.category.strip().lower())
+        norm_cat_b = _WS_RE.sub(" ", b.category.strip().lower())
+        if norm_cat_a == norm_cat_b:
+            return True
     return _normalize_anchor_text(a.title) == _normalize_anchor_text(b.title)
 
 
 def _deduplicate_findings(
     findings: list[Finding],
+    *,
+    match_category_overlap: bool = True,
 ) -> tuple[list[Finding], list[DroppedFinding]]:
     if len(findings) <= 1:
         return list(findings), []
@@ -1556,7 +1613,11 @@ def _deduplicate_findings(
         for orig_idx, candidate in bucket:
             matched_winner: Finding | None = None
             for _, existing in bucket_kept:
-                if _are_duplicates(existing, candidate):
+                if _are_duplicates(
+                    existing,
+                    candidate,
+                    match_category_overlap=match_category_overlap,
+                ):
                     matched_winner = existing
                     break
             if matched_winner is None:
@@ -1913,28 +1974,17 @@ def verify_judge_verdict(
         active_findings, max_inline_comments=max_inline
     )
 
-    blockers = sum(1 for f in active_findings if f.severity == "blocker")
-    should_fix = sum(1 for f in active_findings if f.severity == "should_fix")
-    subtract = sum(1 for f in active_findings if f.severity == "subtract")
-    nits = sum(1 for f in active_findings if f.severity == "nit")
     dropped_judge_count = len(parsed_verdict.dropped_findings)
-
-    counts = {
-        "blockers": blockers,
-        "should_fix": should_fix,
-        "subtract": subtract,
-        "nits": nits,
-        "verified": len(active_findings),
-        "new": sum(1 for f in active_findings if f.status == "new"),
-        "persisting": sum(1 for f in active_findings if f.status == "persisting"),
-        "suppressed": len(suppressed_findings),
-        "resolved": len(resolved_findings),
-        "dropped_deterministic": len(dropped_deterministic),
-        "dropped_judge": dropped_judge_count,
-        "dropped": len(dropped_deterministic) + dropped_judge_count,
-        "inline_eligible": sum(1 for f in active_findings if f.inline_eligible),
-        "inline_selected": len(inline_findings),
-    }
+    counts = _compute_report_counts(
+        verified_findings=active_findings,
+        suppressed_findings=suppressed_findings,
+        resolved_findings=resolved_findings,
+        dropped_deterministic=dropped_deterministic,
+        dropped_judge_count=dropped_judge_count,
+        inline_findings=inline_findings,
+    )
+    blockers = counts["blockers"]
+    should_fix = counts["should_fix"]
 
     recommendation = parsed_verdict.recommendation
     if blockers > 0 and recommendation != "Changes Requested":
@@ -1977,6 +2027,349 @@ def verify_judge_verdict(
         notes=notes,
         parse_mode=parsed_verdict.parse_mode,
     )
+
+
+@dataclass(slots=True)
+class ProvenanceVerdict:
+    """Parsed output from the isolated ``evidence_provenance`` Stage 2 pass."""
+
+    schema_version: str = SCHEMA_VERSION
+    summary_markdown: str = ""
+    findings: list[Finding] = field(default_factory=list)
+    dropped_deterministic: list[DroppedFinding] = field(default_factory=list)
+    parse_mode: str = "json"
+    parse_errors: list[str] = field(default_factory=list)
+
+
+def _compute_report_counts(
+    *,
+    verified_findings: Sequence[Finding],
+    suppressed_findings: Sequence[Finding],
+    resolved_findings: Sequence[Finding],
+    dropped_deterministic: Sequence[DroppedFinding],
+    dropped_judge_count: int,
+    inline_findings: Sequence[Finding],
+) -> dict[str, int]:
+    """Build the standardized 14-key verification counts summary dictionary."""
+    return {
+        "blockers": sum(1 for f in verified_findings if f.severity == "blocker"),
+        "should_fix": sum(1 for f in verified_findings if f.severity == "should_fix"),
+        "subtract": sum(1 for f in verified_findings if f.severity == "subtract"),
+        "nits": sum(1 for f in verified_findings if f.severity == "nit"),
+        "verified": len(verified_findings),
+        "new": sum(1 for f in verified_findings if f.status == "new"),
+        "persisting": sum(1 for f in verified_findings if f.status == "persisting"),
+        "suppressed": len(suppressed_findings),
+        "resolved": len(resolved_findings),
+        "dropped_deterministic": len(dropped_deterministic),
+        "dropped_judge": dropped_judge_count,
+        "dropped": len(dropped_deterministic) + dropped_judge_count,
+        "inline_eligible": sum(1 for f in verified_findings if f.inline_eligible),
+        "inline_selected": len(inline_findings),
+    }
+
+
+@dataclass(slots=True)
+class VerifiedProvenance:
+    """Deterministically grounded provenance findings ready for non-waiving append."""
+
+    summary_markdown: str = ""
+    active_findings: list[Finding] = field(default_factory=list)
+    suppressed_findings: list[Finding] = field(default_factory=list)
+    resolved_findings: list[Finding] = field(default_factory=list)
+    dropped_deterministic: list[DroppedFinding] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def parse_evidence_provenance_output(raw_output: str) -> ProvenanceVerdict:
+    """Parse raw ``evidence_provenance`` output into a typed ``ProvenanceVerdict``."""
+    payload, parse_mode = _extract_json_payload(
+        raw_output,
+        required_keys=_PROVENANCE_TOP_LEVEL_KEYS,
+        signal_keys=("findings", "summary_markdown", "schema_version"),
+        error_label="Evidence Provenance",
+    )
+
+    missing_top = sorted(_PROVENANCE_TOP_LEVEL_KEYS - set(payload.keys()))
+    if missing_top:
+        raise JudgeParseError(
+            f"Evidence Provenance payload missing required keys: {', '.join(missing_top)}"
+        )
+
+    schema_version = payload.get("schema_version")
+    if schema_version != SCHEMA_VERSION:
+        raise JudgeParseError(
+            f"Unsupported Evidence Provenance schema_version: {schema_version!r}"
+        )
+
+    summary_markdown = payload.get("summary_markdown")
+    if not isinstance(summary_markdown, str):
+        raise JudgeParseError("Evidence Provenance summary_markdown must be a string")
+
+    raw_findings = payload.get("findings")
+    if not isinstance(raw_findings, list):
+        raise JudgeParseError("Evidence Provenance findings must be a list")
+
+    parse_errors: list[str] = []
+    extra_keys = sorted(set(payload.keys()) - _PROVENANCE_TOP_LEVEL_KEYS)
+    if extra_keys:
+        parse_errors.append(
+            f"Ignored unexpected top-level Evidence Provenance keys: {', '.join(extra_keys)}"
+        )
+
+    findings: list[Finding] = []
+    dropped_deterministic: list[DroppedFinding] = []
+    for idx, item in enumerate(raw_findings):
+        finding, dropped = _validate_candidate_finding(item, provenance_mode=True)
+        if finding is not None:
+            findings.append(finding)
+        elif dropped is not None:
+            dropped_deterministic.append(dropped)
+            parse_errors.append(
+                f"evidence_provenance findings[{idx}] demoted: {dropped.reason}"
+            )
+
+    return ProvenanceVerdict(
+        schema_version=schema_version,
+        summary_markdown=summary_markdown,
+        findings=findings,
+        dropped_deterministic=dropped_deterministic,
+        parse_mode=parse_mode,
+        parse_errors=parse_errors,
+    )
+
+
+def verify_provenance_findings(
+    provenance: ProvenanceVerdict | str,
+    *,
+    repo: str | Path,
+    diff_ctx: DiffContext,
+    repo_policy: RepoPolicy | None = None,
+    prior_findings: Sequence[Finding | Mapping[str, Any]] | None = None,
+) -> VerifiedProvenance:
+    """Deterministically ground ``evidence_provenance`` claims against the repo."""
+    parsed = (
+        parse_evidence_provenance_output(provenance)
+        if isinstance(provenance, str)
+        else provenance
+    )
+
+    repo_path = Path(repo).resolve()
+    head_rev = _validate_git_ref(diff_ctx.head_sha, allow_worktree=True)
+    left_source = diff_ctx.merge_base_sha or diff_ctx.base_sha
+    left_rev = _validate_git_ref(left_source, allow_worktree=False)
+    base_rev = _validate_git_ref(diff_ctx.base_sha, allow_worktree=False)
+
+    by_path, by_old_path = _build_file_diff_indexes(diff_ctx.file_diffs)
+    blob_cache: dict[tuple[str, str], _BlobInfo] = {}
+    contract_cache: dict[str, tuple[bool, str]] = {}
+
+    dropped_deterministic: list[DroppedFinding] = []
+    for d in parsed.dropped_deterministic:
+        copied = DroppedFinding.from_dict(d.to_dict())
+        copied.source_stage = PROVENANCE_STAGE_NAME
+        copied.source_stages = [PROVENANCE_STAGE_NAME]
+        if not copied.fingerprint:
+            copied.fingerprint = compute_dropped_fingerprint(copied)
+        dropped_deterministic.append(copied)
+    notes: list[str] = list(parsed.parse_errors)
+
+    valid_findings: list[Finding] = []
+    for raw_finding in parsed.findings:
+        finding = _copy_finding(raw_finding)
+        norm_cat = finding.category.strip().lower()
+        finding.category = norm_cat if norm_cat in PROVENANCE_CATEGORIES else "evidence"
+        finding.source_stages = [PROVENANCE_STAGE_NAME]
+
+        norm_path, inline_eligible, drop_reason = _check_claim_repo_grounding(
+            path=finding.path,
+            side=finding.side,
+            line_start=finding.line_start,
+            line_end=finding.line_end,
+            severity=finding.severity,
+            repo_path=repo_path,
+            head_rev=head_rev,
+            left_rev=left_rev,
+            by_path=by_path,
+            by_old_path=by_old_path,
+            blob_cache=blob_cache,
+        )
+        if norm_path is not None:
+            finding.path = norm_path
+        if drop_reason is not None:
+            dropped_deterministic.append(
+                _make_dropped_from_finding(finding, reason=drop_reason)
+            )
+            continue
+
+        _verify_finding_contract_ref(
+            finding,
+            repo_path=repo_path,
+            base_rev=base_rev,
+            contract_cache=contract_cache,
+            notes=notes,
+        )
+        finding.inline_eligible = inline_eligible
+        finding.fingerprint = compute_finding_fingerprint(finding)
+        valid_findings.append(finding)
+
+    deduped_findings, duplicate_drops = _deduplicate_findings(
+        valid_findings,
+        match_category_overlap=False,
+    )
+    dropped_deterministic.extend(duplicate_drops)
+
+    suppressions = repo_policy.suppressions if repo_policy is not None else []
+    active_findings, suppressed_findings = _apply_suppressions(
+        deduped_findings, suppressions
+    )
+
+    prior_active_items: list[Finding] = []
+    prior_active_fps: set[str] = set()
+    for item in prior_findings or ():
+        pf = _coerce_finding(item)
+        if pf is not None and pf.status in {"new", "persisting"}:
+            prior_active_items.append(pf)
+            if pf.fingerprint:
+                prior_active_fps.add(pf.fingerprint)
+
+    for finding in active_findings:
+        finding.status = "persisting" if finding.fingerprint in prior_active_fps else "new"
+
+    current_or_suppressed_fps = {
+        f.fingerprint for f in active_findings if f.fingerprint
+    } | {f.fingerprint for f in suppressed_findings if f.fingerprint}
+    resolved_findings: list[Finding] = []
+    seen_resolved_fps: set[str] = set()
+    for pf in prior_active_items:
+        if pf.fingerprint in current_or_suppressed_fps or pf.fingerprint in seen_resolved_fps:
+            continue
+        if pf.fingerprint:
+            seen_resolved_fps.add(pf.fingerprint)
+        resolved = _copy_finding(pf)
+        resolved.status = "resolved"
+        resolved.inline_selected = False
+        resolved_findings.append(resolved)
+
+    return VerifiedProvenance(
+        summary_markdown=parsed.summary_markdown,
+        active_findings=active_findings,
+        suppressed_findings=suppressed_findings,
+        resolved_findings=resolved_findings,
+        dropped_deterministic=dropped_deterministic,
+        notes=notes,
+    )
+
+
+def append_verified_provenance(
+    report: VerificationReport,
+    provenance: VerifiedProvenance,
+    *,
+    repo_policy: RepoPolicy | None = None,
+) -> VerificationReport:
+    """Append verified provenance findings onto a Stage 4 report with non-waiving guarantees.
+
+    Never deletes, downgrades, suppresses, or resolves any existing Stage 4 code
+    finding, and never softens ``Changes Requested`` to ``Approve`` or ``Comment``.
+    """
+    existing_fps = {f.fingerprint for f in report.verified_findings if f.fingerprint}
+    existing_suppressed_fps = {
+        f.fingerprint for f in report.suppressed_findings if f.fingerprint
+    }
+
+    added_active: list[Finding] = []
+    for finding in provenance.active_findings:
+        copied = _copy_finding(finding)
+        if copied.fingerprint and copied.fingerprint in existing_fps:
+            report.dropped_deterministic.append(
+                _make_dropped_from_finding(copied, reason="duplicate")
+            )
+            continue
+        if copied.fingerprint:
+            existing_fps.add(copied.fingerprint)
+        copied.inline_selected = False
+        added_active.append(copied)
+
+    for sup in provenance.suppressed_findings:
+        copied_sup = _copy_finding(sup)
+        copied_sup.status = "suppressed"
+        copied_sup.inline_selected = False
+        if copied_sup.fingerprint and copied_sup.fingerprint in existing_suppressed_fps:
+            continue
+        if copied_sup.fingerprint:
+            existing_suppressed_fps.add(copied_sup.fingerprint)
+        report.suppressed_findings.append(copied_sup)
+
+    existing_resolved_fps = {
+        f.fingerprint for f in report.resolved_findings if f.fingerprint
+    }
+    for res in provenance.resolved_findings:
+        copied_res = _copy_finding(res)
+        copied_res.status = "resolved"
+        copied_res.inline_selected = False
+        if copied_res.fingerprint and copied_res.fingerprint in existing_resolved_fps:
+            continue
+        if copied_res.fingerprint:
+            existing_resolved_fps.add(copied_res.fingerprint)
+        report.resolved_findings.append(copied_res)
+
+    report.dropped_deterministic.extend(
+        DroppedFinding.from_dict(d.to_dict()) for d in provenance.dropped_deterministic
+    )
+    report.notes.extend(provenance.notes)
+
+    max_inline = (
+        repo_policy.max_inline_comments
+        if repo_policy is not None
+        else DEFAULT_MAX_INLINE_COMMENTS
+    )
+    remaining_slots = max(0, max_inline - len(report.inline_findings))
+    if remaining_slots > 0 and added_active:
+        inline_candidates = [
+            f
+            for f in added_active
+            if f.inline_eligible and f.severity in INLINE_ELIGIBLE_SEVERITIES
+        ]
+        inline_candidates.sort(
+            key=lambda f: (
+                -SEVERITY_RANK[f.severity],
+                f.path,
+                f.line_start,
+                f.line_end,
+                f.finding_id,
+            )
+        )
+        for cand in inline_candidates[:remaining_slots]:
+            cand.inline_selected = True
+            report.inline_findings.append(cand)
+
+    report.verified_findings.extend(added_active)
+
+    report.counts = _compute_report_counts(
+        verified_findings=report.verified_findings,
+        suppressed_findings=report.suppressed_findings,
+        resolved_findings=report.resolved_findings,
+        dropped_deterministic=report.dropped_deterministic,
+        dropped_judge_count=report.dropped_judge_count,
+        inline_findings=report.inline_findings,
+    )
+
+    prov_blockers = sum(1 for f in added_active if f.severity == "blocker")
+    prov_should_fix = sum(1 for f in added_active if f.severity == "should_fix")
+    if prov_blockers > 0 and report.recommendation != "Changes Requested":
+        report.notes.append(
+            f"Recommendation adjusted from {report.recommendation!r} to 'Changes Requested' "
+            f"because {prov_blockers} verified provenance blocker(s) were found."
+        )
+        report.recommendation = "Changes Requested"
+    elif report.recommendation == "Approve" and prov_should_fix > 0:
+        report.notes.append(
+            f"Recommendation adjusted from 'Approve' to 'Comment' because "
+            f"{prov_should_fix} verified provenance should_fix finding(s) were found."
+        )
+        report.recommendation = "Comment"
+
+    return report
 
 
 def _sanitize_inline_text(value: str) -> str:
@@ -2536,3 +2929,594 @@ def format_prefilter_summary_markdown(
         lines.extend(pruned_items)
 
     return "\n".join(lines) + "\n"
+
+
+VALID_THREAD_REPLY_VERDICTS: tuple[str, ...] = ("maintained", "withdrawn", "clarified")
+_THREAD_REPLY_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "verdict",
+        "reply_markdown",
+        "cited_path",
+        "cited_line",
+        "unreachability_proof",
+    }
+)
+_ANTI_SYCOPHANCY_NOTE = "anti_sycophancy_downgrade: withdrawal lacked verified file:line at head_sha"
+_DEF_SYMBOL_RE = re.compile(
+    r"\b(?:async\s+def|def|class|function|func|fn)\s+([A-Za-z_][A-Za-z0-9_]{2,})\b"
+)
+_WHERE_CLAUSE_RE = re.compile(r"\bwhere\b")
+_DECL_OR_CTRL_START_RE = re.compile(
+    r"(?:async\s+def|def|class|function|func|fn|if|for|while)\b"
+)
+_CALL_SYMBOL_RE = re.compile(r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]{2,})\s*\(")
+_GENERIC_CALL_NAMES = frozenset(
+    {
+        "abs",
+        "add",
+        "all",
+        "any",
+        "append",
+        "bool",
+        "build",
+        "call",
+        "close",
+        "create",
+        "decode",
+        "delete",
+        "dict",
+        "dump",
+        "dumps",
+        "elif",
+        "encode",
+        "enumerate",
+        "extend",
+        "fetch",
+        "filter",
+        "float",
+        "for",
+        "format",
+        "get",
+        "getattr",
+        "handle",
+        "hasattr",
+        "if",
+        "init",
+        "int",
+        "isinstance",
+        "issubclass",
+        "items",
+        "join",
+        "keys",
+        "len",
+        "list",
+        "load",
+        "loads",
+        "main",
+        "map",
+        "max",
+        "min",
+        "next",
+        "open",
+        "parse",
+        "pop",
+        "print",
+        "process",
+        "put",
+        "range",
+        "read",
+        "render",
+        "repr",
+        "reset",
+        "return",
+        "reversed",
+        "round",
+        "run",
+        "save",
+        "send",
+        "set",
+        "setattr",
+        "setup",
+        "sorted",
+        "split",
+        "str",
+        "strip",
+        "sum",
+        "super",
+        "teardown",
+        "tuple",
+        "type",
+        "update",
+        "values",
+        "while",
+        "with",
+        "write",
+        "zip",
+    }
+)
+_SOURCE_CODE_CITATION_EXTENSIONS = frozenset(
+    {
+        ".bash",
+        ".c",
+        ".cc",
+        ".cjs",
+        ".cpp",
+        ".cs",
+        ".cxx",
+        ".go",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".java",
+        ".js",
+        ".jsx",
+        ".kt",
+        ".kts",
+        ".mjs",
+        ".php",
+        ".py",
+        ".pyi",
+        ".rb",
+        ".rs",
+        ".scala",
+        ".sh",
+        ".swift",
+        ".ts",
+        ".tsx",
+        ".zsh",
+    }
+)
+
+
+def _strip_code_comments_and_strings(text: str) -> str:
+    """Strip comments and string literals in a single O(n) pass while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            delim = text[i : i + 3]
+            end = text.find(delim, i + 3)
+            seg_end = n if end == -1 else end + 3
+            nl_count = text.count("\n", i, seg_end)
+            out.append("\n" * nl_count if nl_count else " ")
+            i = seg_end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            seg_end = n if end == -1 else end + 2
+            nl_count = text.count("\n", i, seg_end)
+            out.append("\n" * nl_count if nl_count else " ")
+            i = seg_end
+            continue
+        if ch == "#" or text.startswith("//", i) or text.startswith("-- ", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                out.append(" ")
+                i = n
+            else:
+                out.append(" ")
+                i = nl
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                cur = text[j]
+                if cur == "\\" and j + 1 < n and text[j + 1] != "\n":
+                    j += 2
+                    continue
+                if cur == quote:
+                    j += 1
+                    break
+                if cur == "\n" and quote != "`":
+                    break
+                j += 1
+            nl_count = text.count("\n", i, j)
+            out.append("\n" * nl_count if nl_count else " ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_test_citation_path(relpath: str) -> bool:
+    parts = PurePosixPath(relpath).parts
+    lowered_dirs = {p.lower() for p in parts[:-1]}
+    if lowered_dirs & {"test", "tests", "__tests__", "spec", "specs"}:
+        return True
+    name = parts[-1] if parts else ""
+    name_lower = name.lower()
+    stem = PurePosixPath(name).stem
+    stem_lower = stem.lower()
+    return (
+        name_lower.startswith("test_")
+        or name_lower in {"tests.py", "conftest.py"}
+        or stem_lower.endswith(("_test", "_tests", "_spec", ".test", ".spec"))
+        or stem.endswith(("Test", "Tests", "Spec"))
+    )
+
+
+def _is_linkable_symbol(sym: str | None) -> bool:
+    return bool(
+        sym
+        and not (sym.startswith("__") and sym.endswith("__"))
+        and sym not in _GENERIC_CALL_NAMES
+    )
+
+
+def _read_git_blob_lines(
+    repo_path: Path,
+    rev: str,
+    relpath: str,
+) -> list[str] | None:
+    if rev == "WORKTREE":
+        candidate = repo_path / relpath
+        try:
+            resolved = candidate.resolve(strict=False)
+            if not resolved.is_relative_to(repo_path) or not resolved.is_file():
+                return None
+            raw_bytes = resolved.read_bytes()
+        except OSError:
+            return None
+    else:
+        exists, is_regular, blob_sha = _ls_tree_entry(repo_path, rev, relpath)
+        if not exists or not is_regular or blob_sha is None:
+            return None
+        blob_proc = _run_git_bytes(
+            repo_path, ["cat-file", "-p", "--end-of-options", blob_sha]
+        )
+        if blob_proc.returncode != 0:
+            return None
+        raw_bytes = blob_proc.stdout
+    if b"\x00" in raw_bytes:
+        return None
+    return raw_bytes.decode("utf-8", errors="replace").splitlines()
+
+
+def _is_cited_path_linked_to_finding(
+    repo_path: Path,
+    head_rev: str,
+    finding: Finding,
+    verified_path: str,
+    verified_line: int,
+) -> bool:
+    norm_finding_path = _normalize_finding_path(finding.path)
+    if norm_finding_path is None:
+        return False
+
+    finding_lines = _read_git_blob_lines(repo_path, head_rev, norm_finding_path)
+    if not finding_lines:
+        return False
+
+    start_idx = max(0, finding.line_start - 1)
+    end_idx = min(len(finding_lines), max(finding.line_start, finding.line_end))
+
+    scan_top = max(0, start_idx - 120)
+    enclosing_idx: int | None = None
+    enclosing_sym: str | None = None
+    for idx in range(end_idx - 1, scan_top - 1, -1):
+        m = _DEF_SYMBOL_RE.search(finding_lines[idx])
+        if m:
+            enclosing_idx = idx
+            enclosing_sym = m.group(1)
+            break
+
+    block_end_idx: int | None = None
+    if enclosing_idx is not None:
+        def_line = finding_lines[enclosing_idx]
+        def_indent = len(def_line) - len(def_line.lstrip())
+        header_end_idx = enclosing_idx
+        paren_depth = 0
+        scan_limit = min(len(finding_lines), enclosing_idx + 25)
+        for idx in range(enclosing_idx, scan_limit):
+            s_code = _strip_code_comments_and_strings(finding_lines[idx]).strip()
+            paren_depth += (
+                s_code.count("(")
+                - s_code.count(")")
+                + s_code.count("[")
+                - s_code.count("]")
+            )
+            if paren_depth > 0:
+                continue
+
+            header_end_idx = idx
+            if s_code.endswith((":", "{")):
+                break
+
+            # Look ahead only for Allman `{` (or multi-line `where` clauses preceding `{`).
+            in_where = bool(_WHERE_CLAUSE_RE.search(s_code))
+            for look in range(idx + 1, scan_limit):
+                next_code = _strip_code_comments_and_strings(
+                    finding_lines[look]
+                ).strip()
+                if not next_code:
+                    continue
+                if next_code.startswith("{"):
+                    header_end_idx = look
+                    break
+                if next_code.startswith("where") and _WHERE_CLAUSE_RE.match(next_code):
+                    in_where = True
+                    continue
+                if in_where and not _DECL_OR_CTRL_START_RE.match(next_code):
+                    continue
+                break
+            break
+
+        block_end_idx = header_end_idx
+        for idx in range(
+            header_end_idx + 1, min(len(finding_lines), header_end_idx + 200)
+        ):
+            raw = finding_lines[idx]
+            stripped = raw.lstrip()
+            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                continue
+            if stripped.startswith((")", "]", "{", "->")):
+                block_end_idx = idx
+                continue
+            indent = len(raw) - len(stripped)
+            if indent <= def_indent:
+                break
+            block_end_idx = idx
+
+        # If a dedent or one-line body ended the function before the finding starts,
+        # treat it as a module-level finding outside that earlier function.
+        if start_idx > block_end_idx:
+            enclosing_idx = None
+            enclosing_sym = None
+            block_end_idx = None
+        elif end_idx - 1 > block_end_idx:
+            block_end_idx = end_idx - 1
+
+    if verified_path == norm_finding_path:
+        if enclosing_idx is not None and block_end_idx is not None:
+            span_start = max(enclosing_idx + 1, finding.line_start - 80)
+            span_end = min(block_end_idx + 1, finding.line_end + 80)
+            return span_start <= verified_line <= span_end
+
+        window_start = max(1, finding.line_start - 15)
+        window_end = min(len(finding_lines), finding.line_end + 15)
+        return window_start <= verified_line <= window_end
+
+    if (
+        PurePosixPath(verified_path).suffix.lower() not in _SOURCE_CODE_CITATION_EXTENSIONS
+        or _is_test_citation_path(verified_path)
+    ):
+        return False
+
+    cited_lines = _read_git_blob_lines(repo_path, head_rev, verified_path)
+    if not cited_lines:
+        return False
+
+    symbols: set[str] = set()
+    if enclosing_sym is not None and _is_linkable_symbol(enclosing_sym):
+        symbols.add(enclosing_sym)
+
+    ctx_top = max(0, start_idx - 2)
+    ctx_bot = min(len(finding_lines), end_idx + 2)
+    for line in finding_lines[ctx_top:ctx_bot]:
+        for m in _CALL_SYMBOL_RE.finditer(line):
+            cand = m.group(1)
+            if _is_linkable_symbol(cand):
+                symbols.add(cand)
+
+    if not symbols:
+        return False
+
+    # Strip comments & string literals over the bounded prefix (up to cited_line + 10)
+    # using the O(n) single-pass scanner so unclosed delimiters stay linear-time.
+    prefix_end = min(len(cited_lines), verified_line + 10)
+    stripped_lines = _strip_code_comments_and_strings(
+        "\n".join(cited_lines[:prefix_end])
+    ).split("\n")
+    cite_win_top = max(0, verified_line - 1 - 10)
+    cited_window_text = "\n".join(stripped_lines[cite_win_top:prefix_end])
+    pattern = re.compile(
+        r"\b(?:" + "|".join(re.escape(sym) for sym in sorted(symbols)) + r")\b"
+    )
+    return pattern.search(cited_window_text) is not None
+
+
+@dataclass(slots=True)
+class ThreadReplyVerdict:
+    """Verified outcome of a cold anti-sycophancy PR review-comment thread check."""
+
+    schema_version: str = SCHEMA_VERSION
+    verdict: str = "maintained"
+    reply_markdown: str = ""
+    cited_path: str | None = None
+    cited_line: int | None = None
+    unreachability_proof: str | None = None
+    downgraded: bool = False
+    notes: list[str] = field(default_factory=list)
+    parse_mode: str = "json"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the ThreadReplyVerdict to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def _thread_reply_fallback(reason: str) -> ThreadReplyVerdict:
+    return ThreadReplyVerdict(
+        schema_version=SCHEMA_VERSION,
+        verdict="maintained",
+        reply_markdown=(
+            "Unable to parse structured verification output; maintaining the original finding "
+            "pending valid code-level verification at the head commit."
+        ),
+        cited_path=None,
+        cited_line=None,
+        unreachability_proof=None,
+        downgraded=False,
+        notes=[f"thread_reply_parse_error: {reason}"],
+        parse_mode="fallback",
+    )
+
+
+def verify_thread_reply_verdict(
+    raw_output: str,
+    *,
+    repo: str | Path,
+    head_sha: str,
+    finding: Finding | None = None,
+) -> ThreadReplyVerdict:
+    """Parse and deterministically verify a cold thread-reply verdict against ``head_sha``."""
+    try:
+        payload, parse_mode = _extract_json_payload(
+            raw_output,
+            required_keys=_THREAD_REPLY_REQUIRED_KEYS,
+            signal_keys=("verdict", "reply_markdown", "schema_version"),
+            error_label="ThreadReply",
+        )
+    except JudgeParseError as exc:
+        return _thread_reply_fallback(str(exc))
+
+    missing = sorted(_THREAD_REPLY_REQUIRED_KEYS - set(payload.keys()))
+    if missing:
+        return _thread_reply_fallback(f"missing required keys: {', '.join(missing)}")
+
+    schema_version = payload.get("schema_version")
+    if schema_version != SCHEMA_VERSION:
+        return _thread_reply_fallback(f"unsupported schema_version: {schema_version!r}")
+
+    verdict = payload.get("verdict")
+    if not isinstance(verdict, str) or verdict not in VALID_THREAD_REPLY_VERDICTS:
+        return _thread_reply_fallback(f"invalid verdict: {verdict!r}")
+
+    reply_markdown = payload.get("reply_markdown")
+    if not isinstance(reply_markdown, str) or not reply_markdown.strip():
+        return _thread_reply_fallback("reply_markdown must be a non-empty string")
+    cleaned_reply = reply_markdown.strip()
+
+    notes: list[str] = []
+    extra_keys = sorted(set(payload.keys()) - _THREAD_REPLY_REQUIRED_KEYS)
+    if extra_keys:
+        notes.append(f"ignored_unexpected_keys: {', '.join(extra_keys)}")
+
+    raw_cited_path = payload.get("cited_path")
+    raw_cited_line = payload.get("cited_line")
+    raw_proof = payload.get("unreachability_proof")
+
+    if verdict != "withdrawn":
+        norm_path: str | None = None
+        if isinstance(raw_cited_path, str) and raw_cited_path.strip():
+            norm_path = _normalize_finding_path(raw_cited_path)
+            if norm_path is None:
+                notes.append("stripped_invalid_cited_path")
+        elif raw_cited_path is not None:
+            notes.append("stripped_invalid_cited_path")
+
+        cited_line: int | None = None
+        if raw_cited_line is not None:
+            if _is_strict_int(raw_cited_line) and raw_cited_line >= 1:
+                cited_line = int(raw_cited_line)
+            else:
+                notes.append("stripped_invalid_cited_line")
+
+        proof: str | None = None
+        if isinstance(raw_proof, str) and raw_proof.strip():
+            proof = raw_proof.strip()
+        elif raw_proof is not None:
+            notes.append("stripped_invalid_unreachability_proof")
+
+        return ThreadReplyVerdict(
+            schema_version=SCHEMA_VERSION,
+            verdict=verdict,
+            reply_markdown=cleaned_reply,
+            cited_path=norm_path,
+            cited_line=cited_line,
+            unreachability_proof=proof,
+            downgraded=False,
+            notes=notes,
+            parse_mode=parse_mode,
+        )
+
+    # Deterministic anti-sycophancy gate for verdict == "withdrawn".
+    fail_reason: str | None = None
+    verified_path: str | None = None
+    verified_line: int | None = None
+    verified_proof: str | None = None
+
+    if not isinstance(raw_proof, str) or not raw_proof.strip():
+        fail_reason = "missing_unreachability_proof"
+    else:
+        verified_proof = raw_proof.strip()
+
+    if fail_reason is None:
+        if not isinstance(raw_cited_path, str) or not raw_cited_path.strip():
+            fail_reason = "missing_cited_path"
+        else:
+            verified_path = _normalize_finding_path(raw_cited_path)
+            if verified_path is None:
+                fail_reason = "invalid_cited_path"
+
+    if fail_reason is None:
+        if not _is_strict_int(raw_cited_line) or raw_cited_line < 1:
+            fail_reason = "invalid_cited_line"
+        else:
+            verified_line = int(raw_cited_line)
+
+    if fail_reason is None:
+        assert verified_path is not None and verified_line is not None
+        try:
+            repo_path = Path(repo).resolve()
+            head_rev = _validate_git_ref(head_sha, allow_worktree=True)
+            blob_cache: dict[tuple[str, str], _BlobInfo] = {}
+            blob = _inspect_git_blob(
+                repo_path,
+                head_rev,
+                verified_path,
+                missing_reason="missing_path_at_head",
+                cache=blob_cache,
+            )
+            if not blob.exists or not blob.is_regular:
+                fail_reason = blob.reason or "missing_path_at_head"
+            elif blob.is_binary:
+                fail_reason = "binary_file"
+            elif blob.line_count == 0:
+                fail_reason = "empty_file"
+            elif verified_line > blob.line_count:
+                fail_reason = (
+                    f"line_out_of_bounds: cited {verified_line} > max_lines={blob.line_count}"
+                )
+            elif finding is not None and not _is_cited_path_linked_to_finding(
+                repo_path, head_rev, finding, verified_path, verified_line
+            ):
+                fail_reason = (
+                    f"unrelated_cited_path: {verified_path}:{verified_line} is not linked to {finding.path}"
+                )
+        except (RuntimeError, ValueError, OSError) as exc:
+            fail_reason = f"git_verification_error: {exc}"
+
+    if fail_reason is not None:
+        notes.append(f"{_ANTI_SYCOPHANCY_NOTE} ({fail_reason})")
+        annotated_reply = (
+            f"{cleaned_reply}\n\n"
+            f"> **{_ANTI_SYCOPHANCY_NOTE}** (`{fail_reason}`). Finding remains maintained."
+        )
+        return ThreadReplyVerdict(
+            schema_version=SCHEMA_VERSION,
+            verdict="maintained",
+            reply_markdown=annotated_reply,
+            cited_path=None,
+            cited_line=None,
+            unreachability_proof=None,
+            downgraded=True,
+            notes=notes,
+            parse_mode=parse_mode,
+        )
+
+    return ThreadReplyVerdict(
+        schema_version=SCHEMA_VERSION,
+        verdict="withdrawn",
+        reply_markdown=cleaned_reply,
+        cited_path=verified_path,
+        cited_line=verified_line,
+        unreachability_proof=verified_proof,
+        downgraded=False,
+        notes=notes,
+        parse_mode=parse_mode,
+    )

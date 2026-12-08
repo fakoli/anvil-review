@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
+import logging
 import math
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,8 @@ import threading
 import time
 from typing import Any, Iterator
 import uuid
+
+_LOGGER = logging.getLogger(__name__)
 
 
 JOB_STATUSES: tuple[str, ...] = (
@@ -31,6 +34,47 @@ MAX_PAYLOAD_BYTES: int = 2 * 1024 * 1024
 MAX_ERROR_CHARS: int = 8192
 INTERRUPTED_JOB_ERROR: str = "interrupted: server restarted"
 MAX_INTERRUPTED_CLEANUP_ATTEMPTS: int = 3
+REPLY_FINDING_PREFIX: str = "pull_request_review_comment."
+REPLY_FINDING_REASON: str = f"{REPLY_FINDING_PREFIX}created"
+REPLY_FINDING_REASONS: tuple[str, ...] = (REPLY_FINDING_REASON, "reply_finding")
+DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR: int = 5
+_REPLY_REASONS_SQL_LIST: str = ", ".join(f"'{r}'" for r in REPLY_FINDING_REASONS)
+_NON_REPLY_JOB_SQL: str = (
+    f"action_reason NOT LIKE '{REPLY_FINDING_PREFIX}%' "
+    f"AND action_reason NOT IN ({_REPLY_REASONS_SQL_LIST})"
+)
+_REPLY_JOB_SQL: str = (
+    f"(action_reason LIKE '{REPLY_FINDING_PREFIX}%' "
+    f"OR action_reason IN ({_REPLY_REASONS_SQL_LIST}))"
+)
+
+
+class ReplyConcurrencyLimitError(ValueError):
+    """Raised when a pull request exceeds the active concurrent reply-job limit."""
+
+
+def is_reply_finding_reason(action_reason: str | None) -> bool:
+    """Return ``True`` when ``action_reason`` represents a review-comment reply job."""
+    reason = str(action_reason or "").strip().lower()
+    return reason.startswith(REPLY_FINDING_PREFIX) or reason in REPLY_FINDING_REASONS
+
+
+def _extract_payload_comment_id(payload_json: str) -> int | None:
+    if not payload_json:
+        return None
+    try:
+        parsed = json.loads(payload_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    comment = parsed.get("comment")
+    if not isinstance(comment, dict):
+        return None
+    cid = comment.get("id")
+    if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+        return cid
+    return None
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -59,7 +103,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         error TEXT,
         check_run_id INTEGER,
         cleanup_pending INTEGER NOT NULL DEFAULT 0,
-        cleanup_attempts INTEGER NOT NULL DEFAULT 0
+        cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+        verification_plan_requested INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -80,7 +125,56 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (repo_full_name, pr_number)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS pr_index (
+        repo_full_name TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        title TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repo_full_name, pr_number)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pr_index_repo_state
+        ON pr_index (repo_full_name, state)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pr_files (
+        repo_full_name TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY (repo_full_name, pr_number, path)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pr_files_repo_path
+        ON pr_files (repo_full_name, path)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS issue_index (
+        repo_full_name TEXT NOT NULL,
+        item_number INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repo_full_name, kind, item_number)
+    )
+    """,
 )
+
+_ISSUE_FTS_SCHEMA_STATEMENT: str = """
+    CREATE VIRTUAL TABLE IF NOT EXISTS issue_fts USING fts5(
+        repo_full_name UNINDEXED,
+        kind UNINDEXED,
+        item_number UNINDEXED,
+        title,
+        summary
+    )
+"""
 
 
 def _utc_now_iso() -> str:
@@ -110,6 +204,7 @@ class ReviewJob:
     check_run_id: int | None = None
     cleanup_pending: bool = False
     cleanup_attempts: int = 0
+    verification_plan_requested: bool = False
 
     @property
     def payload(self) -> dict[str, Any]:
@@ -143,6 +238,7 @@ def _row_to_job(row: sqlite3.Row) -> ReviewJob:
         ),
         cleanup_pending=bool(row["cleanup_pending"]),
         cleanup_attempts=int(row["cleanup_attempts"]),
+        verification_plan_requested=bool(row["verification_plan_requested"]),
     )
 
 
@@ -219,6 +315,7 @@ class QueueStore:
 
         self._lock = threading.RLock()
         self._closed = False
+        self.fts_available = False
         self._conn = sqlite3.connect(
             str(self.db_path),
             timeout=timeout_val,
@@ -255,6 +352,21 @@ class QueueStore:
                     conn.execute(
                         "ALTER TABLE review_jobs ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0"
                     )
+                if "verification_plan_requested" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE review_jobs "
+                        "ADD COLUMN verification_plan_requested INTEGER NOT NULL DEFAULT 0"
+                    )
+                try:
+                    conn.execute(_ISSUE_FTS_SCHEMA_STATEMENT)
+                except sqlite3.OperationalError as exc:
+                    self.fts_available = False
+                    _LOGGER.warning(
+                        "SQLite FTS5 unavailable for issue_fts; full-text search disabled (%s)",
+                        exc,
+                    )
+                else:
+                    self.fts_available = True
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -319,6 +431,16 @@ class QueueStore:
             )
             return cursor.rowcount == 1
 
+    def release_delivery(self, delivery_id: str) -> None:
+        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
+        if not delivery_id:
+            return
+        with self._write_tx() as conn:
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            )
+
     def enqueue_job(
         self,
         repo_full_name: str,
@@ -334,18 +456,23 @@ class QueueStore:
         debounce_seconds: float = 0.0,
         debounce_until: float | None = None,
         allow_rerun: bool = False,
+        allow_concurrent: bool = False,
+        max_concurrent_replies: int = DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR,
         now_ts: float | None = None,
     ) -> tuple[ReviewJob, list[str]]:
         """Enqueue a review job and supersede older active jobs for the same PR.
 
         Inside an immediate transaction:
-        1. Unless ``allow_rerun`` is ``True``, if an active (``queued``,
+        1. When ``allow_concurrent`` is ``True``, skips PR-level deduplication and
+           supersession so concurrent jobs (such as review-comment thread replies)
+           run independently.
+        2. Unless ``allow_rerun`` is ``True``, if an active (``queued``,
            ``debouncing``, or ``running``) job already exists for the exact same
            ``(repo_full_name, pr_number, head_sha)``, returns ``(existing_job, [])``.
-        2. Marks any older active jobs for ``(repo_full_name, pr_number)`` with a
-           different ``head_sha`` (or all active jobs when ``allow_rerun`` is
-           ``True``) as ``superseded``.
-        3. Inserts the new job and returns ``(new_job, superseded_job_ids)``.
+        3. Marks any older active non-concurrent jobs for ``(repo_full_name, pr_number)``
+           with a different ``head_sha`` (or all active non-concurrent jobs when
+           ``allow_rerun`` is ``True``) as ``superseded``.
+        4. Inserts the new job and returns ``(new_job, superseded_job_ids)``.
         """
         if not repo_full_name:
             raise ValueError("repo_full_name must be non-empty")
@@ -382,14 +509,57 @@ class QueueStore:
             initial_status = "debouncing" if deadline > effective_now else "queued"
             now_iso = _utc_now_iso()
 
-            if not allow_rerun:
+            if allow_concurrent:
+                if is_reply_finding_reason(action_reason):
+                    comment_id = _extract_payload_comment_id(payload_json)
+                    if comment_id is not None:
+                        existing_reply = conn.execute(
+                            f"""
+                            SELECT * FROM review_jobs
+                            WHERE repo_full_name = ?
+                              AND pr_number = ?
+                              AND status IN ('queued', 'debouncing', 'running', 'completed')
+                              AND {_REPLY_JOB_SQL}
+                              AND json_extract(payload_json, '$.comment.id') = ?
+                            ORDER BY created_at DESC, rowid DESC
+                            LIMIT 1
+                            """,
+                            (repo_full_name, pr_num, comment_id),
+                        ).fetchone()
+                        if existing_reply is not None:
+                            return _row_to_job(existing_reply), []
+
+                    cap = (
+                        max(1, max_concurrent_replies)
+                        if isinstance(max_concurrent_replies, int)
+                        and not isinstance(max_concurrent_replies, bool)
+                        else DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR
+                    )
+                    active_count_row = conn.execute(
+                        f"""
+                        SELECT COUNT(*) AS cnt FROM review_jobs
+                        WHERE repo_full_name = ?
+                          AND pr_number = ?
+                          AND status IN ('queued', 'debouncing', 'running')
+                          AND {_REPLY_JOB_SQL}
+                        """,
+                        (repo_full_name, pr_num),
+                    ).fetchone()
+                    active_count = int(active_count_row["cnt"]) if active_count_row else 0
+                    if active_count >= cap:
+                        raise ReplyConcurrencyLimitError(
+                            f"Active reply job limit ({cap}) reached for {repo_full_name}#{pr_num}"
+                        )
+                stale_rows = []
+            elif not allow_rerun:
                 existing = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND head_sha = ?
                       AND status IN ('queued', 'debouncing', 'running')
+                      AND {_NON_REPLY_JOB_SQL}
                     ORDER BY created_at DESC, rowid DESC
                     LIMIT 1
                     """,
@@ -399,28 +569,35 @@ class QueueStore:
                     return _row_to_job(existing), []
 
                 stale_rows = conn.execute(
-                    """
-                    SELECT job_id FROM review_jobs
+                    f"""
+                    SELECT job_id, action_reason, verification_plan_requested FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND head_sha != ?
                       AND status IN ('queued', 'debouncing', 'running')
+                      AND {_NON_REPLY_JOB_SQL}
                     ORDER BY created_at ASC, rowid ASC
                     """,
                     (repo_full_name, pr_num, head_sha),
                 ).fetchall()
             else:
                 stale_rows = conn.execute(
-                    """
-                    SELECT job_id FROM review_jobs
+                    f"""
+                    SELECT job_id, action_reason, verification_plan_requested FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND status IN ('queued', 'debouncing', 'running')
+                      AND {_NON_REPLY_JOB_SQL}
                     ORDER BY created_at ASC, rowid ASC
                     """,
                     (repo_full_name, pr_num),
                 ).fetchall()
 
+            carry_verification_plan = any(
+                str(row["action_reason"]) == "issue_comment.test_plan"
+                or bool(row["verification_plan_requested"])
+                for row in stale_rows
+            )
             superseded_ids = [str(row["job_id"]) for row in stale_rows]
             if superseded_ids:
                 placeholders = ",".join("?" for _ in superseded_ids)
@@ -433,6 +610,13 @@ class QueueStore:
                     [now_iso, *superseded_ids],
                 )
 
+            verification_plan_requested = (
+                not is_reply_finding_reason(action_reason)
+                and (
+                    action_reason == "issue_comment.test_plan"
+                    or carry_verification_plan
+                )
+            )
             job = ReviewJob(
                 job_id=str(uuid.uuid4()),
                 repo_full_name=repo_full_name,
@@ -452,6 +636,7 @@ class QueueStore:
                 check_run_id=None,
                 cleanup_pending=False,
                 cleanup_attempts=0,
+                verification_plan_requested=verification_plan_requested,
             )
             conn.execute(
                 """
@@ -473,8 +658,9 @@ class QueueStore:
                     error,
                     check_run_id,
                     cleanup_pending,
-                    cleanup_attempts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cleanup_attempts,
+                    verification_plan_requested
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job.job_id,
@@ -495,6 +681,7 @@ class QueueStore:
                     job.check_run_id,
                     0,
                     0,
+                    1 if job.verification_plan_requested else 0,
                 ),
             )
             return job, superseded_ids

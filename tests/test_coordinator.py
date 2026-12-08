@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from anvil_review.case_store import save_case
 from anvil_review.coordinator import (
     CoordinatorConfig,
     DefaultGitCheckoutManager,
@@ -21,11 +24,17 @@ from anvil_review.coordinator import (
     ReviewCoordinator,
     ReviewPublisher,
     build_case_details_url,
+    is_reply_finding_job,
+    run_thread_reply_check,
 )
+from anvil_review.github_client import GitHubAppClient, HTTPResponse
+from anvil_review.github_publisher import GitHubReviewPublisher
 from anvil_review.harnesses import MockHarness
+from anvil_review.models import CaseRecord, ReviewSummary, RoundRecord
 from anvil_review.pipeline import run_review_pipeline
 from anvil_review.queue_store import QueueStore, ReviewJob
 from anvil_review.sandbox import SandboxConfig, SandboxError, SandboxExecutor, SandboxReceipt
+from anvil_review.verify import Finding, VerificationReport, compute_finding_fingerprint
 
 
 class RecordingPublisher:
@@ -102,6 +111,26 @@ class RecordingPublisher:
             "conclusion": "cancelled",
             "cleanup_complete": True,
         }
+
+    def get_pull_request_review_comment(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+    ) -> dict[str, Any] | None:
+        del job, comment_id
+        return None
+
+    def publish_review_comment_reply(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+        body: str,
+    ) -> dict[str, Any] | None:
+        with self.lock:
+            self.events.append(("reply", job.job_id, job.head_sha, None, {"comment_id": comment_id, "body": body}, None))
+        return {"status": "published"}
 
     def events_of(self, kind: str) -> list[tuple[str, str, str, str | None, dict[str, Any] | None, str | None]]:
         with self.lock:
@@ -1881,5 +1910,806 @@ def test_coordinator_recover_interrupted_resilience_and_no_requeue(
                 coord.recover_interrupted()
         finally:
             coord.stop(cancel_in_flight=True)
+    finally:
+        store.close()
+
+
+def test_coordinator_passive_pr_indexing_and_blind_stage_isolation(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "demo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "test@example.test")
+    _git(repo_dir, "config", "user.name", "Test User")
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "initial app commit")
+
+    _git(repo_dir, "checkout", "-b", "feat/pr-10")
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "pr 10 change")
+    pr10_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+    _git(repo_dir, "checkout", "main")
+    _git(repo_dir, "checkout", "-b", "feat/pr-11")
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 2\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "pr 11 change")
+    pr11_sha = _git(repo_dir, "rev-parse", "HEAD")
+    _git(repo_dir, "checkout", "main")
+
+    seen_prompts: list[tuple[str, str]] = []
+    judge_json = (
+        '{"schema_version":"1.0","recommendation":"Approve","summary_markdown":"Looks good.",'
+        '"findings":[],"dropped_findings":[]}'
+    )
+
+    def _responder(sys_prompt: str, prompt: str) -> str:
+        seen_prompts.append((sys_prompt, prompt))
+        if "Verification Judge" in sys_prompt:
+            return judge_json
+        if "Codebase Explorer" in sys_prompt:
+            return "1. `app.py:1` reviewed.\n"
+        return (
+            "No issues found.\n\n"
+            "CANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+        )
+
+    harness = MockHarness(responder=_responder)
+
+    def _runner(**kwargs: Any) -> dict[str, object]:
+        kwargs["harness_instances"] = {"claude": harness, "mock": harness}
+        return run_review_pipeline(**kwargs)
+
+    store = QueueStore(tmp_path / "queue.db")
+    try:
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="mock",
+                tier="deep",
+            ),
+            review_runner=_runner,
+        )
+
+        # Run PR #10 first; passively indexes PR #10 and app.py.
+        coord.enqueue_pr_event(
+            "org/demo",
+            10,
+            pr10_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 10 auth fix", "state": "open"}},
+        )
+        res10 = coord.run_once()
+        assert res10 is not None and res10["status"] == "completed"
+        row10 = store._conn.execute(
+            "SELECT state, title, head_sha FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 10),
+        ).fetchone()
+        assert row10 is not None and tuple(row10) == ("open", "PR 10 auth fix", pr10_sha)
+        files10 = [
+            r[0]
+            for r in store._conn.execute(
+                "SELECT path FROM pr_files WHERE repo_full_name = ? AND pr_number = ?",
+                ("org/demo", 10),
+            ).fetchall()
+        ]
+        assert files10 == ["app.py"]
+
+        # Run PR #11 touching app.py -> sees open PR #10 overlap in explorer & Case File metadata only.
+        seen_prompts.clear()
+        coord.enqueue_pr_event(
+            "org/demo",
+            11,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 11 add offset", "state": "open"}},
+        )
+        res11 = coord.run_once()
+        assert res11 is not None and res11["status"] == "completed"
+        pipe_res11 = res11["result"]
+        activity_meta = pipe_res11["diff_summary"].get("repo_activity", "")
+        assert "Open PR #10 modifies overlapping files [app.py] (merge-order coordination hazard)." in activity_meta
+        assert "initial app commit" in activity_meta
+
+        explorer_prompts = [p for s, p in seen_prompts if "Codebase Explorer" in s]
+        blind_prompts = [
+            p for s, p in seen_prompts if "Codebase Explorer" not in s
+        ]
+        assert len(explorer_prompts) == 1
+        assert "<untrusted_repo_activity>" in explorer_prompts[0]
+        assert "Open PR #10 modifies overlapping files [app.py]" in explorer_prompts[0]
+        assert len(blind_prompts) >= 4  # 4 deep specialists + 1 verifier_judge
+        for bp in blind_prompts:
+            assert "<untrusted_repo_activity>" not in bp
+            assert "Open PR #10" not in bp
+
+        # Closing/merging PR #10 removes it from future overlap notices.
+        coord.repo_index.upsert_pr(
+            "org/demo",
+            10,
+            state="merged",
+            title="PR 10 auth fix",
+            head_sha=pr10_sha,
+            files=["app.py"],
+        )
+        seen_prompts.clear()
+        coord.enqueue_pr_event(
+            "org/demo",
+            12,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 12 after merge", "state": "open"}},
+        )
+        res12 = coord.run_once()
+        assert res12 is not None and res12["status"] == "completed"
+        assert "Open PR #10" not in res12["result"]["diff_summary"].get("repo_activity", "")
+
+        # SQLite/repo-index error fails open without failing the review job
+        def _boom_upsert(*_args: Any, **_kwargs: Any) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+        coord.repo_index.upsert_pr = _boom_upsert  # type: ignore[method-assign]
+        coord.enqueue_pr_event(
+            "org/demo",
+            13,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 13 index error", "state": "open"}},
+        )
+        res13 = coord.run_once()
+        assert res13 is not None and res13["status"] == "completed"
+        assert any("repo index PR upsert failed" in n for n in res13["result"]["notes"])
+
+        # Queued opened/reopened job or comment rerun after PR closed/merged must NOT reopen PR #14.
+        coord.repo_index.upsert_pr = type(coord.repo_index).upsert_pr.__get__(coord.repo_index)  # type: ignore[method-assign]
+        coord.enqueue_pr_event(
+            "org/demo",
+            14,
+            pr10_sha,
+            base_ref="main",
+            action_reason="pull_request.reopened",
+            payload={"pull_request": {"title": "PR 14 queued", "state": "open"}},
+        )
+        # Webhook marks PR #14 closed/merged before queued reopened job executes.
+        coord.repo_index.update_pr_state("org/demo", 14, state="merged", title="PR 14 merged")
+        res14 = coord.run_once()
+        assert res14 is not None and res14["status"] == "completed"
+        row14 = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 14),
+        ).fetchone()
+        assert row14 is not None and row14[0] == "merged"
+        assert 14 not in {
+            r["pr_number"]
+            for r in coord.repo_index.find_overlapping_open_prs("org/demo", ["app.py"], exclude_pr_number=99)
+        }
+
+        # Comment rerun on merged PR #14 preserves state='merged' (never overwrites with 'closed' or 'open').
+        coord.enqueue_pr_event(
+            "org/demo",
+            14,
+            pr10_sha,
+            base_ref="main",
+            action_reason="issue_comment.mention",
+            payload={"issue": {"number": 14, "state": "closed"}},
+        )
+        res14_comment = coord.run_once()
+        assert res14_comment is not None and res14_comment["status"] == "completed"
+        row14_after = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 14),
+        ).fetchone()
+        assert row14_after is not None and row14_after[0] == "merged"
+
+        # Comment rerun on an unindexed closed PR records state='closed' rather than 'open'.
+        coord.enqueue_pr_event(
+            "org/demo",
+            16,
+            pr10_sha,
+            base_ref="main",
+            action_reason="issue_comment.mention",
+            payload={"issue": {"number": 16, "state": "closed", "title": "Historical closed PR"}},
+        )
+        res16 = coord.run_once()
+        assert res16 is not None and res16["status"] == "completed"
+        row16 = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 16),
+        ).fetchone()
+        assert row16 is not None and row16[0] == "closed"
+
+        # Stale comment job (issue.state='closed') queued before PR #16 was reopened must NOT revert 'open' -> 'closed'.
+        coord.enqueue_pr_event(
+            "org/demo",
+            16,
+            pr10_sha,
+            base_ref="main",
+            action_reason="issue_comment.mention",
+            payload={"issue": {"number": 16, "state": "closed", "title": "Stale closed comment"}},
+        )
+        coord.repo_index.update_pr_state("org/demo", 16, state="open", title="PR 16 reopened")
+        res16_reopen = coord.run_once()
+        assert res16_reopen is not None and res16_reopen["status"] == "completed"
+        row16_after = store._conn.execute(
+            "SELECT state FROM pr_index WHERE repo_full_name = ? AND pr_number = ?",
+            ("org/demo", 16),
+        ).fetchone()
+        assert row16_after is not None and row16_after[0] == "open"
+
+        # CoordinatorConfig(include_repo_activity=False) suppresses explorer activity while keeping pr_index upserts.
+        coord_off = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases-off",
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="mock",
+                tier="deep",
+                include_repo_activity=False,
+            ),
+            review_runner=_runner,
+        )
+        seen_prompts.clear()
+        coord_off.enqueue_pr_event(
+            "org/demo",
+            15,
+            pr11_sha,
+            base_ref="main",
+            payload={"pull_request": {"title": "PR 15 no activity", "state": "open"}},
+        )
+        res15 = coord_off.run_once()
+        assert res15 is not None and res15["status"] == "completed"
+        assert "repo_activity" not in res15["result"]["diff_summary"]
+        assert all("<untrusted_repo_activity>" not in p for _, p in seen_prompts)
+    finally:
+        store.close()
+
+
+def _init_git_repo_with_file(
+    repo_dir: Path, files: dict[str, str], message: str = "init"
+) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.invalid"], check=True, capture_output=True)
+    for rel, content in files.items():
+        p = repo_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", message], check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "demo"
+    head_sha = _init_git_repo_with_file(
+        repo_dir,
+        {"src/app.py": "def run(x):\n    if x is None:\n        return 0\n    return 10 // x\n"},
+    )
+    finding = Finding(
+        finding_id="F1",
+        severity="blocker",
+        category="correctness",
+        path="src/app.py",
+        line_start=4,
+        line_end=4,
+        side="RIGHT",
+        title="ZeroDivisionError when x == 0",
+        evidence="10 // x runs when x == 0",
+        why_it_matters="Crashes on zero input",
+        suggested_fix="Reject x == 0",
+        verification_proof="src/app.py:4",
+        source_stages=["correctness_invariants"],
+    )
+    finding.fingerprint = compute_finding_fingerprint(finding)
+
+    store = QueueStore(tmp_path / "queue.sqlite3")
+    cases_dir = tmp_path / "cases"
+    try:
+        case_id, _ = store.get_or_create_pr_case("org/demo", 7)
+        vreport = VerificationReport(
+            recommendation="Changes Requested",
+            summary_markdown="1 blocker",
+            verified_findings=[finding],
+            inline_findings=[finding],
+            counts={"blockers": 1},
+        )
+        case_rec = CaseRecord(
+            case_id=case_id,
+            title="Demo PR",
+            repo="org/demo",
+            base_ref="main",
+            created_at="2026-12-07T00:00:00Z",
+            rounds=[
+                RoundRecord(
+                    round_number=1,
+                    created_at="2026-12-07T00:01:00Z",
+                    base_sha=head_sha,
+                    head_sha=head_sha,
+                    prior_head_sha=None,
+                    harness="mock",
+                    summary=ReviewSummary(recommendation="Changes Requested", blockers=1),
+                    verification_report=vreport.to_dict(),
+                )
+            ],
+        )
+        save_case(cases_dir / case_id, case_rec)
+
+        posted_replies: list[dict[str, Any]] = []
+        check_run_calls: list[str] = []
+
+        def transport(
+            method: str, url: str, headers: dict[str, str], body: bytes | None
+        ) -> HTTPResponse:
+            del headers
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if method == "POST" and url.endswith("/access_tokens"):
+                return HTTPResponse(
+                    201,
+                    {},
+                    json.dumps(
+                        {"token": "ghs_tok_coord", "expires_at": "2099-01-01T00:00:00Z"}
+                    ).encode("utf-8"),
+                )
+            if method == "GET" and url.endswith("/repos/org/demo/pulls/comments/500"):
+                return HTTPResponse(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "id": 500,
+                            "user": {"login": "anvil-review[bot]", "type": "Bot"},
+                            "body": f"<!-- anvil-review:finding={finding.fingerprint} -->\n**[blocker]** `F1`",
+                        }
+                    ).encode("utf-8"),
+                )
+            if method == "GET" and url.endswith("/repos/org/demo/pulls/comments/501"):
+                return HTTPResponse(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "id": 501,
+                            "user": {"login": "mallory", "type": "User"},
+                            "body": f"<!-- anvil-review:finding={finding.fingerprint} --> copied marker",
+                        }
+                    ).encode("utf-8"),
+                )
+            if method == "POST" and url.endswith("/repos/org/demo/pulls/7/comments/500/replies"):
+                posted_replies.append(dict(payload or {}))
+                return HTTPResponse(
+                    201,
+                    {},
+                    json.dumps({"id": 501, "body": (payload or {}).get("body", "")}).encode("utf-8"),
+                )
+            if "/check-runs" in url:
+                check_run_calls.append(f"{method} {url}")
+            return HTTPResponse(404, {}, json.dumps({"message": "Unhandled"}).encode("utf-8"))
+
+        monkeypatch.setattr(
+            "anvil_review.github_client.generate_app_jwt",
+            lambda app_id, pem, now=None, ttl_s=540: "eyJtest.eyJclaims.sig",
+        )
+        client = GitHubAppClient(
+            app_id="42",
+            private_key_pem="FAKE-PEM-NOT-REAL",
+            transport=transport,
+            max_retries=0,
+        )
+        publisher = GitHubReviewPublisher(client, store, cases_root=cases_dir)
+
+        class _FakeSandboxExecutor(SandboxExecutor):
+            def __init__(self, stdout_json: str, *, backend: str = "local") -> None:
+                self.config = SandboxConfig(backend=backend)
+                self.stdout_json = stdout_json
+                self.calls: list[tuple[list[str], str | None]] = []
+                self.cancelled = False
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+            def execute(
+                self,
+                command: list[str],
+                *,
+                cwd: Path,
+                stdin_text: str | None = None,
+                env: Mapping[str, str] | None = None,
+                timeout_s: int = 300,
+                head_sha: str | None = None,
+                cancel_token: Any = None,
+            ) -> SandboxReceipt:
+                del cwd, env, timeout_s, cancel_token
+                self.calls.append((list(command), head_sha))
+                return SandboxReceipt(
+                    backend=self.config.backend,
+                    sandbox_name=None,
+                    exit_code=0,
+                    stdout=self.stdout_json,
+                    stderr="",
+                    duration_s=0.01,
+                )
+
+        # Model attempts sycophantic withdrawal citing a missing file -> must be downgraded!
+        fake_exec = _FakeSandboxExecutor(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Withdrawn per author comment.",
+                    "cited_path": "src/does_not_exist.py",
+                    "cited_line": 1,
+                    "unreachability_proof": "Claimed caller guards zero.",
+                }
+            )
+        )
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=cases_dir,
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=False,
+                harness_name="mock",
+            ),
+            publisher=publisher,
+            executor_factory=lambda job, cfg: fake_exec,
+        )
+
+        rc_payload = {
+            "action": "created",
+            "installation": {"id": 999},
+            "repository": {"full_name": "org/demo"},
+            "pull_request": {
+                "number": 7,
+                "head": {"sha": head_sha, "ref": "feat"},
+                "base": {"ref": "main", "sha": head_sha, "repo": {"full_name": "org/demo"}},
+            },
+            "comment": {
+                "id": 502,
+                "in_reply_to_id": 500,
+                "body": "@anvil-review x is always non-zero here",
+                "path": "src/app.py",
+                "line": 4,
+                "user": {"login": "alice", "type": "User"},
+            },
+            "sender": {"login": "alice", "type": "User"},
+        }
+        job, sup = store.enqueue_job(
+            "org/demo",
+            7,
+            head_sha,
+            base_ref="main",
+            action_reason="pull_request_review_comment.created",
+            payload=rc_payload,
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert sup == []
+        assert is_reply_finding_job(job) is True
+
+        outcome = coord.process_next_job()
+        assert outcome is not None
+        assert outcome["status"] == "completed"
+        assert outcome["action"] == "reply_finding"
+        assert outcome["fingerprint"] == finding.fingerprint
+        assert outcome["verdict"] == "maintained"
+        assert outcome["downgraded"] is True
+        assert len(fake_exec.calls) == 1
+        assert fake_exec.calls[0][1] == head_sha
+        assert len(posted_replies) == 1
+        assert "**[Maintained]** `F1`:" in posted_replies[0]["body"]
+        assert "anti_sycophancy_downgrade" in posted_replies[0]["body"]
+        assert check_run_calls == []
+
+        # Non-mock PR reply_finding without openshell fails closed in both __init__ and _execute_job.
+        with pytest.raises(ValueError, match="external_review_requires_openshell"):
+            ReviewCoordinator(
+                store,
+                CoordinatorConfig(
+                    cases_dir=cases_dir,
+                    repos_dir=tmp_path / "repos",
+                    sandbox_backend="local",
+                    allow_unsandboxed_reviews=False,
+                    harness_name="claude",
+                    model="claude-sonnet-4-5",
+                ),
+                publisher=publisher,
+            )
+
+        coord_unsandboxed = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=cases_dir,
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=False,
+                harness_name="claude",
+                model="claude-sonnet-4-5",
+            ),
+            publisher=publisher,
+            review_runner=run_review_pipeline,
+        )
+        rc_payload_fail = {
+            **rc_payload,
+            "comment": {**dict(rc_payload["comment"]), "id": 503},  # type: ignore[arg-type]
+        }
+        job_fail, _ = store.enqueue_job(
+            "org/demo",
+            7,
+            head_sha,
+            base_ref="main",
+            action_reason="pull_request_review_comment.created",
+            payload=rc_payload_fail,
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        fail_outcome = coord_unsandboxed.process_next_job()
+        assert fail_outcome is not None
+        assert fail_outcome["job_id"] == job_fail.job_id
+        assert fail_outcome["status"] == "failed"
+        assert "external_review_requires_openshell" in str(fail_outcome["error"])
+        assert coord_unsandboxed.stats().rejected_unsandboxed == 1
+        assert check_run_calls == []
+
+        # allow_unsandboxed_reviews=True permits non-mock harness execution (and openshell also works).
+        coord_allowed = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=cases_dir,
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="claude",
+                model="claude-sonnet-4-5",
+            ),
+            publisher=publisher,
+            harness_instances={
+                "claude": MockHarness(
+                    responder=lambda _sys, _usr: json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "verdict": "clarified",
+                            "reply_markdown": "Reproduced at `src/app.py:4` when `x == 0`.",
+                            "cited_path": "src/app.py",
+                            "cited_line": 4,
+                            "unreachability_proof": None,
+                        }
+                    )
+                )
+            },
+        )
+        rc_payload_ok = {
+            **rc_payload,
+            "comment": {**dict(rc_payload["comment"]), "id": 504},  # type: ignore[arg-type]
+        }
+        job_ok, _ = store.enqueue_job(
+            "org/demo",
+            7,
+            head_sha,
+            base_ref="main",
+            action_reason="pull_request_review_comment.created",
+            payload=rc_payload_ok,
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        allowed_outcome = coord_allowed.process_next_job()
+        assert allowed_outcome is not None
+        assert allowed_outcome["job_id"] == job_ok.job_id
+        assert allowed_outcome["status"] == "completed"
+        assert allowed_outcome["verdict"] == "clarified"
+        assert len(posted_replies) == 2
+        assert "**[Clarified]** `F1`:" in posted_replies[1]["body"]
+
+        # Human-authored parent carrying a copied marker must fail closed before LLM/checkout.
+        rc_payload_human_parent = {
+            **rc_payload,
+            "comment": {
+                **dict(rc_payload["comment"]),  # type: ignore[arg-type]
+                "id": 505,
+                "in_reply_to_id": 501,
+            },
+        }
+        job_human, _ = store.enqueue_job(
+            "org/demo",
+            7,
+            head_sha,
+            base_ref="main",
+            action_reason="pull_request_review_comment.created",
+            payload=rc_payload_human_parent,
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        human_outcome = coord_allowed.process_next_job()
+        assert human_outcome is not None
+        assert human_outcome["job_id"] == job_human.job_id
+        assert human_outcome["status"] == "failed"
+        assert "Unable to resolve anvil-review finding fingerprint" in str(human_outcome["error"])
+        assert len(posted_replies) == 2
+
+        # Direct run_thread_reply_check with valid verified withdrawal succeeds.
+        direct_exec = _FakeSandboxExecutor(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Verified at `src/app.py:2`.",
+                    "cited_path": "src/app.py",
+                    "cited_line": 2,
+                    "unreachability_proof": "Null guard at src/app.py:2 returns early.",
+                }
+            )
+        )
+        direct_res = run_thread_reply_check(
+            repo=repo_dir,
+            head_sha=head_sha,
+            finding=finding,
+            reply_body="Check line 2",
+            repo_name="org/demo",
+            harness_name="mock",
+            executor=direct_exec,
+        )
+        assert direct_res["ok"] is True
+        assert direct_res["verdict"] == "withdrawn"
+        assert direct_res["downgraded"] is False
+
+        # Codex + OpenShell must inline THREAD_REPLY_SCHEMA in prompt and omit --output-schema.
+        codex_calls: list[tuple[list[str], str | None]] = []
+
+        class _FakeCodexOpenShellExecutor(SandboxExecutor):
+            def __init__(self) -> None:
+                self.config = SandboxConfig(backend="openshell")
+
+            def cancel(self) -> None:
+                return None
+
+            def execute(
+                self,
+                command: list[str],
+                *,
+                cwd: Path,
+                stdin_text: str | None = None,
+                env: Mapping[str, str] | None = None,
+                timeout_s: int = 300,
+                head_sha: str | None = None,
+                cancel_token: Any = None,
+            ) -> SandboxReceipt:
+                del cwd, env, timeout_s, head_sha, cancel_token
+                codex_calls.append((list(command), stdin_text))
+                return SandboxReceipt(
+                    backend="openshell",
+                    sandbox_name="sbx-codex",
+                    exit_code=0,
+                    stdout=json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "verdict": "maintained",
+                            "reply_markdown": "Confirmed zero-division path at `src/app.py:4`.",
+                            "cited_path": "src/app.py",
+                            "cited_line": 4,
+                            "unreachability_proof": None,
+                        }
+                    ),
+                    stderr="",
+                    duration_s=0.01,
+                )
+
+        codex_res = run_thread_reply_check(
+            repo=repo_dir,
+            head_sha=head_sha,
+            finding=finding,
+            reply_body="Verify under codex openshell",
+            repo_name="org/demo",
+            harness_name="codex",
+            model="gpt-5.4",
+            sandbox_backend="openshell",
+            executor=_FakeCodexOpenShellExecutor(),
+        )
+        assert codex_res["ok"] is True
+        assert codex_res["verdict"] == "maintained"
+        assert len(codex_calls) == 1
+        cmd_tokens, stdin_prompt = codex_calls[0]
+        assert "--output-schema" not in cmd_tokens
+        assert stdin_prompt is not None
+        assert "Return ONLY a single ```json fenced code block" in stdin_prompt
+        assert '"unreachability_proof"' in stdin_prompt
+
+        # Non-existent repo or failing git call inside _read_head_context_excerpt degrades to "".
+        from anvil_review.coordinator import _read_head_context_excerpt
+
+        assert _read_head_context_excerpt(tmp_path / "missing-repo", head_sha, finding) == ""
+    finally:
+        store.close()
+
+
+def test_coordinator_preserves_verification_plan_when_superseded(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repos" / "org" / "demo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "ci@example.test")
+    _git(repo_dir, "config", "user.name", "CI Bot")
+    (repo_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "init")
+    _git(repo_dir, "checkout", "-b", "pr-vp")
+    (repo_dir / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "change")
+    head_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+    store = QueueStore(tmp_path / "queue.db")
+    seen_vp_flags: list[bool] = []
+
+    def fake_review_runner(**kwargs: Any) -> dict[str, Any]:
+        seen_vp_flags.append(bool(kwargs.get("generate_verification_plan")))
+        return {
+            "round_number": 1,
+            "status": "completed",
+            "tier": "light",
+            "summary": {"recommendation": "Approve", "blockers": 0},
+            "outputs": {},
+        }
+
+    try:
+        tp_job, _ = store.enqueue_job(
+            "org/demo",
+            55,
+            head_sha,
+            base_ref="main",
+            action_reason="issue_comment.test_plan",
+            payload={"pull_request": {"title": "PR"}, "installation": {"id": 1}},
+            debounce_seconds=0.0,
+            allow_rerun=True,
+        )
+        sync_job, superseded = store.enqueue_job(
+            "org/demo",
+            55,
+            head_sha + "next",
+            base_ref="main",
+            action_reason="pull_request.synchronize",
+            payload={"pull_request": {"title": "PR"}, "installation": {"id": 1}},
+            debounce_seconds=0.0,
+            allow_rerun=False,
+        )
+        assert tp_job.job_id in superseded
+        assert sync_job.verification_plan_requested is True
+
+        # Update head_sha on sync_job to real commit so checkout succeeds cleanly.
+        with store._write_tx() as conn:  # noqa: SLF001
+            conn.execute(
+                "UPDATE review_jobs SET head_sha = ? WHERE job_id = ?",
+                (head_sha, sync_job.job_id),
+            )
+
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases",
+                repos_dir=tmp_path / "repos",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=True,
+                harness_name="mock",
+            ),
+            review_runner=fake_review_runner,
+        )
+        outcome = coord.run_once(now_ts=time.time() + 10.0)
+        assert outcome is not None and outcome["status"] == "completed"
+        assert seen_vp_flags == [True]
     finally:
         store.close()

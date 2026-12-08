@@ -18,25 +18,51 @@ import time
 from typing import Any, Protocol, runtime_checkable
 import urllib.parse
 
-from .case_store import load_case, load_or_create_case, save_case
+from .case_store import load_case, load_or_create_case, load_round_record, save_case
 from .git_context import _validate_git_ref
+from .github_app import (
+    extract_finding_fingerprint,
+    extract_review_comment_metadata,
+    is_trusted_bot_comment_author,
+)
+from .github_publisher import _sanitize_marker_id
 from .harnesses import (
+    ReviewHarness,
     build_sanitized_env,
+    get_harness,
     reject_host_harness,
     validate_effort_name,
     validate_model_name,
     validate_stage_value_map,
 )
-from .pipeline import resolve_stage_model, run_review_pipeline
+from .pipeline import (
+    _append_schema_instructions,
+    _make_stage_command_executor,
+    _run_stage,
+    _should_pass_sandbox_executor,
+    resolve_stage_model,
+    run_review_pipeline,
+)
+from .prompts import THREAD_REPLY_SCHEMA, build_thread_reply_prompt
 from .queue_store import (
     ACTIVE_JOB_STATUSES,
     MAX_INTERRUPTED_CLEANUP_ATTEMPTS,
     QueueStore,
     ReviewJob,
+    is_reply_finding_reason,
 )
 from .redact import redact_text
 from .render import _sanitize_public_base_url, render_case_bundle
-from .sandbox import SandboxConfig, SandboxExecutor, create_executor
+from .repo_index import RepoIndex
+from .sandbox import OpenShellExecutor, SandboxConfig, SandboxExecutor, create_executor
+from .verify import (
+    Finding,
+    ThreadReplyVerdict,
+    _normalize_finding_path,
+    _read_git_blob_lines,
+    compute_finding_fingerprint,
+    verify_thread_reply_verdict,
+)
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -100,6 +126,21 @@ class ReviewPublisher(Protocol):
         """
         ...
 
+    def get_pull_request_review_comment(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+    ) -> dict[str, Any] | None: ...
+
+    def publish_review_comment_reply(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+        body: str,
+    ) -> dict[str, Any] | None: ...
+
 
 class NoOpPublisher:
     """Default no-op :class:`ReviewPublisher` implementation."""
@@ -155,6 +196,27 @@ class NoOpPublisher:
         del job
         return None
 
+    def get_pull_request_review_comment(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+    ) -> dict[str, Any] | None:
+        """Ignore review comment lookup."""
+        del job, comment_id
+        return None
+
+    def publish_review_comment_reply(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+        body: str,
+    ) -> dict[str, Any] | None:
+        """Ignore review comment reply notification."""
+        del job, comment_id, body
+        return None
+
 
 @dataclass(slots=True)
 class PreparedCheckout:
@@ -195,6 +257,10 @@ class CoordinatorConfig:
     repo_url_template: str | None = None
     include_language_hints: bool = True
     strict_specialists: bool = False
+    include_repo_activity: bool = True
+    bot_mention: str = "@anvil-review"
+    escalation_stage_model: str | None = None
+    generate_verification_plan: bool = False
 
     def __post_init__(self) -> None:
         reject_host_harness(
@@ -247,6 +313,10 @@ class CoordinatorConfig:
             self.stage_harnesses = dict(self.stage_harnesses)
         self.model = validate_model_name(self.model)
         self.effort = validate_effort_name(self.effort)
+        self.escalation_stage_model = validate_model_name(
+            self.escalation_stage_model,
+            field_name="escalation_stage_model",
+        )
         if self.harness_models is not None:
             self.harness_models = validate_stage_value_map(
                 self.harness_models,
@@ -899,6 +969,246 @@ class DefaultGitCheckoutManager:
             raise
 
 
+def is_reply_finding_job(job: ReviewJob) -> bool:
+    """Return ``True`` when ``job`` represents a review-comment thread reply task."""
+    return is_reply_finding_reason(getattr(job, "action_reason", None))
+
+
+def _read_head_context_excerpt(
+    repo_path: Path,
+    head_sha: str,
+    finding: Finding,
+    *,
+    window: int = 25,
+    max_chars: int = 12_000,
+) -> str:
+    """Read a bounded line-numbered excerpt around ``finding`` from ``head_sha``."""
+    norm_path = _normalize_finding_path(finding.path)
+    if norm_path is None:
+        return ""
+    try:
+        head_rev = _validate_git_ref(head_sha, allow_worktree=True)
+        lines = _read_git_blob_lines(repo_path, head_rev, norm_path)
+    except (RuntimeError, ValueError, OSError):
+        return ""
+    if not lines:
+        return ""
+    start = max(1, finding.line_start - window)
+    end = min(len(lines), finding.line_end + window)
+    numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1)]
+    text = "\n".join(numbered)
+    if len(text) > max_chars:
+        text = text[: max_chars - 16].rstrip() + "\n...[truncated]"
+    return text
+
+
+def _lookup_finding_in_case(case_dir: Path, fingerprint: str) -> Finding | None:
+    """Find the verified/recorded Finding matching ``fingerprint`` in ``case_dir``."""
+    if not (case_dir / "case.json").is_file():
+        return None
+    target_fp = fingerprint.strip()
+    if not target_fp:
+        return None
+    case_rec = load_case(case_dir)
+    for rnd in reversed(case_rec.rounds):
+        vreport = rnd.verification_report
+        if vreport is None:
+            try:
+                loaded_rnd = load_round_record(case_dir, rnd.round_number)
+                vreport = loaded_rnd.verification_report
+            except (FileNotFoundError, OSError, ValueError):
+                vreport = None
+        if not isinstance(vreport, Mapping):
+            continue
+        for key in (
+            "verified_findings",
+            "inline_findings",
+            "suppressed_findings",
+            "resolved_findings",
+        ):
+            raw_items = vreport.get(key)
+            if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+                continue
+            for item in raw_items:
+                if not isinstance(item, Mapping):
+                    continue
+                try:
+                    cand = Finding.from_dict(item)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                cand_fp = cand.fingerprint or compute_finding_fingerprint(cand)
+                if cand_fp == target_fp or _sanitize_marker_id(cand_fp) == target_fp:
+                    if not cand.fingerprint:
+                        cand.fingerprint = cand_fp
+                    return cand
+    return None
+
+
+def _format_thread_reply_body(finding: Finding, verdict: ThreadReplyVerdict) -> str:
+    """Format a redacted, structured reply for GitHub pull request review threads."""
+    verdict_labels = {
+        "maintained": "Maintained",
+        "withdrawn": "Withdrawn",
+        "clarified": "Clarified",
+    }
+    label = verdict_labels.get(verdict.verdict, verdict.verdict)
+    fid = redact_text(finding.finding_id).strip()
+    prefix = f"**[{label}]** `{fid}`:" if fid else f"**[{label}]**"
+    parts = [f"{prefix} {verdict.reply_markdown.strip()}"]
+    if verdict.verdict == "withdrawn" and verdict.cited_path and verdict.cited_line:
+        parts.append(f"**Verified at:** `{verdict.cited_path}:{verdict.cited_line}`")
+        if verdict.unreachability_proof:
+            parts.append(f"**Unreachability proof:** {verdict.unreachability_proof.strip()}")
+    return redact_text("\n\n".join(parts))
+
+
+def run_thread_reply_check(
+    *,
+    repo: str | Path,
+    head_sha: str,
+    finding: Finding,
+    reply_body: str,
+    repo_name: str = "",
+    harness_name: str = "claude",
+    model: str | None = None,
+    effort: str | None = None,
+    timeout_s: int = 300,
+    sandbox_backend: str = "local",
+    sandbox_config: SandboxConfig | None = None,
+    executor: SandboxExecutor | None = None,
+    cancel_event: Any = None,
+    harness_instance: ReviewHarness | None = None,
+) -> dict[str, Any]:
+    """Run cold single-query verification for a PR review-comment reply at ``head_sha``."""
+    reject_host_harness(harness_name)
+    repo_path = Path(repo).resolve()
+    harness = harness_instance or get_harness(harness_name)
+    reject_host_harness(getattr(harness, "name", None))
+
+    effective_cfg = sandbox_config or SandboxConfig(backend=sandbox_backend)
+    if effective_cfg.backend != sandbox_backend:
+        raise CoordinatorError(
+            f"sandbox_config.backend ({effective_cfg.backend!r}) must match "
+            f"sandbox_backend ({sandbox_backend!r})."
+        )
+    active_executor = executor if executor is not None else create_executor(effective_cfg)
+    explicit_exec = executor is not None
+    use_sandbox_exec = _should_pass_sandbox_executor(
+        harness,
+        explicit_executor_given=explicit_exec,
+        sandbox_backend=sandbox_backend,
+    )
+    sandbox_workspace_dir = getattr(
+        getattr(active_executor, "config", None),
+        "workspace_dir",
+        effective_cfg.workspace_dir,
+    )
+
+    context_excerpt = _read_head_context_excerpt(repo_path, head_sha, finding)
+    sys_prompt, user_prompt = build_thread_reply_prompt(
+        finding=finding,
+        reply_body=reply_body,
+        head_sha=head_sha,
+        repo_name=repo_name,
+        context_excerpt=context_excerpt,
+    )
+    eff_schema: dict[str, Any] | None = THREAD_REPLY_SCHEMA
+    # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
+    if harness.name == "codex" and sandbox_backend == "openshell":
+        eff_schema = None
+        user_prompt = _append_schema_instructions(user_prompt, THREAD_REPLY_SCHEMA)
+
+    stage_receipts: dict[str, dict[str, Any]] = {}
+    receipts_lock = threading.Lock()
+    executor_prepared = False
+
+    try:
+        if isinstance(active_executor, OpenShellExecutor):
+            executor_prepared = True
+            prep_receipt = (
+                active_executor.prepare(
+                    cwd=repo_path,
+                    head_sha=head_sha,
+                    cancel_token=cancel_event,
+                )
+                if use_sandbox_exec
+                else active_executor.prepare()
+            )
+            if prep_receipt is not None and (
+                prep_receipt.cancelled or prep_receipt.exit_code != 0
+            ):
+                reason = (
+                    "Thread reply verification cancelled during OpenShell sandbox setup."
+                    if prep_receipt.cancelled
+                    else (
+                        prep_receipt.stderr
+                        or f"OpenShell sandbox setup failed with exit code {prep_receipt.exit_code}."
+                    )
+                )
+                raise CoordinatorError(reason)
+        else:
+            prep_fn = getattr(active_executor, "prepare", None)
+            if callable(prep_fn):
+                executor_prepared = True
+                prep_fn()
+
+        cmd_executor = (
+            _make_stage_command_executor(
+                "thread_reply",
+                active_executor,
+                head_sha=head_sha,
+                cancel_event=cancel_event,
+                receipts_out=stage_receipts,
+                receipts_lock=receipts_lock,
+            )
+            if use_sandbox_exec
+            else None
+        )
+        _, artifact, raw_stdout, _, err_msg = _run_stage(
+            "thread_reply",
+            harness,
+            sys_prompt,
+            user_prompt,
+            repo_path,
+            timeout_s,
+            model,
+            effort,
+            json_schema=eff_schema,
+            cmd_executor=cmd_executor,
+            cancel_event=cancel_event,
+            sandbox_backend=sandbox_backend,
+            sandbox_workspace_dir=sandbox_workspace_dir,
+        )
+        if err_msg is not None or artifact.exit_code != 0:
+            raise CoordinatorError(
+                err_msg or f"thread_reply stage failed with exit code {artifact.exit_code}"
+            )
+        verdict = verify_thread_reply_verdict(
+            raw_stdout,
+            repo=repo_path,
+            head_sha=head_sha,
+            finding=finding,
+        )
+        formatted_reply = _format_thread_reply_body(finding, verdict)
+        return {
+            "ok": True,
+            "verdict": verdict.verdict,
+            "downgraded": verdict.downgraded,
+            "thread_reply_verdict": verdict.to_dict(),
+            "reply_markdown": formatted_reply,
+            "cited_path": verdict.cited_path,
+            "cited_line": verdict.cited_line,
+            "unreachability_proof": verdict.unreachability_proof,
+            "notes": list(verdict.notes),
+            "stage_receipt": stage_receipts.get("thread_reply"),
+        }
+    finally:
+        if executor_prepared:
+            cleanup_fn = getattr(active_executor, "cleanup", None)
+            if callable(cleanup_fn):
+                cleanup_fn()
+
+
 class ReviewCoordinator:
     """Durable queue worker coordinator with debounce, fork isolation, and cancel-in-flight."""
 
@@ -910,11 +1220,14 @@ class ReviewCoordinator:
         publisher: ReviewPublisher | None = None,
         checkout_manager: Any | None = None,
         review_runner: Callable[..., Mapping[str, Any]] | None = None,
+        thread_reply_runner: Callable[..., Mapping[str, Any]] | None = None,
+        harness_instances: Mapping[str, ReviewHarness] | None = None,
         executor_factory: Callable[[ReviewJob, SandboxConfig], SandboxExecutor] | None = None,
         repo_resolver: Callable[[ReviewJob], str | Path] | None = None,
         time_fn: Callable[[], float] | None = None,
     ) -> None:
         self.store = store
+        self.repo_index = RepoIndex(self.store)
         self.config = config or CoordinatorConfig()
         if review_runner is None:
             validate_coordinator_models(self.config)
@@ -926,6 +1239,8 @@ class ReviewCoordinator:
             repo_resolver=repo_resolver,
         )
         self._review_runner = review_runner or run_review_pipeline
+        self._thread_reply_runner = thread_reply_runner
+        self._harness_instances = dict(harness_instances) if harness_instances else {}
         self._executor_factory = executor_factory
         self._time_fn = time_fn or time.time
 
@@ -1044,6 +1359,7 @@ class ReviewCoordinator:
                 if run.job.repo_full_name == repo_full_name
                 and run.job.pr_number == pr_number
                 and (active_job_id is None or run.job.job_id != active_job_id)
+                and not is_reply_finding_job(run.job)
                 and not run.is_finalized()
             ]
         cancelled_ids: list[str] = []
@@ -1159,6 +1475,22 @@ class ReviewCoordinator:
             if isinstance(raw_body, str):
                 pr_body = raw_body
         return title, pr_body
+
+    def _extract_pr_state(self, job: ReviewJob) -> str:
+        payload = job.payload
+        pr_obj = payload.get("pull_request")
+        if isinstance(pr_obj, Mapping):
+            if pr_obj.get("merged") is True:
+                return "merged"
+            raw_state = str(pr_obj.get("state") or "").strip().lower()
+            if raw_state in {"open", "closed", "merged"}:
+                return raw_state
+        issue_obj = payload.get("issue")
+        if isinstance(issue_obj, Mapping):
+            raw_issue_state = str(issue_obj.get("state") or "").strip().lower()
+            if raw_issue_state in {"open", "closed"}:
+                return raw_issue_state
+        return "open"
 
     def _ensure_case_record(
         self,
@@ -1283,6 +1615,8 @@ class ReviewCoordinator:
             raise CoordinatorError(f"post_render_command failed ({proc.returncode}): {detail}")
 
     def _wait_prior_pr_run(self, job: ReviewJob) -> None:
+        if is_reply_finding_job(job):
+            return
         while not self._stop_event.is_set() and not self.store.is_superseded(job.job_id):
             with self._lock:
                 prior = [
@@ -1291,6 +1625,7 @@ class ReviewCoordinator:
                     if run.job.repo_full_name == job.repo_full_name
                     and run.job.pr_number == job.pr_number
                     and run.job.job_id != job.job_id
+                    and not is_reply_finding_job(run.job)
                     and not run.is_finalized()
                 ]
             if not prior:
@@ -1331,6 +1666,7 @@ class ReviewCoordinator:
         result: dict[str, Any] | None = None,
         publish_lock: threading.RLock,
         count_unsandboxed_reject: bool = False,
+        notify_publisher: bool = True,
     ) -> dict[str, Any]:
         clean_error = redact_text(raw_error)
         with publish_lock:
@@ -1350,13 +1686,14 @@ class ReviewCoordinator:
                 if run.cancel_event.is_set():
                     self._stats.cancelled += 1
                 self._stats.failed += 1
-            self._safe_publish(
-                "on_failed",
-                job,
-                clean_error,
-                result=result,
-                details_url=details_url,
-            )
+            if notify_publisher:
+                self._safe_publish(
+                    "on_failed",
+                    job,
+                    clean_error,
+                    result=result,
+                    details_url=details_url,
+                )
         return {
             "job_id": job.job_id,
             "repo_full_name": job.repo_full_name,
@@ -1375,6 +1712,259 @@ class ReviewCoordinator:
             self._in_flight[job.job_id] = run
         return run
 
+    def _resolve_parent_finding_fingerprint(
+        self,
+        job: ReviewJob,
+        *,
+        in_reply_to_id: int | None,
+    ) -> str | None:
+        if in_reply_to_id is None:
+            return None
+        getter = getattr(self.publisher, "get_pull_request_review_comment", None)
+        if not callable(getter):
+            return None
+        raw_parent = getter(job, comment_id=in_reply_to_id)
+        if not isinstance(raw_parent, Mapping):
+            return None
+        if not is_trusted_bot_comment_author(raw_parent, bot_mention=self.config.bot_mention):
+            return None
+        return extract_finding_fingerprint(raw_parent.get("body"))
+
+    def _resolve_thread_reply_stage_settings(self) -> tuple[str, str | None, str | None]:
+        stage_harnesses = self.config.stage_harnesses or {}
+        h_name = (
+            stage_harnesses.get("thread_reply")
+            or stage_harnesses.get("verifier_judge")
+            or self.config.harness_name
+        )
+        stage_models = dict(self.config.stage_models or {})
+        if "thread_reply" not in stage_models and "verifier_judge" in stage_models:
+            stage_models["thread_reply"] = stage_models["verifier_judge"]
+        eff_model = resolve_stage_model(
+            "thread_reply",
+            h_name,
+            default_harness=self.config.harness_name,
+            model=self.config.model,
+            harness_models=self.config.harness_models,
+            stage_models=stage_models,
+        )
+        stage_efforts = self.config.stage_efforts or {}
+        eff_effort = (
+            stage_efforts.get("thread_reply")
+            or stage_efforts.get("verifier_judge")
+            or self.config.effort
+        )
+        return h_name, eff_model, eff_effort
+
+    def _execute_reply_finding_job(
+        self,
+        run: InFlightRun,
+        job: ReviewJob,
+        *,
+        publish_lock: threading.RLock,
+    ) -> dict[str, Any]:
+        case_id, _ = self.store.get_or_create_pr_case(job.repo_full_name, job.pr_number)
+        details_url = self.build_details_url(case_id)
+        run.case_id = case_id
+        run.details_url = details_url
+
+        if (
+            self.config.sandbox_backend != "openshell"
+            and not self.config.allow_unsandboxed_reviews
+            and not all_stage_harnesses_mock(self.config)
+        ):
+            reason = (
+                "external_review_requires_openshell: PR reviews in 'serve' require "
+                "sandbox_backend='openshell' unless allow_unsandboxed_reviews=True."
+            )
+            return self._finalize_failure(
+                run,
+                job,
+                reason,
+                case_id=case_id,
+                details_url=details_url,
+                publish_lock=publish_lock,
+                count_unsandboxed_reject=True,
+                notify_publisher=False,
+            )
+
+        _validate_repo_full_name(job.repo_full_name)
+        case_dir = self._resolve_case_dir(case_id)
+
+        prepared: PreparedCheckout | None = None
+        cm_exit: Callable[[], None] | None = None
+        result: dict[str, Any] | None = None
+
+        try:
+            rc_meta = extract_review_comment_metadata(
+                job.payload, bot_mention=self.config.bot_mention
+            )
+            fingerprint = rc_meta.finding_fingerprint
+            if fingerprint is None:
+                fingerprint = self._resolve_parent_finding_fingerprint(
+                    job, in_reply_to_id=rc_meta.in_reply_to_id
+                )
+            if not fingerprint:
+                raise CoordinatorError(
+                    f"Unable to resolve anvil-review finding fingerprint for comment {rc_meta.comment_id}"
+                )
+
+            finding = _lookup_finding_in_case(case_dir, fingerprint)
+            if finding is None:
+                raise CoordinatorError(
+                    f"Finding {fingerprint!r} not found in Case File {case_id}"
+                )
+
+            prepared, cm_exit = self._prepare_checkout(job)
+            if run.cancel_event.is_set():
+                return self._finalize_failure(
+                    run,
+                    job,
+                    "Thread reply verification cancelled before execution.",
+                    case_id=case_id,
+                    details_url=details_url,
+                    publish_lock=publish_lock,
+                    notify_publisher=False,
+                )
+
+            sandbox_cfg = self.config.sandbox_config or SandboxConfig(
+                backend=self.config.sandbox_backend
+            )
+            if sandbox_cfg.backend != self.config.sandbox_backend:
+                raise CoordinatorError(
+                    f"sandbox_config.backend ({sandbox_cfg.backend!r}) must match "
+                    f"sandbox_backend ({self.config.sandbox_backend!r})."
+                )
+            if self._executor_factory is not None:
+                sandbox_executor = self._executor_factory(job, sandbox_cfg)
+            else:
+                sandbox_executor = create_executor(sandbox_cfg)
+            run.register_cancel_callback(sandbox_executor.cancel)
+
+            h_name, eff_model, eff_effort = self._resolve_thread_reply_stage_settings()
+            harness_instance = self._harness_instances.get(
+                "thread_reply"
+            ) or self._harness_instances.get(h_name)
+            runner = self._thread_reply_runner or run_thread_reply_check
+            raw_result = runner(
+                repo=prepared.checkout_dir,
+                head_sha=prepared.head_ref,
+                finding=finding,
+                reply_body=rc_meta.body,
+                repo_name=job.repo_full_name,
+                harness_name=h_name,
+                model=eff_model,
+                effort=eff_effort,
+                timeout_s=self.config.timeout_s,
+                sandbox_backend=self.config.sandbox_backend,
+                sandbox_config=sandbox_cfg,
+                executor=sandbox_executor,
+                cancel_event=run.cancel_event,
+                harness_instance=harness_instance,
+            )
+            result = dict(raw_result)
+        except Exception as exc:
+            error_msg = redact_text(f"{type(exc).__name__}: {exc}")
+            return self._finalize_failure(
+                run,
+                job,
+                error_msg,
+                case_id=case_id,
+                details_url=details_url,
+                result=result,
+                publish_lock=publish_lock,
+                notify_publisher=False,
+            )
+        finally:
+            if prepared is not None and prepared.cleanup is not None:
+                try:
+                    prepared.cleanup()
+                except Exception as cleanup_exc:  # pragma: no cover - defensive cleanup
+                    _LOGGER.warning(
+                        "Failed to clean up ephemeral checkout %s: %s",
+                        prepared.checkout_dir,
+                        redact_text(str(cleanup_exc)),
+                    )
+            if cm_exit is not None:
+                try:
+                    cm_exit()
+                except Exception as cm_exc:  # pragma: no cover - defensive cleanup
+                    _LOGGER.warning(
+                        "Checkout context cleanup failed: %s",
+                        redact_text(str(cm_exc)),
+                    )
+
+        assert result is not None
+        if run.cancel_event.is_set() or not bool(result.get("ok", True)):
+            error_msg = redact_text(
+                str(result.get("error") or "Thread reply verification failed.")
+            )
+            return self._finalize_failure(
+                run,
+                job,
+                error_msg,
+                case_id=case_id,
+                details_url=details_url,
+                result=result,
+                publish_lock=publish_lock,
+                notify_publisher=False,
+            )
+
+        with publish_lock:
+            recorded = self.store.complete_job(job.job_id, status="completed")
+            if not recorded:
+                return self._finalize_failure(
+                    run,
+                    job,
+                    "Failed to transition running reply_finding job to completed.",
+                    case_id=case_id,
+                    details_url=details_url,
+                    result=result,
+                    publish_lock=publish_lock,
+                    notify_publisher=False,
+                )
+            run.mark_finalized()
+            with self._lock:
+                self._stats.completed += 1
+
+            reply_body = str(result.get("reply_markdown") or "").strip()
+            reply_target_id = rc_meta.in_reply_to_id or rc_meta.comment_id
+            publish_result: dict[str, Any] | None = None
+            if reply_body and callable(
+                getattr(self.publisher, "publish_review_comment_reply", None)
+            ):
+                ok_pub, publish_result = self._safe_publish_with_status(
+                    "publish_review_comment_reply",
+                    job,
+                    comment_id=reply_target_id,
+                    body=reply_body,
+                )
+                if (
+                    ok_pub
+                    and isinstance(publish_result, Mapping)
+                    and publish_result.get("status") == "error"
+                ):
+                    with self._lock:
+                        self._stats.publish_errors += 1
+
+        return {
+            "job_id": job.job_id,
+            "repo_full_name": job.repo_full_name,
+            "pr_number": job.pr_number,
+            "head_sha": job.head_sha,
+            "status": "completed",
+            "action": "reply_finding",
+            "case_id": case_id,
+            "details_url": details_url,
+            "comment_id": rc_meta.comment_id,
+            "fingerprint": fingerprint,
+            "verdict": result.get("verdict"),
+            "downgraded": bool(result.get("downgraded", False)),
+            "reply_result": publish_result,
+            "error": None,
+            "result": result,
+        }
+
     def _execute_job(
         self,
         job: ReviewJob,
@@ -1387,6 +1977,9 @@ class ReviewCoordinator:
         publish_lock = self._get_pr_publish_lock(job.repo_full_name, job.pr_number)
 
         try:
+            if is_reply_finding_job(job):
+                return self._execute_reply_finding_job(run, job, publish_lock=publish_lock)
+
             self._wait_prior_pr_run(job)
 
             if run.superseded or self.store.is_superseded(job.job_id):
@@ -1469,6 +2062,12 @@ class ReviewCoordinator:
                     return self._superseded_outcome(job, case_id, details_url)
 
                 effective_tier = job.tier_override or self.config.tier
+                pr_state = self._extract_pr_state(job)
+                run_verification_plan = bool(
+                    self.config.generate_verification_plan
+                    or job.action_reason == "issue_comment.test_plan"
+                    or getattr(job, "verification_plan_requested", False)
+                )
                 raw_result = self._review_runner(
                     repo=prepared.checkout_dir,
                     base_ref=prepared.base_ref,
@@ -1482,6 +2081,8 @@ class ReviewCoordinator:
                     stage_models=self.config.stage_models,
                     stage_efforts=self.config.stage_efforts,
                     allow_default_model=self.config.allow_default_model,
+                    escalation_stage_model=self.config.escalation_stage_model,
+                    generate_verification_plan=run_verification_plan,
                     title=pr_title,
                     timeout_s=self.config.timeout_s,
                     max_workers=self.config.stage_max_workers,
@@ -1493,6 +2094,11 @@ class ReviewCoordinator:
                     include_language_hints=self.config.include_language_hints,
                     pr_body=pr_body,
                     strict_specialists=self.config.strict_specialists,
+                    include_repo_activity=self.config.include_repo_activity,
+                    repo_index=self.repo_index,
+                    repo_full_name=job.repo_full_name,
+                    pr_number=job.pr_number,
+                    pr_state=pr_state,
                 )
                 result = dict(raw_result)
 

@@ -3063,7 +3063,7 @@ def test_package_version_parity() -> None:
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project_version = pyproject_data["project"]["version"]
-    assert project_version == "2.2.0"
+    assert project_version == "2.3.0"
     assert anvil_review.__version__ == project_version
     assert github_client._USER_AGENT == f"anvil-review/{project_version}"
 
@@ -3460,4 +3460,172 @@ def test_cli_run_host_exit3_guards_validate_and_cleanup(
     wt_res = json.loads(capsys.readouterr().out)
     assert wt_res["status"] == "failed"
     assert not (wt_out / ".host").exists()
+
+
+def test_cli_run_evidence_provenance_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = build_parser()
+    args_default = parser.parse_args(
+        ["run", "--repo", ".", "--base", "HEAD~1", "--out", str(tmp_path / "o1")]
+    )
+    assert args_default.evidence_provenance is False
+
+    args_enabled = parser.parse_args(
+        [
+            "run",
+            "--repo",
+            ".",
+            "--base",
+            "HEAD~1",
+            "--out",
+            str(tmp_path / "o2"),
+            "--evidence-provenance",
+        ]
+    )
+    assert args_enabled.evidence_provenance is True
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_pipeline(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "case_id": "c1",
+            "round_number": 1,
+            "head_sha": "abcdef123456",
+            "status": "completed",
+            "tier": "light",
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run_pipeline)
+    repo, base_sha = _init_sample_repo(tmp_path)
+    rc = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out"),
+            "--harness",
+            "mock",
+            "--evidence-provenance",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert captured["run_evidence_provenance"] is True
+
+
+def test_cli_m12_escalation_stage_model_and_verification_plan_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = build_parser()
+    run_args = parser.parse_args(
+        [
+            "run",
+            "--repo",
+            ".",
+            "--base",
+            "HEAD~1",
+            "--out",
+            str(tmp_path / "run-out"),
+            "--escalation-stage-model",
+            "claude-opus-escalated",
+            "--verification-plan",
+        ]
+    )
+    assert run_args.escalation_stage_model == "claude-opus-escalated"
+    assert run_args.verification_plan is True
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_pipeline(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "case_id": "c-m12",
+            "round_number": 1,
+            "head_sha": "abcdef123456",
+            "status": "completed",
+            "tier": "light",
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run_pipeline)
+    repo, base_sha = _init_sample_repo(tmp_path)
+    rc = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-m12"),
+            "--harness",
+            "mock",
+            "--escalation-stage-model",
+            "claude-opus-escalated",
+            "--verification-plan",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert captured["escalation_stage_model"] == "claude-opus-escalated"
+    assert captured["generate_verification_plan"] is True
+
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_m12")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+    serve_rc = main(
+        [
+            "serve",
+            "--harness",
+            "claude",
+            "--model",
+            "claude-sonnet-base",
+            "--escalation-stage-model",
+            "claude-opus-escalated",
+            "--sandbox-backend",
+            "openshell",
+            "--cases-dir",
+            str(tmp_path / "cases-m12"),
+            "--db-path",
+            str(tmp_path / "queue-m12.sqlite3"),
+            "--check-config",
+            "--json",
+        ]
+    )
+    assert serve_rc == 0
+    serve_out = json.loads(capsys.readouterr().out)
+    assert serve_out["escalation_stage_model"] == "claude-opus-escalated"
+
+
 

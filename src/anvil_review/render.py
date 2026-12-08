@@ -31,7 +31,9 @@ _STAGE_TITLES: dict[str, str] = {
     "correctness_invariants": "Code Correctness & Invariants",
     "contracts_gates": "Contracts, Docs & Gates",
     "code_correctness": "Code Correctness & Invariants",
+    "evidence_provenance": "Evidence & Claim Provenance",
     "verifier_judge": "Skeptical Verification Judge",
+    "verification_plan": "Post-Approve Verification Plan",
 }
 
 _SAFE_LANG_RE = re.compile(r"^[A-Za-z0-9_+-]{1,32}$")
@@ -1264,6 +1266,123 @@ def _escape_markdown_html(text: str) -> str:
     return text.replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _extract_security_audit(rnd: RoundRecord) -> dict[str, Any] | None:
+    raw = rnd.diff_summary.get("security_audit") if isinstance(rnd.diff_summary, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return None
+    raw_count = raw.get("neutralized_markers_count", 0)
+    neutralized = (
+        int(raw_count)
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0
+        else 0
+    )
+    return {
+        "base_sha_policy_isolated": bool(raw.get("base_sha_policy_isolated", True)),
+        "pr_body_blind_code_isolated": bool(raw.get("pr_body_blind_code_isolated", True)),
+        "repo_activity_fenced": bool(raw.get("repo_activity_fenced", False)),
+        "neutralized_markers_count": neutralized,
+    }
+
+
+def _format_security_audit_text(audit: Mapping[str, Any]) -> str:
+    base_iso = "yes" if audit.get("base_sha_policy_isolated") else "no"
+    blind_iso = "yes" if audit.get("pr_body_blind_code_isolated") else "no"
+    fenced = "yes" if audit.get("repo_activity_fenced") else "no"
+    neutralized = int(audit.get("neutralized_markers_count", 0))
+    return (
+        f"base_sha policy isolated (`{base_iso}`) · "
+        f"blind code stages (`pr_body` excluded: `{blind_iso}`) · "
+        f"repo activity fenced (`{fenced}`) · "
+        f"neutralized markers: `{neutralized}`"
+    )
+
+
+def _extract_verification_plan_info(rnd: RoundRecord) -> dict[str, Any] | None:
+    raw_vr = rnd.verification_report
+    raw_vp = raw_vr.get("verification_plan") if isinstance(raw_vr, Mapping) else None
+    if not isinstance(raw_vp, Mapping):
+        return None
+
+    def _str_list(key: str) -> list[str]:
+        val = raw_vp.get(key)
+        if not isinstance(val, list):
+            return []
+        return [str(x).strip() for x in val if isinstance(x, str) and x.strip()]
+
+    return {
+        "summary": str(raw_vp.get("summary") or "").strip(),
+        "ab_configurations": _str_list("ab_configurations"),
+        "repo_commands": _str_list("repo_commands"),
+        "observability_metrics": _str_list("observability_metrics"),
+        "referenced_files": _str_list("referenced_files"),
+        "stop_criteria": _str_list("stop_criteria"),
+    }
+
+
+def _render_verification_plan_html(vp: Mapping[str, Any]) -> str:
+    parts = [
+        '<section class="finding-section">',
+        "<h3>Post-Approve Verification Plan</h3>",
+        '<div class="card">',
+    ]
+    summary = str(vp.get("summary") or "").strip()
+    if summary:
+        parts.append(markdown_to_html(summary))
+    sections = (
+        ("ab_configurations", "A/B Configurations", False),
+        ("repo_commands", "Repository Commands", True),
+        ("observability_metrics", "Observability Metrics", True),
+        ("referenced_files", "Verified Referenced Files", True),
+        ("stop_criteria", "Stop / Do-Not-Run Criteria", False),
+    )
+    for key, heading, is_code in sections:
+        items = vp.get(key) or []
+        if not items:
+            continue
+        li_items = "".join(
+            f"<li><code>{html.escape(str(item), quote=True)}</code></li>"
+            if is_code
+            else f"<li>{_inline_html(str(item))}</li>"
+            for item in items
+        )
+        parts.append(f"<p><strong>{html.escape(heading, quote=True)}:</strong></p><ul>{li_items}</ul>")
+    parts.append("</div></section>")
+    return "".join(parts)
+
+
+def _render_verification_plan_md_lines(vp: Mapping[str, Any], *, compact: bool = False) -> list[str]:
+    out = ["", "### Post-Approve Verification Plan"]
+    summary = str(vp.get("summary") or "").strip()
+    if summary:
+        if compact:
+            out.append(_escape_markdown_html(_collapse_single_line(summary, max_len=280)))
+        else:
+            out.extend([_escape_markdown_html(summary), ""])
+    limit = 5 if compact else None
+    sections = (
+        ("ab_configurations", "A/B Configurations", False),
+        ("repo_commands", "Repository Commands", True),
+        ("observability_metrics", "Observability Metrics", True),
+        ("referenced_files", "Verified Referenced Files", True),
+        ("stop_criteria", "Stop / Do-Not-Run Criteria", False),
+    )
+    for key, heading, is_code in sections:
+        items = list(vp.get(key) or [])
+        if limit is not None:
+            items = items[:limit]
+        if not items:
+            continue
+        out.append(f"- **{heading}:**")
+        for item in items:
+            if is_code:
+                out.append(f"  - `{_inline_code_text(str(item), max_len=160)}`")
+            else:
+                out.append(
+                    f"  - {_escape_markdown_html(_collapse_single_line(str(item), max_len=240))}"
+                )
+    return out
+
+
 def _render_charter_gate_banner_html(charter_info: Mapping[str, Any]) -> str:
     parts = [
         '<div class="banner info">',
@@ -1368,6 +1487,12 @@ def format_pr_comment(
             f"(`execution_mode={_inline_code_text(target_round.execution_mode)}`)"
         )
 
+    security_audit = _extract_security_audit(target_round)
+    if security_audit is not None:
+        lines.append(
+            f"- **Untrusted-Content Audit:** {_format_security_audit_text(security_audit)}"
+        )
+
     charter_info = _extract_charter_gate_info(target_round)
     if charter_info is not None:
         lines.append(
@@ -1459,6 +1584,10 @@ def format_pr_comment(
             ["", "### Summary", _collapse_single_line(report.summary_markdown, max_len=280)]
         )
 
+    vp_info = _extract_verification_plan_info(target_round)
+    if vp_info is not None:
+        lines.extend(_render_verification_plan_md_lines(vp_info, compact=True))
+
     return "\n".join(lines) + "\n"
 
 
@@ -1490,6 +1619,9 @@ def _render_round_md_lines(
         out.append(f"- **Sandbox receipt:** custody_verified={custody}, teardown_status={teardown}")
     if rnd.policy_warnings:
         out.append(f"- **Policy warnings:** {'; '.join(rnd.policy_warnings)}")
+    security_audit = _extract_security_audit(rnd)
+    if security_audit is not None:
+        out.append(f"- **Untrusted-Content Audit:** {_format_security_audit_text(security_audit)}")
     out.append(
         f"- **Counts:** blockers={counts['blockers']}, should_fix={counts['should_fix']}, "
         f"subtract={counts['subtract']}, nits={counts['nits']}, verified={counts['verified']}, "
@@ -1588,6 +1720,10 @@ def _render_round_md_lines(
     if stage_links:
         out.append("### Stage Reports")
         out.extend(stage_links)
+        out.append("")
+    vp_info = _extract_verification_plan_info(rnd)
+    if vp_info is not None:
+        out.extend(_render_verification_plan_md_lines(vp_info, compact=False))
         out.append("")
     return out
 
@@ -1869,6 +2005,27 @@ def render_case_bundle(
                 )
 
             dropped_html = _render_dropped_audit_html(rnd, report, counts)
+            vp_info = _extract_verification_plan_info(rnd)
+            vp_html = _render_verification_plan_html(vp_info) if vp_info is not None else ""
+            security_audit = _extract_security_audit(rnd)
+            audit_badge_html = ""
+            audit_line_html = ""
+            if security_audit is not None:
+                neut_count = int(security_audit["neutralized_markers_count"])
+                audit_cls = "warn" if neut_count > 0 else "ok"
+                audit_badge_html = (
+                    f'<span class="badge {audit_cls}">'
+                    f"audit: base_sha+blind · neutralized={neut_count}</span>"
+                )
+                audit_line_html = (
+                    '<div class="banner info">'
+                    "<strong>Untrusted-Content Audit:</strong> "
+                    f"base-SHA policy isolated (<code>{'yes' if security_audit['base_sha_policy_isolated'] else 'no'}</code>) · "
+                    f"blind code stages / <code>pr_body</code> excluded (<code>{'yes' if security_audit['pr_body_blind_code_isolated'] else 'no'}</code>) · "
+                    f"repo activity fenced (<code>{'yes' if security_audit['repo_activity_fenced'] else 'no'}</code>) · "
+                    f"neutralized markers: <code>{neut_count}</code>"
+                    "</div>"
+                )
             stages_table = (
                 "<table><thead><tr><th>Stage</th><th>Harness</th><th>Model</th><th>Status</th>"
                 "<th>Duration</th><th>Report</th></tr></thead>"
@@ -1887,6 +2044,7 @@ def render_case_bundle(
                 f'<span class="badge muted">sandbox: {html.escape(rnd.sandbox_backend, quote=True)}</span>'
                 f'<span class="badge {custody_cls}">custody: {html.escape(custody_txt, quote=True)}</span>'
                 f'<span class="badge muted">teardown: {html.escape(teardown_val, quote=True)}</span>'
+                f"{audit_badge_html}"
                 f"</div>"
                 f'<p class="meta">Head <code>{html.escape(rnd.head_sha[:12], quote=True)}</code> · '
                 f'Base <code>{html.escape(rnd.base_sha[:12], quote=True)}</code> · '
@@ -1894,7 +2052,7 @@ def render_case_bundle(
                 f'Mode <code>{html.escape(rnd.execution_mode, quote=True)}</code> · '
                 f'Delta <code>{html.escape(rnd.delta_mode, quote=True)}</code> · '
                 f"{html.escape(rnd.created_at, quote=True)}</p>"
-                f"{host_banner_html}{charter_banner_html}{banner_html}{warnings_html}{counts_html}{findings_html}{dropped_html}{stages_table}"
+                f"{audit_line_html}{host_banner_html}{charter_banner_html}{banner_html}{warnings_html}{counts_html}{findings_html}{vp_html}{dropped_html}{stages_table}"
                 f"</div>"
             )
 

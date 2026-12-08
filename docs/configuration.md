@@ -4,7 +4,7 @@ Anvil Review separates configuration by **who is trusted to set it**:
 
 | Layer | Who controls it | Where it lives | What it controls |
 | --- | --- | --- | --- |
-| Repository policy | Repository maintainers | `.anvil-review.toml`, read **only from the base commit** | Ignored paths, inline comment budget, tier thresholds, suppressions, contract/charter docs, opt-in Charter Gate |
+| Repository policy | Repository maintainers | `.anvil-review.toml`, read **only from the base commit** | Ignored paths, inline comment budget, tier thresholds, suppressions, contract/charter docs, opt-in Charter Gate, `[labels]` taxonomy |
 | Operator settings | Whoever runs `anvil-review` | CLI flags and environment variables | Harnesses, models, reasoning effort, sandboxing, server and GitHub App settings |
 
 A pull request can never change how it is reviewed: the policy file is read from `base_sha`, and model or harness selection is never read from any repository file.
@@ -57,6 +57,11 @@ max_bytes = 8192
 enabled = false
 tiers = ["light", "standard", "deep"]
 max_subsystems = 4
+
+# Optional PR label classification rules (v2.3+): label = [glob, ...].
+[labels]
+security = ["src/auth/**", ".github/workflows/**"]
+docs = ["docs/**", "*.md"]
 ```
 
 Invalid values never abort a review: the loader records a `policy_config_invalid_field` warning and falls back to the default for that key.
@@ -78,6 +83,7 @@ Invalid values never abort a review: the loader records a `policy_config_invalid
 | `charter_gate.enabled` | `bool` | `false` | Enables opt-in Stage 0.5 Charter & Scope Early-Stop Gate before Stage 1/2/3. |
 | `charter_gate.tiers` | `list[str]` | `["light", "standard", "deep"]` | Subset of `{"light", "standard", "deep"}` on which `charter_gate` runs when enabled. |
 | `charter_gate.max_subsystems` | `int \| null` | `None` | Optional positive integer threshold surfaced to Stage 0.5 when assessing surface spread across subsystems. |
+| `labels` | `table[str, list[str]]` | `{}` | Optional `[labels]` map of PR label name (`<= 50` chars, no control chars) to non-empty path-glob lists matched against `active_files` (`classify_labels`). |
 
 Threshold invariant: `light_max_lines <= deep_min_lines` and `light_max_files <= deep_min_files`; violations fall back to defaults with a `policy_config_invalid_field` warning.
 
@@ -121,7 +127,7 @@ Model, harness, and reasoning-effort bindings come exclusively from operator CLI
   2. `--harness-model HARNESS=MODEL` (`harness_models[resolved_harness]` or `ANVIL_REVIEW_MODEL_<HARNESS>`)
   3. `--model MODEL` (or `ANVIL_REVIEW_MODEL`) **only** when `resolved_harness == --harness` (the default model never leaks across mixed harnesses selected via `--stage-harness`).
 - **Effort precedence:** `--stage-effort STAGE=EFFORT` -> `--effort EFFORT` -> harness default.
-- **Fail-closed default:** Non-`mock` stages (`explorer`, Stage 2 specialists, Stage 3 `verifier_judge`) reject execution with exit code `2` if no explicit model resolves, unless `--allow-default-model` is explicitly set (`skip` tiers require zero LLM calls and do not trigger the check).
+- **Fail-closed default:** Non-`mock` stages (`explorer`, Stage 2 specialists, opt-in `evidence_provenance`, Stage 3 `verifier_judge`, Stage 3.5 `verification_plan`, plus `serve`'s `thread_reply` stage which falls back to `verifier_judge` when unset) reject execution with exit code `2` if no explicit model resolves, unless `--allow-default-model` is explicitly set (`skip` tiers require zero LLM calls and do not trigger the check). Explicit `--escalation-stage-model` validates model-name hygiene and overrides Stage 3 `verifier_judge` only on deterministic `medium_high` risk rounds when `verifier_judge` uses the default `--harness` (and neither `--stage-model verifier_judge=...` nor `host` is set).
 - **Asymmetric allocation & verification independence:** Consistent with two-stage verification systems (ByteDance BitsAI-CR, Anthropic Code Review, SWR-Bench), operators can pin fast/medium models or lower reasoning efforts on Stage 2 specialists and a frontier adversarial model (or different vendor harness via `--stage-harness verifier_judge=... --harness-model ...`) on Stage 3 `verifier_judge` (see [`benchmarks/asymmetric-speed-matrix.example.toml`](../benchmarks/asymmetric-speed-matrix.example.toml)), while capturing runtime-reported `resolved_model` telemetry in `round.json` and Case File HTML/Markdown tables.
 - **Local-endpoint concurrency presets:** Pass `--concurrency-preset local-serialized` (or set `concurrency_preset = "local-serialized"` in a comparison matrix / `--candidate`) when targeting single-GPU local inference endpoints (`anvil/`, `local/`, `ollama/`, `vllm/`, `sglang/`, `llamacpp/`, `llama.cpp/`, `lmstudio/`, `mlx/`, `127.0.0.1`, `::1`) to serialize Stage 2 (`max_workers = 1`); omitted `max_workers` in matrix candidates auto-serializes when Stage 2 targets a local endpoint, and running local endpoints with `max_workers > 2` emits a concurrency warning.
 - **Host-delegated pinning (`run --harness host`):** `host` follows the exact same per-stage CLI/explicit model and effort pinning rules (`--model`, `--harness-model host=...`, `--stage-model`, `--stage-effort`) and requires `--trust trusted` (default) without `--sandbox-backend openshell`.

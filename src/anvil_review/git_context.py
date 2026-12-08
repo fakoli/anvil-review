@@ -1013,3 +1013,55 @@ def collect_diff_context(
         truncated_files=truncated_files,
         delta_mode=delta_mode,
     )
+
+
+def collect_touched_file_commits(
+    repo: str | Path,
+    base_sha: str,
+    active_files: Sequence[str],
+    *,
+    max_commits: int = 5,
+) -> list[str]:
+    """Return up to ``max_commits`` ``--oneline`` commits at ``base_sha`` touching ``active_files``.
+
+    Validates ``base_sha`` and filters ``active_files`` with :func:`is_safe_repo_relpath`.
+    Returns ``[]`` gracefully when no safe paths remain, no matching commits exist, or
+    ``repo`` / ``base_sha`` is not in a valid git state.
+    """
+    _validate_git_ref(base_sha, allow_worktree=False)
+    if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits <= 0:
+        return []
+
+    safe_files = list(
+        dict.fromkeys(p for p in active_files if isinstance(p, str) and is_safe_repo_relpath(p))
+    )
+    if not safe_files:
+        return []
+
+    repo_path = Path(repo).resolve()
+    if not repo_path.is_dir():
+        return []
+
+    try:
+        proc = _git_run(
+            repo_path,
+            [
+                "--literal-pathspecs",
+                "log",
+                "-n",
+                str(max_commits),
+                "--oneline",
+                "--no-decorate",
+                "--end-of-options",
+                base_sha,
+                "--",
+                *safe_files,
+            ],
+            timeout_s=_DEFAULT_GIT_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
