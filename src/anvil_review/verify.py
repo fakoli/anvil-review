@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from typing import Any
@@ -3031,7 +3031,62 @@ _GENERIC_CALL_NAMES = frozenset(
         "zip",
     }
 )
-_NON_CODE_CITATION_EXTENSIONS = frozenset({".md", ".rst", ".txt", ".adoc"})
+_SOURCE_CODE_CITATION_EXTENSIONS = frozenset(
+    {
+        ".bash",
+        ".c",
+        ".cc",
+        ".cjs",
+        ".cpp",
+        ".cs",
+        ".cxx",
+        ".go",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".java",
+        ".js",
+        ".jsx",
+        ".kt",
+        ".kts",
+        ".mjs",
+        ".php",
+        ".py",
+        ".pyi",
+        ".rb",
+        ".rs",
+        ".scala",
+        ".sh",
+        ".swift",
+        ".ts",
+        ".tsx",
+        ".zsh",
+    }
+)
+_COMMENT_AND_STRING_RE = re.compile(
+    r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|/\*[\s\S]*?\*/'
+    r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\\n])*`'
+    r'|(?:#|//|-- )[^\n]*'
+)
+
+
+def _is_test_citation_path(relpath: str) -> bool:
+    parts = PurePosixPath(relpath).parts
+    lowered_dirs = {p.lower() for p in parts[:-1]}
+    if lowered_dirs & {"test", "tests", "__tests__", "spec", "specs"}:
+        return True
+    name_lower = (parts[-1] if parts else "").lower()
+    stem_lower = PurePosixPath(name_lower).stem
+    return (
+        name_lower.startswith("test_")
+        or stem_lower.endswith("_test")
+        or stem_lower.endswith(".test")
+        or stem_lower.endswith(".spec")
+    )
+
+
+def _strip_code_comments_and_strings(text: str) -> str:
+    return _COMMENT_AND_STRING_RE.sub(" ", text)
 
 
 def _read_git_blob_lines(
@@ -3091,25 +3146,32 @@ def _is_cited_path_linked_to_finding(
             enclosing_sym = m.group(1)
             break
 
+    block_end_idx: int | None = None
+    if enclosing_idx is not None:
+        def_line = finding_lines[enclosing_idx]
+        def_indent = len(def_line) - len(def_line.lstrip())
+        block_end_idx = enclosing_idx
+        for idx in range(enclosing_idx + 1, min(len(finding_lines), enclosing_idx + 200)):
+            raw = finding_lines[idx]
+            stripped = raw.lstrip()
+            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                continue
+            indent = len(raw) - len(stripped)
+            if indent <= def_indent:
+                break
+            block_end_idx = idx
+
+        # If a dedent ended the block before the finding starts, it is a module-level
+        # finding outside that earlier function.
+        if start_idx > block_end_idx:
+            enclosing_idx = None
+            enclosing_sym = None
+            block_end_idx = None
+        elif end_idx - 1 > block_end_idx:
+            block_end_idx = min(len(finding_lines) - 1, end_idx - 1)
+
     if verified_path == norm_finding_path:
-        if enclosing_idx is not None:
-            def_line = finding_lines[enclosing_idx]
-            def_indent = len(def_line) - len(def_line.lstrip())
-            block_end_idx = max(enclosing_idx, end_idx - 1)
-            for idx in range(enclosing_idx + 1, min(len(finding_lines), enclosing_idx + 200)):
-                raw = finding_lines[idx]
-                stripped = raw.lstrip()
-                if not stripped or stripped.startswith(("#", "//", "/*", "*")):
-                    if idx >= block_end_idx:
-                        block_end_idx = idx
-                    continue
-                indent = len(raw) - len(stripped)
-                if indent <= def_indent:
-                    if idx < end_idx:
-                        block_end_idx = end_idx - 1
-                        continue
-                    break
-                block_end_idx = idx
+        if enclosing_idx is not None and block_end_idx is not None:
             span_start = max(enclosing_idx + 1, finding.line_start - 80)
             span_end = min(block_end_idx + 1, finding.line_end + 80)
             return span_start <= verified_line <= span_end
@@ -3118,7 +3180,10 @@ def _is_cited_path_linked_to_finding(
         window_end = min(len(finding_lines), finding.line_end + 15)
         return window_start <= verified_line <= window_end
 
-    if Path(verified_path).suffix.lower() in _NON_CODE_CITATION_EXTENSIONS:
+    if (
+        PurePosixPath(verified_path).suffix.lower() not in _SOURCE_CODE_CITATION_EXTENSIONS
+        or _is_test_citation_path(verified_path)
+    ):
         return False
 
     cited_lines = _read_git_blob_lines(repo_path, head_rev, verified_path)
@@ -3149,18 +3214,15 @@ def _is_cited_path_linked_to_finding(
 
     cite_win_top = max(0, verified_line - 1 - 10)
     cite_win_bot = min(len(cited_lines), verified_line + 10)
-    code_lines = [
-        line
-        for line in cited_lines[cite_win_top:cite_win_bot]
-        if line.strip() and not line.lstrip().startswith(("#", "//", "/*", "*", "<!--", "-- "))
-    ]
-    if not code_lines:
+    stripped_code = _strip_code_comments_and_strings(
+        "\n".join(cited_lines[cite_win_top:cite_win_bot])
+    )
+    if not stripped_code.strip():
         return False
-    cited_window_text = "\n".join(code_lines)
     pattern = re.compile(
         r"\b(?:" + "|".join(re.escape(sym) for sym in sorted(symbols)) + r")\b"
     )
-    return pattern.search(cited_window_text) is not None
+    return pattern.search(stripped_code) is not None
 
 
 @dataclass(slots=True)

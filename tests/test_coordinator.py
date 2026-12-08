@@ -2627,5 +2627,10 @@ def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
         assert stdin_prompt is not None
         assert "Return ONLY a single ```json fenced code block" in stdin_prompt
         assert '"unreachability_proof"' in stdin_prompt
+
+        # Non-existent repo or failing git call inside _read_head_context_excerpt degrades to "".
+        from anvil_review.coordinator import _read_head_context_excerpt
+
+        assert _read_head_context_excerpt(tmp_path / "missing-repo", head_sha, finding) == ""
     finally:
         store.close()

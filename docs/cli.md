@@ -41,7 +41,7 @@ anvil-review run ... \
   --stage-effort verifier_judge=high
 ```
 
-Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), and `verifier_judge`. See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
+Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for example `correctness_invariants`), `verifier_judge`, and (on `serve` PR review-thread replies) `thread_reply` (which falls back to `verifier_judge` when unset). See [Configuration](configuration.md#model-and-effort-pinning) for precedence rules.
 
 ---
 
@@ -137,13 +137,13 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--max-webhook-body-bytes BYTES` | `1048576` | Maximum allowed webhook request body size in bytes. |
 | `--max-workers MAX_WORKERS` | `2` | Maximum concurrent PR review jobs. |
 | `--harness HARNESS` | `"claude"` | Default CLI harness. |
-| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
+| `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable; `serve` also supports `thread_reply=HARNESS`, falling back to `verifier_judge`). |
 | `--tier {auto,skip,light,standard,deep}` | `"auto"` | Default review depth tier. |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
-| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
-| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable; `serve` also supports `thread_reply=MODEL`, falling back to `verifier_judge`). |
+| `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable; `serve` also supports `thread_reply=EFFORT`, falling back to `verifier_judge`). |
 | `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |

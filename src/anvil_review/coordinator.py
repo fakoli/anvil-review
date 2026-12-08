@@ -982,9 +982,9 @@ def _read_head_context_excerpt(
         return ""
     try:
         head_rev = _validate_git_ref(head_sha, allow_worktree=True)
+        lines = _read_git_blob_lines(repo_path, head_rev, norm_path)
     except (RuntimeError, ValueError, OSError):
         return ""
-    lines = _read_git_blob_lines(repo_path, head_rev, norm_path)
     if not lines:
         return ""
     start = max(1, finding.line_start - window)

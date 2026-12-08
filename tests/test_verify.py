@@ -1631,9 +1631,16 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
             ),
             "src/caller.py": "\n".join(caller_lines) + "\n",
             "src/unrelated.py": "def read_cfg(cfg):\n    return cfg.get('k')\n",
-            "src/comment_only.py": "# check(x) rejects negative inputs before return\nx = 1\n",
+            "src/comment_only.py": (
+                "x = 1  # check(x) guards positive input\n"
+                "msg = 'check(x) string literal'\n"
+                '"""check(x) docstring"""\n'
+            ),
             "src/dunder_a.py": "class A:\n    def __init__(self, x):\n        self.x = x\n",
             "src/dunder_b.py": "class B:\n    def __init__(self, y):\n        self.y = y\n",
+            "tests/test_caller.py": "from src.guard import check\n\ndef test_neg():\n    assert check(1) == 1\n",
+            "config.yaml": "check: true\nfn: check(x)\n",
+            "CHANGELOG": "Fixed check(x) boundary\n",
             "docs/notes.md": "The function `check(x)` enforces `x > 0`.\n",
             "README.md": "# Demo repo\n\nNothing to see here.\n",
             "assets/bin.dat": b"\x00\x01\x02\x03",
@@ -1705,8 +1712,13 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         {"cited_path": "src/guard.py", "cited_line": 4, "unreachability_proof": "other function"},
         {"cited_path": "src/unrelated.py", "cited_line": 2, "unreachability_proof": "shares .get()"},
         {"cited_path": "src/caller.py", "cited_line": 15, "unreachability_proof": "far from check()"},
+        {"cited_path": "tests/test_caller.py", "cited_line": 4, "unreachability_proof": "test file calling check()"},
+        {"cited_path": "config.yaml", "cited_line": 2, "unreachability_proof": "yaml file mentioning check()"},
+        {"cited_path": "CHANGELOG", "cited_line": 1, "unreachability_proof": "extensionless file mentioning check()"},
         {"cited_path": "docs/notes.md", "cited_line": 1, "unreachability_proof": "markdown doc naming check()"},
-        {"cited_path": "src/comment_only.py", "cited_line": 1, "unreachability_proof": "comment line naming check()"},
+        {"cited_path": "src/comment_only.py", "cited_line": 1, "unreachability_proof": "trailing comment naming check()"},
+        {"cited_path": "src/comment_only.py", "cited_line": 2, "unreachability_proof": "string literal naming check()"},
+        {"cited_path": "src/comment_only.py", "cited_line": 3, "unreachability_proof": "docstring naming check()"},
         {"cited_path": "README.md", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "src/missing.py", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "../etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
@@ -1792,3 +1804,68 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert dunder_res.verdict == "maintained"
     assert dunder_res.downgraded is True
+
+    # 6. Module-level finding below an already-ended function must not treat that function as enclosing.
+    _commit_files(
+        repo,
+        {
+            "src/module_far.py": (
+                "def foo(z):\n"
+                "    if z < 0:\n"
+                "        return 0\n"
+                "    return z\n"
+                + "\n" * 19
+                + "A = 1\n"
+                + "C = A + 1\n"
+            ),
+        },
+        "module_far",
+    )
+    head_sha_far = _git(repo, "rev-parse", "HEAD")
+    far_mod_finding = Finding(
+        finding_id="F5",
+        severity="blocker",
+        category="correctness",
+        path="src/module_far.py",
+        line_start=25,
+        line_end=25,
+        side="RIGHT",
+        title="Module-level C bug",
+        evidence="C = A + 1",
+        why_it_matters="Bad constant",
+        suggested_fix="Fix C",
+        verification_proof="src/module_far.py:25",
+    )
+    near_mod_res = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Guarded at `src/module_far.py:24`.",
+                "cited_path": "src/module_far.py",
+                "cited_line": 24,
+                "unreachability_proof": "A = 1 right above line 25.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_far,
+        finding=far_mod_finding,
+    )
+    assert near_mod_res.verdict == "withdrawn"
+    far_mod_res = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed inside ended `foo` at `src/module_far.py:2`.",
+                "cited_path": "src/module_far.py",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in ended foo().",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_far,
+        finding=far_mod_finding,
+    )
+    assert far_mod_res.verdict == "maintained"
+    assert far_mod_res.downgraded is True
