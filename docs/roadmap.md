@@ -29,6 +29,7 @@ Measured across the frozen `anvil-family-public-v2.1` corpus (`15` defect PRs wi
 | `no_explorer_ablation` (`standard`, 3 specs + Judge) | `84` (`4/PR`) | `96% / 61% / 74%` | `0%` (`0/6`) | `180.4s` / `314.5s` | `81.1s` | **`130s / 277s`** | **`161`** (`~7.7/PR`) |
 
 Three immediate structural signals stand out:
+
 - **Cost of disproval overhead:** Moving from `single_pass` to `no_explorer_ablation` doubled recall (`26% -> 61%`), but Stage 2 specialists emitted **`161` speculative claims** across `21` PRs that Stage 3 had to inspect and reject — adding ~90s to median critical-path wall time.
 - **No clean-PR fast path:** Zero-defect clean PRs take `14.3s` under `single_pass` vs `81.1s` under `no_explorer_ablation` (`5.7x` slower) because all 3 Stage 2 specialists and Stage 3 run full cold exploration before confirming the diff is clean.
 - **Long tail on multi-hunk feature PRs:** Defect PRs range up to `243s–314.5s`, creating timeout pressure whenever models use deeper thinking budgets or run on shared local GPUs.

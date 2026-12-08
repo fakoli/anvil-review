@@ -311,3 +311,16 @@ html {
   line-height: 1.55;
   color: var(--ink-300);
 }
+
+/* Prevent wide code blocks or tables from expanding viewport width */
+.md-content,
+.md-content__inner {
+  min-width: 0;
+}
+
+.md-typeset .highlight,
+.md-typeset pre,
+.md-typeset .md-typeset__scrollwrap {
+  max-inline-size: 100%;
+  overflow-x: auto;
+}

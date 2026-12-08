@@ -88,6 +88,7 @@ Invalid values never abort a review: the loader records a `policy_config_invalid
 Threshold invariant: `light_max_lines <= deep_min_lines` and `light_max_files <= deep_min_files`; violations fall back to defaults with a `policy_config_invalid_field` warning.
 
 Each `[[suppressions]]` table accepts:
+
 - `path_glob` (`str`, optional)
 - `category` (`str`, optional, case-insensitive exact match)
 - `severity` (`str`, optional, case-insensitive exact match: `blocker`, `should_fix`, `subtract`, or `nit`)
