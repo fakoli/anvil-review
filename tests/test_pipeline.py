@@ -4836,6 +4836,51 @@ def test_labels_security_audit_and_verification_plan_pipeline(tmp_path: Path) ->
     )
     assert res_bad_pol["diff_summary"]["security_audit"]["base_sha_policy_isolated"] is False
 
+    # Short / commit-subject pr_body must NOT false-trigger pr_body_blind_code_isolated=False.
+    res_short_body = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-short-body-audit",
+        harness_name="claude",
+        model="claude-test",
+        tier="light",
+        pr_body="none",
+        harness_instances={"claude": _RecordingHarness("claude", respond_approve, [])},
+    )
+    assert res_short_body["diff_summary"]["security_audit"]["pr_body_blind_code_isolated"] is True
+    assert not any("Security audit failed" in n for n in res_short_body["notes"])
+
+    # If build_stage_prompt leaks pr_body into a blind stage, pr_body_blind_code_isolated flips to False.
+    import anvil_review.pipeline as pipeline_mod
+
+    orig_build_stage_prompt = pipeline_mod.build_stage_prompt
+
+    def leaking_build_stage_prompt(stage_arg: str, *args: Any, **kwargs: Any) -> tuple[str, str]:
+        sp, up = orig_build_stage_prompt(stage_arg, *args, **kwargs)
+        if stage_arg == "correctness_invariants" and kwargs.get("pr_body"):
+            up = up + f"\nLEAK:{kwargs['pr_body']}"
+        return sp, up
+
+    orig_fn = pipeline_mod.build_stage_prompt
+    pipeline_mod.build_stage_prompt = leaking_build_stage_prompt  # type: ignore[assignment]
+    try:
+        res_leak = run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref="HEAD",
+            out_dir=tmp_path / "case-real-leak-audit",
+            harness_name="claude",
+            model="claude-test",
+            tier="light",
+            pr_body="CANARY_LEAK",
+            harness_instances={"claude": _RecordingHarness("claude", respond_approve, [])},
+        )
+    finally:
+        pipeline_mod.build_stage_prompt = orig_fn  # type: ignore[assignment]
+    assert res_leak["diff_summary"]["security_audit"]["pr_body_blind_code_isolated"] is False
+    assert any("Security audit failed: pr_body leaked into blind stage" in n for n in res_leak["notes"])
+
 
 
 

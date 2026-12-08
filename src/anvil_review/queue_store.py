@@ -551,7 +551,6 @@ class QueueStore:
                             f"Active reply job limit ({cap}) reached for {repo_full_name}#{pr_num}"
                         )
                 stale_rows = []
-                carry_verification_plan = False
             elif not allow_rerun:
                 existing = conn.execute(
                     f"""
@@ -581,11 +580,6 @@ class QueueStore:
                     """,
                     (repo_full_name, pr_num, head_sha),
                 ).fetchall()
-                carry_verification_plan = any(
-                    str(row["action_reason"]) == "issue_comment.test_plan"
-                    or bool(row["verification_plan_requested"])
-                    for row in stale_rows
-                )
             else:
                 stale_rows = conn.execute(
                     f"""
@@ -598,12 +592,12 @@ class QueueStore:
                     """,
                     (repo_full_name, pr_num),
                 ).fetchall()
-                carry_verification_plan = any(
-                    str(row["action_reason"]) == "issue_comment.test_plan"
-                    or bool(row["verification_plan_requested"])
-                    for row in stale_rows
-                )
 
+            carry_verification_plan = any(
+                str(row["action_reason"]) == "issue_comment.test_plan"
+                or bool(row["verification_plan_requested"])
+                for row in stale_rows
+            )
             superseded_ids = [str(row["job_id"]) for row in stale_rows]
             if superseded_ids:
                 placeholders = ",".join("?" for _ in superseded_ids)

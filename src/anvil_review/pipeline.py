@@ -1251,19 +1251,6 @@ def _is_base_sha_policy_isolated(repo_policy: RepoPolicy, base_sha: str) -> bool
     )
 
 
-def _has_unexpected_pr_body_leak(
-    user_prompt: str,
-    *,
-    pr_body: str | None,
-    trusted_inputs: Sequence[str],
-) -> bool:
-    """Return True if raw ``pr_body`` appears in a blind prompt without originating from diff/context."""
-    stripped = pr_body.strip() if isinstance(pr_body, str) else ""
-    if not stripped or stripped not in user_prompt:
-        return False
-    return not any(stripped in src for src in trusted_inputs if src)
-
-
 def _count_neutralized_untrusted_markers(
     repo_policy: RepoPolicy,
     *,
@@ -2709,28 +2696,39 @@ def run_review_pipeline(
                     else None
                 ),
             )
-            if stage != "evidence_provenance" and (
-                "<untrusted_pr_body" in sys_prompt
-                or "<untrusted_pr_body" in user_prompt
-                or _has_unexpected_pr_body_leak(
-                    user_prompt,
-                    pr_body=pr_body,
-                    trusted_inputs=(
-                        prompt_diff_ctx.diff_text,
-                        case.title or "",
-                        context_pack_md or "",
-                        repo_policy.wrapped_policy_block or "",
-                        effective_repo_activity or "",
-                        prior_explorer_text or "",
-                        explorer_dossier_text or "",
-                        *(specialist_reports.values() if specialist_reports else ()),
+            if stage != "evidence_provenance" and pr_body:
+                no_body_sys, no_body_user = build_stage_prompt(
+                    stage,
+                    prompt_diff_ctx,
+                    round_number=round_number,
+                    prior_explorer=prior_explorer_text,
+                    explorer_dossier=explorer_dossier_text,
+                    specialist_reports=specialist_reports,
+                    title=case.title,
+                    repo_policy=repo_policy,
+                    include_language_hints=include_language_hints,
+                    context_pack=context_pack_md,
+                    pr_body=None,
+                    prior_head_sha=effective_prior_head,
+                    prior_findings=prior_code_round_findings or (),
+                    prior_resolved=prior_code_resolved or (),
+                    prior_suppressed=prior_code_suppressed or (),
+                    prior_dropped=(
+                        prior_round_ctx.prior_dropped if stage == "verifier_judge" else None
+                    ),
+                    prefilter_summary=prefilter_summary,
+                    clean_pr_fast_path=clean_pr_fast_path,
+                    repo_activity=(
+                        effective_repo_activity
+                        if stage == "explorer"
+                        else None
                     ),
                 )
-            ):
-                diff_summary["security_audit"]["pr_body_blind_code_isolated"] = False
-                leak_note = f"Security audit failed: pr_body leaked into blind stage {stage!r}."
-                if leak_note not in notes:
-                    notes.append(leak_note)
+                if (sys_prompt, user_prompt) != (no_body_sys, no_body_user):
+                    diff_summary["security_audit"]["pr_body_blind_code_isolated"] = False
+                    leak_note = f"Security audit failed: pr_body leaked into blind stage {stage!r}."
+                    if leak_note not in notes:
+                        notes.append(leak_note)
             eff_schema: dict[str, Any] | None = schema
             # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
             if (

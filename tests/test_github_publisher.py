@@ -1838,7 +1838,13 @@ def test_add_issue_labels_and_publisher_non_fatal_isolation(
             label_requests.append((method, url, payload))
             if fail_labels:
                 return HTTPResponse(422, {}, json.dumps({"message": "Label error"}).encode("utf-8"))
-            return HTTPResponse(200, {}, json.dumps([{"name": l} for l in (payload or {}).get("labels", [])]).encode("utf-8"))
+            return HTTPResponse(
+                200,
+                {},
+                json.dumps(
+                    [{"name": "preexisting"}, *({"name": l} for l in (payload or {}).get("labels", []))]
+                ).encode("utf-8"),
+            )
         return base_transport(method, url, headers, body)
 
     client = _make_client(monkeypatch, wrapping_transport)
