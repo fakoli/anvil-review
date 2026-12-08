@@ -1,0 +1,109 @@
+site_name: Anvil Review
+site_description: >-
+  Cleanroom, harness-neutral adversarial code review engine — independent
+  blind specialists, skeptical judge verification, deterministic git gates,
+  and auditable Case Files.
+site_url: https://fakoli.github.io/anvil-review/
+repo_url: https://github.com/fakoli/anvil-review
+repo_name: fakoli/anvil-review
+edit_uri: edit/main/docs/
+
+docs_dir: docs
+
+theme:
+  name: material
+  custom_dir: overrides
+  logo: img/logo.svg
+  favicon: img/favicon.png
+  font: false
+  palette:
+    - media: "(prefers-color-scheme)"
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to system preference
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+
+extra_css:
+  - stylesheets/anvil-review.css
+
+extra_javascript:
+  - javascripts/copy.js
+
+hooks:
+  - scripts/mkdocs_hooks.py
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/fakoli/anvil-review
+      name: Anvil Review on GitHub
+
+copyright: MIT licensed · Anvil Review (v0.2.3-beta.1)
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+  - tables
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.details
+
+plugins:
+  - search
+
+validation:
+  links:
+    not_found: warn
+    absolute_links: ignore
+    unrecognized_links: warn
+
+nav:
+  - Manual:
+      - Step-by-Step Manual: manual.md
+      - Harness Setup & Activation: harnesses.md
+  - How It Works:
+      - Architecture: architecture.md
+      - System Contracts: contracts.md
+      - Research & References: research-and-references.md
+  - Operations:
+      - Configuration (.anvil-review.toml): configuration.md
+      - CLI Reference: cli.md
+      - GitHub App Deployment: github-app.md
+  - Benchmarks:
+      - Evaluation Results: evaluation-results.md
+      - Evaluation Guide: evaluation.md
+      - Model Comparison: model-comparison.md
+  - Reference:
+      - Python API & Schemas: api-reference.md
+      - Engineering Roadmap: roadmap.md

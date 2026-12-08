@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/img/logo.svg" alt="Anvil Review logo" width="64" height="64">
+</p>
+
 <h1 align="center">Anvil Review</h1>
 
 <p align="center">
@@ -6,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/fakoli/anvil-review/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/fakoli/anvil-review/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="pyproject.toml"><img alt="Version" src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffakoli%2Fanvil-review%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&color=blue"></a>
+  <a href="https://github.com/fakoli/anvil-review/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.3--beta.1%20(Beta)-orange"></a>
   <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-blue?logo=python&logoColor=white"></a>
   <a href="pyproject.toml"><img alt="Runtime dependencies: 0" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/fakoli/anvil-review"></a>
@@ -18,8 +22,13 @@
   <a href="#measured-results">Results</a> ·
   <a href="#installation">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#documentation">Docs</a> ·
-  <a href="#contributing">Contributing</a>
+  <a href="docs/manual.md">Manual</a> ·
+  <a href="docs/harnesses.md">Harnesses</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+<p align="center">
+  <img src="docs/img/hero-banner.png" alt="Anvil Review hero banner" width="760">
 </p>
 
 ---
@@ -102,22 +111,22 @@ anvil-review validate --manifest benchmarks/corpus.json --eval-receipt benchmark
   Anvil Review uses each CLI's own authentication and never asks for model API keys. A built-in `mock` harness is available for offline testing.
 - *Optional:* the [NVIDIA OpenShell](docs/github-app.md#7-nvidia-openshell-sandbox--review-isolation-policy) CLI for sandboxed reviews.
 
-**Install from GitHub**
+**Install the Beta Release (`v0.2.3-beta.1`)**
 
-Anvil Review is not yet published to PyPI. Install it from the repository:
+Anvil Review is currently in public beta (**`v0.2.3-beta.1`**, package version `0.2.3b1`) and is not yet published to PyPI. Install it directly from the beta release tag:
 
 ```bash
 # As an isolated CLI tool (recommended)
-uv tool install "git+https://github.com/fakoli/anvil-review.git"
+uv tool install "git+https://github.com/fakoli/anvil-review.git@v0.2.3-beta.1"
 
 # Or into the current environment with pip
-pip install "git+https://github.com/fakoli/anvil-review.git"
+pip install "git+https://github.com/fakoli/anvil-review.git@v0.2.3-beta.1"
 ```
 
 To run the GitHub App server (`serve`) with publishing enabled, add the `[github]` extra. It installs `cryptography`, which is used only to sign GitHub App tokens:
 
 ```bash
-uv tool install "anvil-review[github] @ git+https://github.com/fakoli/anvil-review.git"
+uv tool install "anvil-review[github] @ git+https://github.com/fakoli/anvil-review.git@v0.2.3-beta.1"
 ```
 
 **From source**
@@ -172,6 +181,8 @@ Open `./anvil-case/case.html` in a browser. It contains:
 
 | Guide | What it covers |
 | --- | --- |
+| [Step-by-Step Manual](docs/manual.md) | End-to-end walkthrough from installation to host-mode, v2.3 features, and GitHub App setup |
+| [Harness Setup & Activation](docs/harnesses.md) | Activation across Claude Code, Codex, Antigravity, Pi, and Hermes |
 | [Architecture](docs/architecture.md) | Pipeline stages, tier routing, verification gate, confinement layers, serving |
 | [Configuration](docs/configuration.md) | `.anvil-review.toml` schema, model and effort pinning, environment variables |
 | [CLI Reference](docs/cli.md) | Every subcommand, flag, default, and exit code |
@@ -186,7 +197,7 @@ Open `./anvil-case/case.html` in a browser. It contains:
 
 ## Project Status
 
-Anvil Review is at **`2.3.0`** (`schema_version = "1.0"`). The v2.0 latency optimizations (M1–M5), v2.1 host-delegated review protocol (`--harness host` on `run`, `--allow-host-delegated` in `validate`, and [`.agents/skills/anvil-review`](.agents/skills/anvil-review/SKILL.md)), v2.2 repo-native contract awareness and opt-in Stage 0.5 Charter Gate (M6–M8: `base_sha` `[policy_docs]` / `[[contract_docs]]`, Stage 4 `base_sha`-verified `contract_ref` citations, and blind `charter_gate` early-stop with `charter_gate_stopped`), v2.3 memory & refinement capabilities (M9–M12: SQLite/FTS5 `RepoIndex` bounded `<untrusted_repo_activity>` surfacing, opt-in isolated non-waiving `evidence_provenance`, evidence-gated anti-sycophancy `pull_request_review_comment` thread replies, deterministic round risk escalation via `--escalation-stage-model`, `.anvil-review.toml` `[labels]` taxonomy routing, `Untrusted-Content Audit` telemetry, and blind Stage 3.5 `verification_plan` via `--verification-plan` or `@anvil-review test-plan`), GitHub App service, and evaluation/validation suite are implemented and verified by the offline test suite, deterministic receipt validation, and incremental `anvil-review` dogfood reviews; full 21-PR live corpus re-benchmarking against the frozen Opus 5.5 baseline receipt remains an operator-run measurement gate. It is not yet published to PyPI.
+Anvil Review is currently in **Beta (`v0.2.3-beta.1` / `0.2.3b1`)** (`schema_version = "1.0"`). The latency optimizations (M1–M5), host-delegated review protocol (`M5b`: `--harness host` on `run`, `--allow-host-delegated` in `validate`, and [`.agents/skills/anvil-review`](.agents/skills/anvil-review/SKILL.md)), repo-native contract awareness and opt-in Stage 0.5 Charter Gate (M6–M8: `base_sha` `[policy_docs]` / `[[contract_docs]]`, Stage 4 `base_sha`-verified `contract_ref` citations, and blind `charter_gate` early-stop with `charter_gate_stopped`), memory & refinement capabilities (M9–M12: SQLite/FTS5 `RepoIndex` bounded `<untrusted_repo_activity>` surfacing, opt-in isolated non-waiving `evidence_provenance`, evidence-gated anti-sycophancy `pull_request_review_comment` thread replies, deterministic round risk escalation via `--escalation-stage-model`, `.anvil-review.toml` `[labels]` taxonomy routing, `Untrusted-Content Audit` telemetry, and blind Stage 3.5 `verification_plan` via `--verification-plan` or `@anvil-review test-plan`), GitHub App service, and evaluation/validation suite are implemented and verified by the offline test suite, deterministic receipt validation, and incremental `anvil-review` dogfood reviews; full 21-PR live corpus re-benchmarking against the frozen Opus 5.5 baseline receipt remains an operator-run measurement gate. It is not yet published to PyPI.
 
 ## Contributing
 

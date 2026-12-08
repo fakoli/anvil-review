@@ -1,0 +1,62 @@
+# .anvil-review.toml — read strictly from base_sha, never from PR head.
+
+ignore_paths = ["site/**", "docs/img/**"]
+max_inline_comments = 5
+
+[tier_thresholds]
+light_max_lines = 150
+light_max_files = 3
+deep_min_lines = 1000
+deep_min_files = 15
+
+[[suppressions]]
+path_glob = "benchmarks/corpus.json"
+severity = "nit"
+title_pattern = "(?i)frozen|fixture"
+reason = "benchmarks/corpus.json is frozen against v1-ablation-receipt.json SHA-256 parity"
+
+[policy_docs]
+always_include = ["docs/contracts.md"]
+charter_doc = "AGENTS.md"
+
+[[contract_docs]]
+path_globs = [
+  "src/anvil_review/sandbox.py",
+  "src/anvil_review/pipeline.py",
+  "src/anvil_review/host_harness.py",
+  ".github/workflows/**",
+]
+doc = "docs/contracts.md"
+max_bytes = 8192
+
+[[contract_docs]]
+path_globs = ["src/anvil_review/cli.py"]
+doc = "docs/cli.md"
+max_bytes = 8192
+
+[[contract_docs]]
+path_globs = ["src/anvil_review/policy.py"]
+doc = "docs/configuration.md"
+max_bytes = 8192
+
+[[contract_docs]]
+path_globs = [
+  "src/anvil_review/github_*.py",
+  "src/anvil_review/coordinator.py",
+  "src/anvil_review/queue_store.py",
+]
+doc = "docs/github-app.md"
+max_bytes = 8192
+
+[charter_gate]
+enabled = false
+tiers = ["deep"]
+max_subsystems = 5
+
+[labels]
+security = ["src/anvil_review/sandbox.py", "src/anvil_review/redact.py", "src/anvil_review/policy.py", ".github/workflows/**"]
+pipeline = ["src/anvil_review/pipeline.py", "src/anvil_review/prompts.py", "src/anvil_review/verify.py", "src/anvil_review/host_harness.py"]
+github-app = ["src/anvil_review/github_*.py", "src/anvil_review/coordinator.py", "src/anvil_review/queue_store.py"]
+benchmarks = ["benchmarks/**", "src/anvil_review/eval_harness.py", "src/anvil_review/compare.py", "src/anvil_review/validate.py"]
+docs = ["docs/*.md", "README.md", "AGENTS.md", "CONTRIBUTING.md"]
+website = ["mkdocs.yml", "overrides/**", "docs/stylesheets/**", "docs/javascripts/**", "scripts/mkdocs_hooks.py"]

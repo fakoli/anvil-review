@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Anvil Review">
+  <!-- Anvil Review mark: three isometric verification layers (indigo ledger,
+       teal inspection plane, and ember proof prism) aligned with the Anvil family. -->
+  <g transform="translate(32 32) scale(1.58) translate(-32 -32.1)">
+    <path d="M32 30.2 50 39.8 32 49.4 14 39.8Z" fill="#4b4e9a" fill-opacity=".86"/>
+    <path d="M15.4 29.6 32 37.6v6.1L15.4 35.7Z" fill="#1c5359"/>
+    <path d="M32 37.6 48.6 29.6v6.1L32 43.7Z" fill="#2c2d6e"/>
+    <path d="M32 21.5 48.6 29.6 32 37.6 15.4 29.6Z" fill="#21adae"/>
+    <path d="M32 14.8 49.4 23.9 32 33 14.6 23.9Z" fill="#72e4dd" fill-opacity=".78"/>
+    <path d="M32 19.2 38.4 22.8 32 26.4 25.6 22.8Z" fill="#ea8a18"/>
+    <path d="M25.6 22.8 32 26.4v3.4L25.6 26.2Z" fill="#c0640c"/>
+    <path d="M32 26.4 38.4 22.8v3.4L32 29.8Z" fill="#f8ac3d"/>
+  </g>
+</svg>

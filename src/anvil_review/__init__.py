@@ -69,4 +69,4 @@ __all__ = [
     "write_comparison_bundle",
 ]
 
-__version__ = "2.3.0"
+__version__ = "0.2.3b1"

@@ -1,0 +1,133 @@
+/*
+ * Anvil Review — site-wide design tokens aligned with the Anvil family.
+ * Loaded on every page via mkdocs.yml (extra_css).
+ */
+
+:root {
+  --ink-950: #060a13;
+  --ink-900: #0d121e;
+  --ink-850: #151b2a;
+  --ink-800: #202738;
+  --ink-700: #343d4f;
+  --ink-600: #4f586a;
+  --ink-500: #6c7585;
+  --ink-400: #989fad;
+  --ink-300: #b9bec8;
+  --ink-200: #d5d9e1;
+  --ink-150: #e3e6ec;
+  --ink-100: #eef0f5;
+  --ink-50: #f7f8fb;
+
+  --teal-200: #a3efe9;
+  --teal-300: #72e4dd;
+  --teal-400: #41cfcb;
+  --teal-500: #21adae;
+  --teal-600: #0b888d;
+  --teal-700: #01676f;
+  --teal-800: #014c54;
+  --teal-900: #01323a;
+
+  --ember-200: #fbdea0;
+  --ember-300: #fcc86c;
+  --ember-400: #f8ac3d;
+  --ember-500: #ea8a18;
+  --ember-600: #c0640c;
+  --ember-700: #974c12;
+
+  --ok-300: #76e699;
+  --ok-700: #0a6d37;
+  --bad-300: #fe8a88;
+  --bad-700: #b02a2d;
+
+  --md-text-font: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --md-code-font: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --ar-radius-sm: 0.3rem;
+  --ar-radius-md: 0.55rem;
+  --ar-radius-lg: 0.85rem;
+}
+
+[data-md-color-scheme="default"] {
+  --ar-bg: #ffffff;
+  --ar-bg-alt: var(--ink-50);
+  --ar-surface: #ffffff;
+  --ar-surface-sunken: var(--ink-50);
+  --ar-border: var(--ink-150);
+  --ar-border-strong: var(--ink-300);
+  --ar-control-border: var(--ink-500);
+  --ar-text: var(--ink-950);
+  --ar-text-muted: var(--ink-600);
+  --ar-accent-text: var(--teal-700);
+  --ar-accent-solid: var(--teal-700);
+  --ar-accent-solid-hover: var(--teal-800);
+  --ar-on-accent: #ffffff;
+  --ar-accent-wash: rgb(1 103 111 / 0.08);
+  --ar-proof-text: var(--ember-700);
+  --ar-proof-wash: rgb(151 76 18 / 0.08);
+  --ar-ok-text: var(--ok-700);
+  --ar-bad-text: var(--bad-700);
+  --ar-shadow: 0 1px 2px rgb(6 10 19 / 0.06), 0 4px 16px rgb(6 10 19 / 0.06);
+
+  --md-primary-fg-color: var(--ink-950);
+  --md-primary-fg-color--light: var(--ink-800);
+  --md-primary-fg-color--dark: var(--ink-950);
+  --md-primary-bg-color: #ffffff;
+  --md-primary-bg-color--light: var(--ink-300);
+  --md-accent-fg-color: var(--teal-700);
+  --md-accent-fg-color--transparent: rgb(1 103 111 / 0.1);
+  --md-default-bg-color: #ffffff;
+  --md-default-fg-color: var(--ink-900);
+  --md-default-fg-color--light: var(--ink-600);
+  --md-typeset-a-color: var(--teal-700);
+  --md-code-bg-color: var(--ink-50);
+  --md-code-fg-color: var(--ink-800);
+  --md-footer-bg-color: var(--ink-900);
+}
+
+[data-md-color-scheme="slate"] {
+  --ar-bg: var(--ink-950);
+  --ar-bg-alt: var(--ink-900);
+  --ar-surface: var(--ink-900);
+  --ar-surface-sunken: var(--ink-950);
+  --ar-border: var(--ink-800);
+  --ar-border-strong: var(--ink-700);
+  --ar-control-border: var(--ink-500);
+  --ar-text: var(--ink-100);
+  --ar-text-muted: var(--ink-400);
+  --ar-accent-text: var(--teal-300);
+  --ar-accent-solid: var(--teal-400);
+  --ar-accent-solid-hover: var(--teal-300);
+  --ar-on-accent: var(--ink-950);
+  --ar-accent-wash: rgb(65 207 203 / 0.1);
+  --ar-proof-text: var(--ember-300);
+  --ar-proof-wash: rgb(248 172 61 / 0.12);
+  --ar-ok-text: var(--ok-300);
+  --ar-bad-text: var(--bad-300);
+  --ar-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 12px 36px rgb(0 0 0 / 0.45);
+
+  --md-primary-fg-color: var(--ink-950);
+  --md-primary-fg-color--light: var(--ink-850);
+  --md-primary-fg-color--dark: #03060c;
+  --md-primary-bg-color: var(--ink-100);
+  --md-primary-bg-color--light: var(--ink-300);
+  --md-accent-fg-color: var(--teal-300);
+  --md-accent-fg-color--transparent: rgb(65 207 203 / 0.12);
+  --md-default-bg-color: var(--ink-950);
+  --md-default-fg-color: var(--ink-100);
+  --md-default-fg-color--light: var(--ink-300);
+  --md-typeset-a-color: var(--teal-300);
+  --md-code-bg-color: var(--ink-900);
+  --md-code-fg-color: var(--ink-100);
+  --md-footer-bg-color: var(--ink-950);
+}
+
+.md-header {
+  background-color: var(--ink-950);
+  color: var(--ink-100);
+  border-bottom: 1px solid var(--ink-800);
+}
+
+.md-tabs {
+  background-color: var(--ink-950);
+  border-bottom: 1px solid var(--ink-850);
+}

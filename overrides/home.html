@@ -1,0 +1,21 @@
+{% extends "main.html" %}
+
+{% block htmltitle %}
+  <title>{{ page.meta.title | d(config.site_name, true) }}</title>
+{% endblock %}
+
+{% block extrahead %}
+  {{ super() }}
+  <link rel="stylesheet" href="{{ 'stylesheets/home.css' | url }}">
+{% endblock %}
+
+{% block header %}
+  <a href="#main-content" class="md-skip">Skip to content</a>
+  {{ super() }}
+{% endblock %}
+
+{% block container %}
+  <div class="md-content ar-home" data-md-component="content" id="main-content" tabindex="-1">
+    {{ page.content }}
+  </div>
+{% endblock %}
