@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any, Callable, Sequence
 
@@ -150,6 +154,23 @@ def _parse_stage_overrides(items: Sequence[str]) -> dict[str, str]:
     )
 
 
+def _parse_stage_overrides_for_args(args: argparse.Namespace) -> dict[str, str]:
+    overrides = _parse_stage_overrides(getattr(args, "stage_harness", ()))
+    adj_harness = getattr(args, "adjudicator_harness", None)
+    if adj_harness is not None:
+        norm_adj = str(adj_harness).strip()
+        if not norm_adj:
+            raise ValueError("--adjudicator-harness must not be empty")
+        existing = overrides.get("verifier_judge")
+        if existing is not None and existing != norm_adj:
+            raise ValueError(
+                "Conflicting Stage 3 verifier_judge harness from "
+                "--adjudicator-harness and --stage-harness verifier_judge=..."
+            )
+        overrides["verifier_judge"] = norm_adj
+    return overrides
+
+
 def _resolve_cli_model_config(
     args: argparse.Namespace,
 ) -> tuple[str | None, str | None, dict[str, str], dict[str, str], dict[str, str], bool]:
@@ -196,6 +217,32 @@ def _resolve_cli_model_config(
         field_name="stage_efforts",
         validator=validate_effort_name,
     )
+    adj_model = validate_model_name(
+        getattr(args, "adjudicator_model", None),
+        field_name="adjudicator_model",
+    )
+    if adj_model is not None:
+        existing_m = stage_models.get("verifier_judge")
+        if existing_m is not None and existing_m != adj_model:
+            raise ValueError(
+                "Conflicting Stage 3 verifier_judge model from "
+                "--adjudicator-model and --stage-model verifier_judge=..."
+            )
+        stage_models["verifier_judge"] = adj_model
+
+    adj_effort = validate_effort_name(
+        getattr(args, "adjudicator_effort", None),
+        field_name="adjudicator_effort",
+    )
+    if adj_effort is not None:
+        existing_e = stage_efforts.get("verifier_judge")
+        if existing_e is not None and existing_e != adj_effort:
+            raise ValueError(
+                "Conflicting Stage 3 verifier_judge effort from "
+                "--adjudicator-effort and --stage-effort verifier_judge=..."
+            )
+        stage_efforts["verifier_judge"] = adj_effort
+
     allow_default_model = bool(getattr(args, "allow_default_model", False))
     return (
         model,
@@ -227,11 +274,73 @@ def _add_model_selection_flags(parser: argparse.ArgumentParser) -> None:
         help="Override reasoning/effort for a specific stage (STAGE=EFFORT; repeatable)",
     )
     parser.add_argument(
+        "--adjudicator-harness",
+        default=None,
+        help="Independent Stage 3 frontier adjudicator harness (shorthand for --stage-harness verifier_judge=HARNESS)",
+    )
+    parser.add_argument(
+        "--adjudicator-model",
+        default=None,
+        help="Stage 3 adjudicator model (shorthand for --stage-model verifier_judge=MODEL)",
+    )
+    parser.add_argument(
+        "--adjudicator-effort",
+        default=None,
+        help="Stage 3 adjudicator reasoning/effort (shorthand for --stage-effort verifier_judge=EFFORT)",
+    )
+    parser.add_argument(
         "--allow-default-model",
         action="store_true",
         default=False,
         help="Allow non-mock harnesses to fall back to CLI default models when unpinned",
     )
+
+
+def _resolve_default_out_dir(repo: str, base_ref: str, head_ref: str) -> Path:
+    """Return a persistent outside-repo Case File directory keyed by repo, base, and branch."""
+    repo_path = Path(repo).resolve()
+    ref_key = head_ref
+    if head_ref == "HEAD":
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            branch = proc.stdout.strip()
+            if proc.returncode == 0 and branch and branch != "HEAD":
+                ref_key = branch
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", repo_path.name or "repo").strip("-") or "repo"
+    digest = hashlib.sha256(
+        f"{repo_path}\0{base_ref}\0{ref_key}".encode("utf-8")
+    ).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / "anvil-review-cases" / f"{slug}-{digest}"
+
+
+def _reset_case_dir_for_fresh_run(out_path: Path) -> None:
+    """Clear an existing Case File directory when `--fresh` is requested."""
+    if not out_path.exists():
+        return
+    if not out_path.is_dir():
+        raise ValueError(f"--out path is not a directory: {out_path}")
+    has_entries = any(out_path.iterdir())
+    if has_entries and not (out_path / "case.json").is_file():
+        raise ValueError(
+            f"--fresh refused: {out_path} is non-empty and does not contain case.json"
+        )
+    for rel_dir in ("rounds", "reports", "assets", ".host"):
+        target_dir = out_path / rel_dir
+        if target_dir.is_dir() and not target_dir.is_symlink():
+            shutil.rmtree(target_dir)
+    for rel_file in ("case.json", "case.html", "case.md", "pr-comment.md", ".case.lock"):
+        target_file = out_path / rel_file
+        if target_file.exists() or target_file.is_symlink():
+            target_file.unlink()
 
 
 def _add_openshell_flags(parser: argparse.ArgumentParser) -> None:
@@ -437,7 +546,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--repo", required=True, help="Target git repository path")
     p_run.add_argument("--base", required=True, help="Base git ref/SHA to diff against")
     p_run.add_argument("--head", default="HEAD", help="Head git ref/SHA or WORKTREE")
-    p_run.add_argument("--out", required=True, help="Output Case File directory")
+    p_run.add_argument(
+        "--out",
+        default=None,
+        help="Output Case File directory (defaults to persistent per-branch dir for Round 2+ delta convergence)",
+    )
+    p_run.add_argument(
+        "--fresh",
+        action="store_true",
+        default=False,
+        help="Clear an existing Case File directory and start fresh at Round 1",
+    )
     p_run.add_argument("--harness", default="claude", help="Default CLI harness")
     p_run.add_argument(
         "--stage-harness",
@@ -875,7 +994,7 @@ def _format_harness_summary_line(name: str, info: dict[str, Any]) -> str:
 
 def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
     """Validate flags/env and build the non-blocking ``serve`` runtime bundle."""
-    overrides = _parse_stage_overrides(args.stage_harness)
+    overrides = _parse_stage_overrides_for_args(args)
     cli_harness_models = _parse_kv_overrides(
         getattr(args, "harness_model", ()),
         flag_name="--harness-model",
@@ -1335,7 +1454,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             raise ValueError("--stages must specify at least one specialist stage")
         specialists = parsed_stages
 
-    overrides = _parse_stage_overrides(args.stage_harness)
+    overrides = _parse_stage_overrides_for_args(args)
     (
         model,
         effort,
@@ -1344,6 +1463,13 @@ def _handle_run(args: argparse.Namespace) -> int:
         stage_efforts,
         allow_default_model,
     ) = _resolve_cli_model_config(args)
+    resolved_out_dir = (
+        Path(args.out).resolve()
+        if args.out is not None
+        else _resolve_default_out_dir(str(args.repo), str(args.base), str(args.head))
+    )
+    if getattr(args, "fresh", False):
+        _reset_case_dir_for_fresh_run(resolved_out_dir)
     sandbox_cfg = _build_sandbox_config(args)
     public_base_url = _validate_public_base_url(args.public_base_url)
 
@@ -1415,7 +1541,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             repo=args.repo,
             base_ref=args.base,
             head_ref=args.head,
-            out_dir=args.out,
+            out_dir=str(resolved_out_dir),
             harness_name=args.harness,
             stage_harnesses=overrides,
             model=model,
@@ -1470,15 +1596,14 @@ def _handle_run(args: argparse.Namespace) -> int:
         return 3
 
     if public_base_url is not None:
-        out_path = Path(args.out).resolve()
         case = load_or_create_case(
-            out_path,
+            resolved_out_dir,
             repo=str(args.repo),
             base_ref=str(args.base),
             title=str(args.title),
         )
         result["outputs"] = render_case_bundle(
-            out_path,
+            resolved_out_dir,
             case,
             public_base_url=public_base_url,
         )
@@ -1488,9 +1613,12 @@ def _handle_run(args: argparse.Namespace) -> int:
     else:
         s: Any = result["summary"]
         outs: Any = result["outputs"]
+        adj_label = "independent" if result.get("adjudicator_independent") else "same-model"
+        cg_label = "active" if result.get("convergence_guard_active") else "inactive"
         print(
             f"Round {result['round_number']} {result.get('status', 'completed')} "
-            f"({str(result['head_sha'])[:12]}, tier={result.get('tier', 'auto')}): "
+            f"({str(result['head_sha'])[:12]}, tier={result.get('tier', 'auto')}, "
+            f"adjudicator={adj_label}, convergence_guard={cg_label}): "
             f"{s['recommendation']} "
             f"[blockers={s['blockers']} should_fix={s['should_fix']} "
             f"subtract={s['subtract']} nits={s['nits']} dropped={s['dropped']}]"

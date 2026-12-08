@@ -210,6 +210,8 @@ def test_codex_command_hardened_and_run_tempfiles_and_executor(
     assert "project_doc_max_bytes=0" in cmd
     assert "features.hooks=false" in cmd
     assert "features.plugins=false" in cmd
+    assert "features.memories=false" in cmd
+    assert "mcp_servers={}" in cmd
     assert cmd[cmd.index("-o") + 1] == "/tmp/out.md"
     assert cmd[cmd.index("--output-schema") + 1] == "/tmp/schema.json"
     assert cmd[cmd.index("-C") + 1] == "/tmp/repo"

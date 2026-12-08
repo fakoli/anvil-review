@@ -92,7 +92,8 @@ Run adversarial review and render Case File.
 | `--repo REPO` | *(required)* | Target git repository path. |
 | `--base BASE` | *(required)* | Base git ref/SHA to diff against. |
 | `--head HEAD` | `"HEAD"` | Head git ref/SHA or `WORKTREE`. |
-| `--out OUT` | *(required)* | Output Case File directory (must be outside `--repo` when `host` is used). |
+| `--out OUT` | `None` | Output Case File directory (defaults to a persistent per-branch dir under the OS temp dir so follow-up runs enable Round 2+ delta review and Convergence Guard; must be outside `--repo` when `host` is used). |
+| `--fresh` | `False` | Clear an existing Case File directory (requires existing `case.json` if non-empty) and restart at Round 1. |
 | `--harness HARNESS` | `"claude"` | Default harness (`claude`, `codex`, `agy`, `pi`, `mock`, `host`). |
 | `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
@@ -100,6 +101,9 @@ Run adversarial review and render Case File.
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
 | `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
 | `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
+| `--adjudicator-harness HARNESS` | `None` | Independent Stage 3 adjudicator harness (shorthand for `--stage-harness verifier_judge=HARNESS`). |
+| `--adjudicator-model MODEL` | `None` | Stage 3 adjudicator model (shorthand for `--stage-model verifier_judge=MODEL`). |
+| `--adjudicator-effort EFFORT` | `None` | Stage 3 adjudicator reasoning/effort (shorthand for `--stage-effort verifier_judge=EFFORT`). |
 | `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
 | `--title TITLE` | `""` | Optional Case File title. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
@@ -174,6 +178,9 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
 | `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable; `serve` also supports `thread_reply=MODEL`, falling back to `verifier_judge`). |
 | `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable; `serve` also supports `thread_reply=EFFORT`, falling back to `verifier_judge`). |
+| `--adjudicator-harness HARNESS` | `None` | Independent Stage 3 adjudicator harness (shorthand for `--stage-harness verifier_judge=HARNESS`). |
+| `--adjudicator-model MODEL` | `None` | Stage 3 adjudicator model (shorthand for `--stage-model verifier_judge=MODEL`). |
+| `--adjudicator-effort EFFORT` | `None` | Stage 3 adjudicator reasoning/effort (shorthand for `--stage-effort verifier_judge=EFFORT`). |
 | `--allow-default-model` | `False` | Allow non-`mock` harnesses to fall back to CLI default models when unpinned. |
 | `--timeout TIMEOUT` | `300` | Per-stage timeout seconds. |
 | `--sandbox-backend {local,openshell}` | `"local"` | Execution isolation backend. |

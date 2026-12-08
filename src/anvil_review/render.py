@@ -1622,6 +1622,13 @@ def _render_round_md_lines(
     security_audit = _extract_security_audit(rnd)
     if security_audit is not None:
         out.append(f"- **Untrusted-Content Audit:** {_format_security_audit_text(security_audit)}")
+    if isinstance(rnd.diff_summary, Mapping) and (
+        "adjudicator_independent" in rnd.diff_summary
+        or "convergence_guard_active" in rnd.diff_summary
+    ):
+        adj_val = "independent" if rnd.diff_summary.get("adjudicator_independent") else "same-model"
+        cg_val = "active" if rnd.diff_summary.get("convergence_guard_active") else "inactive"
+        out.append(f"- **Adjudication:** `{adj_val}` · **Convergence Guard:** `{cg_val}`")
     out.append(
         f"- **Counts:** blockers={counts['blockers']}, should_fix={counts['should_fix']}, "
         f"subtract={counts['subtract']}, nits={counts['nits']}, verified={counts['verified']}, "
@@ -2044,7 +2051,17 @@ def render_case_bundle(
                 f'<span class="badge muted">sandbox: {html.escape(rnd.sandbox_backend, quote=True)}</span>'
                 f'<span class="badge {custody_cls}">custody: {html.escape(custody_txt, quote=True)}</span>'
                 f'<span class="badge muted">teardown: {html.escape(teardown_val, quote=True)}</span>'
-                f"{audit_badge_html}"
+                + (
+                    (
+                        f'<span class="badge {"ok" if rnd.diff_summary.get("adjudicator_independent") else "warn"}">'
+                        f'adjudicator: {"independent" if rnd.diff_summary.get("adjudicator_independent") else "same-model"}'
+                        f"</span>"
+                    )
+                    if isinstance(rnd.diff_summary, Mapping)
+                    and "adjudicator_independent" in rnd.diff_summary
+                    else ""
+                )
+                + f"{audit_badge_html}"
                 f"</div>"
                 f'<p class="meta">Head <code>{html.escape(rnd.head_sha[:12], quote=True)}</code> · '
                 f'Base <code>{html.escape(rnd.base_sha[:12], quote=True)}</code> · '

@@ -4885,3 +4885,106 @@ def test_labels_security_audit_and_verification_plan_pipeline(tmp_path: Path) ->
 
 
 
+def test_adjudicator_independence_and_convergence_guard_telemetry(tmp_path: Path) -> None:
+    """Track adjudicator independence (heterogeneous vs homogeneous) and Round 2+ Convergence Guard."""
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text="",
+        base_docs={"src/auth/login.py": "def ok():\n    return True\n"},
+        head_docs={"src/auth/login.py": "def ok(user):\n    return bool(user)\n"},
+    )
+
+    # 1. Heterogeneous Run (Pi base specialists + Codex adjudicator): independent=True, convergence_guard=False on R1
+    def respond_finding(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(
+                recommendation="Changes Requested",
+                findings=[
+                    {
+                        "finding_id": "F1",
+                        "severity": "should_fix",
+                        "category": "correctness",
+                        "path": "src/auth/login.py",
+                        "line_start": 1,
+                        "line_end": 2,
+                        "side": "RIGHT",
+                        "title": "Sample issue",
+                        "evidence": "Line 1.",
+                        "why_it_matters": "Needs fix.",
+                        "suggested_fix": "Fix line 1.",
+                        "verification_proof": "Checked.",
+                        "source_stages": ["correctness_invariants"],
+                        "contract_ref": None,
+                    }
+                ],
+            )
+        return "Sample report."
+
+    def respond_approve(sys_prompt: str, _user_prompt: str, _schema: Any) -> str:
+        if "Verification Judge" in sys_prompt:
+            return _make_judge_payload(recommendation="Approve", findings=[])
+        return "Looks clean."
+
+    out_hetero = tmp_path / "case-hetero"
+    res_r1 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=out_hetero,
+        harness_name="pi",
+        stage_harnesses={"verifier_judge": "codex"},
+        model="anvil/llm.primary",
+        harness_models={"codex": "gpt-6-astra"},
+        tier="light",
+        harness_instances={
+            "pi": _RecordingHarness("pi", respond_finding, []),
+            "codex": _RecordingHarness("codex", respond_finding, []),
+        },
+    )
+    assert res_r1["adjudicator_independent"] is True
+    assert res_r1["convergence_guard_active"] is False
+    assert res_r1["diff_summary"]["adjudicator_independent"] is True
+    assert res_r1["diff_summary"]["convergence_guard_active"] is False
+
+    # Round 2 into same directory after prior finding: convergence_guard_active flips to True.
+    res_r2 = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=out_hetero,
+        harness_name="pi",
+        stage_harnesses={"verifier_judge": "codex"},
+        model="anvil/llm.primary",
+        harness_models={"codex": "gpt-6-astra"},
+        tier="light",
+        harness_instances={
+            "pi": _RecordingHarness("pi", respond_approve, []),
+            "codex": _RecordingHarness("codex", respond_approve, []),
+        },
+    )
+    assert res_r2["round_number"] == 2
+    assert res_r2["adjudicator_independent"] is True
+    assert res_r2["convergence_guard_active"] is True
+    case_md = Path(res_r2["outputs"]["case_md"]).read_text(encoding="utf-8")
+    case_html = Path(res_r2["outputs"]["case_html"]).read_text(encoding="utf-8")
+    assert "**Adjudication:** `independent` · **Convergence Guard:** `active`" in case_md
+    assert "adjudicator: independent" in case_html
+
+    # 2. Homogeneous Run (same harness & model): adjudicator_independent=False
+    res_homo = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-homo",
+        harness_name="codex",
+        model="gpt-6-astra",
+        tier="light",
+        harness_instances={
+            "codex": _RecordingHarness("codex", respond_approve, []),
+        },
+    )
+    assert res_homo["adjudicator_independent"] is False
+    assert res_homo["convergence_guard_active"] is False
+    assert "adjudicator: same-model" in Path(res_homo["outputs"]["case_html"]).read_text(
+        encoding="utf-8"
+    )

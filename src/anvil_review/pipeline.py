@@ -3795,6 +3795,49 @@ def run_review_pipeline(
                 if s_teardown is not None:
                     art.telemetry.sandbox_teardown_s = s_teardown
 
+    judge_art = stage_artifacts.get("verifier_judge")
+    specialist_stages_ran = [
+        name
+        for name in stage_artifacts
+        if name
+        not in {
+            "charter_gate",
+            "explorer",
+            "evidence_provenance",
+            "verifier_judge",
+            "verification_plan",
+        }
+    ]
+    adjudicator_independent = False
+    if judge_art is not None and specialist_stages_ran:
+        judge_model_id = judge_art.resolved_model or judge_art.model
+        same_as_specialist = False
+        for sp_name in specialist_stages_ran:
+            sp_art = stage_artifacts[sp_name]
+            if sp_art.harness != judge_art.harness:
+                continue
+            sp_model_id = sp_art.resolved_model or sp_art.model
+            if (judge_model_id is None and sp_model_id is None) or (
+                judge_model_id is not None
+                and sp_model_id is not None
+                and judge_model_id == sp_model_id
+            ):
+                same_as_specialist = True
+                break
+        adjudicator_independent = not same_as_specialist
+
+    convergence_guard_active = bool(
+        round_number > 1
+        and (
+            prior_code_round_findings
+            or prior_code_resolved
+            or prior_code_suppressed
+            or prior_round_ctx.prior_dropped
+        )
+    )
+    diff_summary["adjudicator_independent"] = adjudicator_independent
+    diff_summary["convergence_guard_active"] = convergence_guard_active
+
     round_record = RoundRecord(
         round_number=round_number,
         created_at=utc_now_iso(),
@@ -3886,6 +3929,8 @@ def run_review_pipeline(
             "render_s": round_record.render_s,
         },
         "notes": notes,
+        "adjudicator_independent": adjudicator_independent,
+        "convergence_guard_active": convergence_guard_active,
         "stage_harnesses": used_harnesses,
         "stage_models": used_models,
         "stage_efforts": used_efforts,
