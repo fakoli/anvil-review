@@ -89,15 +89,13 @@ validation:
     unrecognized_links: warn
 
 nav:
-  - Manual:
-      - Step-by-Step Manual: manual.md
-      - Harness Setup & Activation: harnesses.md
+  - Getting Started: getting-started.md
   - How It Works:
       - Architecture: architecture.md
       - System Contracts: contracts.md
       - Research & References: research-and-references.md
   - Operations:
-      - Configuration (.anvil-review.toml): configuration.md
+      - Configuration: configuration.md
       - CLI Reference: cli.md
       - GitHub App Deployment: github-app.md
   - Benchmarks:

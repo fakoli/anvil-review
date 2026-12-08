@@ -45,7 +45,7 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
 
 ### 1. Preconditions & Trust Boundary
 
-- **Operator-trusted inputs only:** Never use `--harness host` on untrusted PRs or fork code (`--trust untrusted`, `--sandbox-backend openshell`, `serve`, `eval`, and `compare` reject `host` with exit `2`). Host runtimes can auto-load working-tree agent configuration from `HEAD`.
+- **Operator-trusted inputs only:** Never use `--harness host` on untrusted PRs or fork code (`--trust untrusted`, `--sandbox-backend openshell`, `anvil-review serve`, `anvil-review eval`, and `anvil-review compare` reject `host` with exit `2`). Host runtimes can auto-load working-tree agent configuration from `HEAD`.
 - **Outside-repo output paths:** Both `--out` and `--host-dir` (default `<out>/.host/`) MUST point outside `--repo`. In-repo paths fail closed with exit `2`.
 - **Explicit model pin:** Always pin a model (`--model <model>`, `--harness-model`, or `--stage-model`).
 - **Frozen working tree:** Never edit, stage, delete, or create files inside `--repo` (including untracked files or dirty `WORKTREE` changes) while awaiting resume. `tree_snapshot` hashes repo state across pause/resume and aborts modified runs (`status = "failed"`, exit `1`).

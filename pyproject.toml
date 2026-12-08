@@ -20,6 +20,12 @@ anvil-review = "anvil_review.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+anvil_review = [
+  "templates/skills/*/*.md",
+  "templates/agents/*",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

@@ -102,7 +102,7 @@ def test_cli_help_and_all_subcommands_exit_zero() -> None:
         check=False,
     )
     assert root_proc.returncode == 0, root_proc.stderr
-    for subcmd in ("harnesses", "run", "render", "webhook-check", "serve", "eval", "compare", "validate", "profile"):
+    for subcmd in ("harnesses", "init", "run", "render", "webhook-check", "serve", "eval", "compare", "validate", "profile"):
         assert subcmd in root_proc.stdout
         sub_proc = subprocess.run(
             [sys.executable, "-m", "anvil_review", subcmd, "--help"],

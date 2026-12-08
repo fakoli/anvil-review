@@ -1,12 +1,13 @@
 # CLI Reference
 
-This is the canonical reference for every `anvil-review` subcommand and flag. For task-oriented walkthroughs, see the [README quick start](../README.md#quick-start), [Model Comparison](model-comparison.md), [Evaluation](evaluation.md), and [GitHub App deployment](github-app.md) guides.
+This is the canonical reference for every `anvil-review` subcommand and flag. For task-oriented walkthroughs, see [Getting Started](getting-started.md), [Model Comparison](model-comparison.md), [Evaluation](evaluation.md), and [GitHub App deployment](github-app.md).
 
 Entrypoint: `anvil-review` (installed console script) or `PYTHONPATH=src python3 -m anvil_review` from a source checkout.
 
 | Subcommand | Purpose |
 | --- | --- |
 | [`harnesses`](#anvil-review-harnesses) | Probe installed coding-agent CLIs (`claude`, `codex`, `agy`, `pi`, `mock`): versions, JSON-schema support, and confinement modes. |
+| [`init`](#anvil-review-init) | Interactive six-step setup wizard deploying `.anvil-review.toml`, skills, and read-only `anvil-reviewer` agent specs across five harnesses. |
 | [`run`](#anvil-review-run) | Run one tiered adversarial review round against a git diff and render a Case File. |
 | [`render`](#anvil-review-render) | Re-render static HTML/Markdown from an existing Case File. |
 | [`webhook-check`](#anvil-review-webhook-check) | Dry-run GitHub webhook signature verification and event routing against a saved payload. |
@@ -26,6 +27,7 @@ All subcommands share one exit-code contract:
 | `1` | Execution or gate failure: a failed review round, a failed webhook check, an eval receipt with `status == "failed"`, a failed `compare --strict` gate, a failed `validate` check, or a runtime error (git, sandbox, harness, GitHub API). |
 | `2` | Invalid arguments or configuration, including a missing explicit model pin (see [Model pinning](configuration.md#model-and-effort-pinning)) or a `HostProtocolError` / `--trust untrusted` / `openshell` guard failure. |
 | `3` | Host-delegated pause (`run` only): missing or stale host answers emitted `"status": "awaiting_host"` JSON with work-order paths before persisting `case.json`/`round.json` or running `--public-base-url` render. |
+| `130` | Interrupted by `SIGINT`/`SIGTERM` (or cancelled in interactive `anvil-review init`). |
 
 Errors are printed to stderr as a redacted JSON envelope: `{"ok": false, "error": "..."}`.
 
@@ -52,6 +54,32 @@ Inspect available local CLI harnesses.
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--json` | `False` | Emit JSON output (`probe_harnesses()` dictionary). |
+
+### `anvil-review init`
+
+Run the interactive six-step setup wizard (or non-interactive deployer with `--yes` / `--json`) to write `.anvil-review.toml` and install `anvil-review` skills and read-only `anvil-reviewer` agent specs across Claude Code, Codex, Antigravity, Pi, and Hermes. Refuses silent overwrites unless confirmed or passed `--force`.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo REPO` | `"."` | Target repository directory (used when scope is `repo` or `both`). |
+| `--scope {both,repo,global}` | `"both"` | Deploy to global user dirs, repository files, or both. |
+| `--harnesses HARNESSES` | `"all"` | Comma-separated harnesses (`claude,codex,agy,pi,hermes`), `all`, or `none`. |
+| `--always-include DOC` | *(auto)* | Always-included repo policy or contract doc path (repeatable, or `none`). |
+| `--charter-doc DOC` | *(auto)* | Optional charter doc path read from `base_sha` (or `none`). |
+| `--contract-doc SPEC` | *(auto)* | Path-scoped contract doc rule `GLOB1,GLOB2=DOC[:MAX_BYTES]` (repeatable, or `none`). |
+| `--ignore-path GLOB` | *(auto)* | Glob pattern excluded from auto reviews (repeatable, or `none`). |
+| `--label SPEC` | *(auto)* | PR label rule `LABEL=GLOB1,GLOB2` (repeatable, or `none`). |
+| `--max-inline-comments N` | `5` | Maximum inline PR comments per round (`>= 0`). |
+| `--enable-charter-gate` | `False` | Enable opt-in Stage 0.5 Charter Gate in `.anvil-review.toml`. |
+| `--charter-max-subsystems N` | `None` | Optional positive `max_subsystems` threshold for `[charter_gate]`. |
+| `--home-dir PATH` | `None` | Override user home directory for global skill paths. |
+| `--hermes-home PATH` | `None` | Override Hermes home directory (defaults to `$HERMES_HOME` or `~/.hermes`). |
+| `--no-comparison-skill` | `False` | Skip installing `anvil-review-model-comparison` in global scope. |
+| `--no-hermes-profiles` | `False` | Skip installing into detected Hermes profile subdirectories. |
+| `--dry-run` | `False` | Preview planned file actions and generated `.anvil-review.toml` without writing. |
+| `-y`, `--yes` | `False` | Skip interactive prompts and apply flags with detected repository defaults. |
+| `--force` | `False` | Atomically overwrite differing existing files (never mutates symlink targets). |
+| `--json` | `False` | Emit JSON summary (`dry_run` / `written` / `unchanged` / `skipped` / `policy_toml`). |
 
 ### `anvil-review run`
 
@@ -294,6 +322,12 @@ Zero-LLM profiling of critical-path latency, Stage 2 straggler skew, token/cache
 ## Examples
 
 ```bash
+# Run interactive setup wizard across repo policy and all detected harnesses
+anvil-review init
+
+# Preview non-interactive setup without modifying files
+anvil-review init --repo . --scope both --harnesses claude,codex,hermes --dry-run --yes --json
+
 # Re-render a Case File with public links (for example after moving it behind a web server)
 anvil-review render --case-dir ./case-out --public-base-url https://reviews.example.test
 

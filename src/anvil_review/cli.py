@@ -65,6 +65,20 @@ from .harnesses import (
     validate_stage_value_map,
 )
 from .host_harness import HostProtocolError
+from .init_wizard import (
+    ContractDocSpec,
+    InitConfig,
+    InitResult,
+    apply_init_plan,
+    build_init_plan,
+    detect_git_root,
+    detect_repo_candidates,
+    format_init_result_text,
+    parse_contract_doc_arg,
+    parse_harnesses_arg,
+    parse_label_arg,
+    run_interactive_init,
+)
 from .models import REVIEW_TIERS, SCHEMA_VERSION
 from .pipeline import (
     CONCURRENCY_PRESETS,
@@ -312,6 +326,112 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_h = sub.add_parser("harnesses", help="Inspect available local CLI harnesses")
     p_h.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_init = sub.add_parser(
+        "init",
+        help="Interactive setup wizard for harness skills, agents, and .anvil-review.toml",
+    )
+    p_init.add_argument("--repo", default=".", help="Target repository directory (default: .)")
+    p_init.add_argument(
+        "--scope",
+        choices=("both", "repo", "global"),
+        default=None,
+        help="Deployment scope (both, repo, or global)",
+    )
+    p_init.add_argument(
+        "--harnesses",
+        default=None,
+        help="Comma-separated harnesses (claude,codex,agy,pi,hermes), 'all', or 'none'",
+    )
+    p_init.add_argument(
+        "--always-include",
+        action="append",
+        default=None,
+        help="Always-included repo policy/contract doc path (repeatable, or 'none')",
+    )
+    p_init.add_argument(
+        "--charter-doc",
+        default=None,
+        help="Charter doc path read from base_sha (or 'none')",
+    )
+    p_init.add_argument(
+        "--contract-doc",
+        action="append",
+        default=None,
+        help="Scoped contract doc mapping GLOB1,GLOB2=DOC[:MAX_BYTES] (repeatable, or 'none')",
+    )
+    p_init.add_argument(
+        "--ignore-path",
+        action="append",
+        default=None,
+        help="Glob pattern to exclude from review (repeatable, or 'none')",
+    )
+    p_init.add_argument(
+        "--label",
+        action="append",
+        default=None,
+        help="PR label rule LABEL=GLOB1,GLOB2 (repeatable, or 'none')",
+    )
+    p_init.add_argument(
+        "--max-inline-comments",
+        type=int,
+        default=DEFAULT_MAX_INLINE_COMMENTS,
+        help="Maximum inline PR comments per round",
+    )
+    p_init.add_argument(
+        "--enable-charter-gate",
+        action="store_true",
+        default=False,
+        help="Enable opt-in Stage 0.5 Charter & Scope early-stop gate",
+    )
+    p_init.add_argument(
+        "--charter-max-subsystems",
+        type=int,
+        default=None,
+        help="Optional max_subsystems threshold for Stage 0.5 Charter Gate",
+    )
+    p_init.add_argument(
+        "--home-dir",
+        default=None,
+        help="Override home directory for global harness skill installation",
+    )
+    p_init.add_argument(
+        "--hermes-home",
+        default=None,
+        help="Override Hermes home directory (default: $HERMES_HOME or ~/.hermes)",
+    )
+    p_init.add_argument(
+        "--no-comparison-skill",
+        action="store_true",
+        default=False,
+        help="Skip installing anvil-review-model-comparison in global scope",
+    )
+    p_init.add_argument(
+        "--no-hermes-profiles",
+        action="store_true",
+        default=False,
+        help="Skip installing into detected Hermes profile subdirectories",
+    )
+    p_init.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview planned file writes and .anvil-review.toml without modifying disk",
+    )
+    p_init.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Run non-interactively using flags and detected repository defaults",
+    )
+    p_init.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Overwrite differing existing files cleanly (atomic replace)",
+    )
+    p_init.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_run = sub.add_parser("run", help="Run adversarial review and render Case File")
     p_run.add_argument("--repo", required=True, help="Target git repository path")
@@ -1067,6 +1187,146 @@ def _handle_harnesses(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_optional_list_flag(
+    raw_items: Sequence[str] | None,
+    default_items: Sequence[str],
+) -> list[str]:
+    if raw_items is None:
+        return list(default_items)
+    items = [item.strip() for item in raw_items if item.strip()]
+    if len(items) == 1 and items[0].lower() == "none":
+        return []
+    return items
+
+
+def _handle_init(args: argparse.Namespace) -> int:
+    if args.max_inline_comments < 0:
+        raise ValueError(
+            f"max_inline_comments must be a non-negative integer, got {args.max_inline_comments!r}"
+        )
+
+    home_dir = Path(args.home_dir).expanduser() if args.home_dir else None
+    hermes_home = Path(args.hermes_home).expanduser() if args.hermes_home else None
+    parsed_harnesses = (
+        parse_harnesses_arg(args.harnesses) if args.harnesses is not None else None
+    )
+
+    has_explicit_policy_flags = any(
+        (
+            args.always_include is not None,
+            args.charter_doc is not None,
+            args.contract_doc is not None,
+            args.ignore_path is not None,
+            args.label is not None,
+            args.enable_charter_gate,
+            args.charter_max_subsystems is not None,
+        )
+    )
+    non_interactive = bool(
+        args.yes or args.json or has_explicit_policy_flags or not sys.stdin.isatty()
+    )
+
+    if not non_interactive:
+        try:
+            result = run_interactive_init(
+                repo=args.repo,
+                default_scope=args.scope,
+                default_harnesses=parsed_harnesses,
+                default_max_inline_comments=args.max_inline_comments,
+                default_include_comparison_skill=not args.no_comparison_skill,
+                default_include_hermes_profiles=not args.no_hermes_profiles,
+                home_dir=home_dir,
+                hermes_home=hermes_home,
+                dry_run=args.dry_run,
+                force=args.force,
+            )
+            return 0 if result.ok else 1
+        except (KeyboardInterrupt, EOFError):
+            print("\nSetup cancelled.", file=sys.stderr)
+            return 130
+
+    scope = args.scope or "both"
+    harnesses = parsed_harnesses if parsed_harnesses is not None else parse_harnesses_arg(None)
+
+    repo_root: Path | None = None
+    candidates: dict[str, Any] = {}
+    if scope in {"repo", "both"}:
+        start_repo = Path(args.repo).expanduser()
+        if not start_repo.exists() or not start_repo.is_dir():
+            raise ValueError(f"Target --repo directory does not exist: {args.repo}")
+        repo_root = detect_git_root(start_repo) or start_repo.resolve()
+        candidates = detect_repo_candidates(repo_root)
+
+    always_include = _resolve_optional_list_flag(
+        args.always_include,
+        candidates.get("default_always_include", ()),
+    )
+
+    if args.charter_doc is None:
+        charter_doc = candidates.get("default_charter_doc")
+    elif args.charter_doc.strip().lower() in {"", "none"}:
+        charter_doc = None
+    else:
+        charter_doc = args.charter_doc.strip()
+
+    contract_docs: list[ContractDocSpec]
+    if args.contract_doc is None:
+        contract_docs = list(candidates.get("contract_candidates", ()))
+    else:
+        raw_contracts = [c.strip() for c in args.contract_doc if c.strip()]
+        if len(raw_contracts) == 1 and raw_contracts[0].lower() == "none":
+            contract_docs = []
+        else:
+            contract_docs = [parse_contract_doc_arg(item) for item in raw_contracts]
+
+    ignore_paths = _resolve_optional_list_flag(
+        args.ignore_path,
+        candidates.get("default_ignore_paths", ()),
+    )
+
+    labels: dict[str, list[str]]
+    if args.label is None:
+        labels = dict(candidates.get("suggested_labels", {}))
+    else:
+        raw_labels = [item.strip() for item in args.label if item.strip()]
+        if len(raw_labels) == 1 and raw_labels[0].lower() == "none":
+            labels = {}
+        else:
+            labels = {}
+            for item in raw_labels:
+                lbl, globs = parse_label_arg(item)
+                labels[lbl] = globs
+
+    config = InitConfig(
+        repo_root=repo_root,
+        scope=scope,
+        harnesses=harnesses,
+        always_include=always_include,
+        charter_doc=charter_doc,
+        contract_docs=contract_docs,
+        ignore_paths=ignore_paths,
+        max_inline_comments=args.max_inline_comments,
+        charter_gate_enabled=bool(args.enable_charter_gate),
+        charter_gate_tiers=["deep"],
+        charter_gate_max_subsystems=args.charter_max_subsystems,
+        labels=labels,
+        include_comparison_skill=not args.no_comparison_skill,
+        include_hermes_profiles=not args.no_hermes_profiles,
+    )
+    plan = build_init_plan(config, home_dir=home_dir, hermes_home=hermes_home)
+    result: InitResult = apply_init_plan(
+        plan,
+        config=config,
+        dry_run=args.dry_run,
+        force=args.force,
+    )
+    if args.json:
+        print(json.dumps(redact_data(result.to_dict()), indent=2))
+    else:
+        print(format_init_result_text(result))
+    return 0 if result.ok else 1
+
+
 def _handle_run(args: argparse.Namespace) -> int:
     specialists: tuple[str, ...] | None = None
     if args.stages is not None:
@@ -1660,6 +1920,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     handlers: dict[str, Callable[[argparse.Namespace], int]] = {
         "harnesses": _handle_harnesses,
+        "init": _handle_init,
         "run": _handle_run,
         "render": _handle_render,
         "webhook-check": _handle_webhook_check,
