@@ -8,7 +8,6 @@ audits rendered pages/HTML for collapsed Markdown lists and broken relative imag
 
 from __future__ import annotations
 
-import html as html_lib
 import logging
 import pathlib
 import re
@@ -18,14 +17,32 @@ from urllib.parse import unquote, urlsplit
 
 _LOG = logging.getLogger("mkdocs.hooks")
 _REPO_BLOB_BASE = "https://github.com/fakoli/anvil-review/blob/main/"
-_OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_CLOSE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
+_OPEN_FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_CLOSE_FENCE_RE = re.compile(r"^(`{3,}|~{3,})\s*$")
 _REL_PARENT_LINK_RE = re.compile(r"\]\(\.\./([^)\s#]+(?:#[^)\s]*)?)\)")
 _COLLAPSED_LIST_LINE_RE = re.compile(r"^\s*(?:[-*+] |\d+\. )")
 _ESCAPED_LIST_LINE_RE = re.compile(
     r"^(\s*(?:>\s*)*)(?:\\([-*+])|(\d+)\\\.)(?=\s|$)(.*)$"
 )
 _ESCAPED_MARKER_PLACEHOLDER = "ANVIL_ESCAPED_LIST_MARKER"
+_VOID_TAGS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 
 
 class _RenderedHtmlAuditor(HTMLParser):
@@ -35,11 +52,12 @@ class _RenderedHtmlAuditor(HTMLParser):
         super().__init__(convert_charrefs=False)
         self.relative_imgs: list[str] = []
         self.collapsed_lines: list[tuple[str, str]] = []
-        self._p_stack: list[list[str]] = []
-        self._code_depth = 0
+        self._p_chunks: list[list[str]] = []
+        self._p_child_depths: list[int] = []
 
     def _flush_paragraph(self) -> None:
-        chunks = self._p_stack.pop()
+        chunks = self._p_chunks.pop()
+        self._p_child_depths.pop()
         text = "".join(chunks)
         lines = text.splitlines()
         snippet = " ".join(text.split())[:120]
@@ -52,51 +70,61 @@ class _RenderedHtmlAuditor(HTMLParser):
         if tag == "img":
             src = dict(attrs).get("src")
             if src:
-                self.relative_imgs.append(html_lib.unescape(src.strip()))
+                self.relative_imgs.append(src.strip())
+            if self._p_chunks:
+                self._p_chunks[-1].append("x")
         elif tag == "p":
-            self._p_stack.append([])
-        elif tag in ("code", "pre"):
-            self._code_depth += 1
+            self._p_chunks.append([])
+            self._p_child_depths.append(0)
+        elif self._p_chunks:
+            if tag in _VOID_TAGS:
+                self._p_chunks[-1].append("x")
+            else:
+                self._p_child_depths[-1] += 1
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
-        if tag == "p" and self._p_stack:
+        if tag == "p" and self._p_chunks:
             self._flush_paragraph()
-        elif tag in ("code", "pre") and self._code_depth > 0:
-            self._code_depth -= 1
+        elif (
+            self._p_child_depths
+            and tag not in _VOID_TAGS
+            and self._p_child_depths[-1] > 0
+        ):
+            self._p_child_depths[-1] -= 1
 
     def handle_data(self, data: str) -> None:
-        if not self._p_stack:
+        if not self._p_chunks:
             return
-        if self._code_depth == 0:
-            self._p_stack[-1].append(data)
+        if self._p_child_depths[-1] == 0:
+            self._p_chunks[-1].append(data)
         elif data:
-            self._p_stack[-1].append("x" + ("\nx" * data.count("\n")))
+            self._p_chunks[-1].append("x" + ("\nx" * data.count("\n")))
 
     def handle_charref(self, name: str) -> None:
         del name
-        if self._p_stack:
-            self._p_stack[-1].append("x")
+        if self._p_chunks:
+            self._p_chunks[-1].append("x")
 
     def handle_entityref(self, name: str) -> None:
         del name
-        if self._p_stack:
-            self._p_stack[-1].append("x")
+        if self._p_chunks:
+            self._p_chunks[-1].append("x")
 
     def close(self) -> None:
         super().close()
-        while self._p_stack:
+        while self._p_chunks:
             self._flush_paragraph()
 
 
 def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
-    """Yield `(line_with_ending, in_fence)` respecting CommonMark fence chars and lengths."""
+    """Yield `(line_with_ending, in_fence)` respecting fence chars, lengths, and container indent."""
     open_char: str | None = None
     open_len = 0
     for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
+        stripped = line.rstrip("\r\n").lstrip()
         if open_char is None:
-            match = _OPEN_FENCE_RE.match(body)
+            match = _OPEN_FENCE_RE.match(stripped)
             if match:
                 run, info = match.group(1), match.group(2)
                 if not (run[0] == "`" and "`" in info):
@@ -107,7 +135,7 @@ def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
             yield line, False
             continue
 
-        close_match = _CLOSE_FENCE_RE.match(body)
+        close_match = _CLOSE_FENCE_RE.match(stripped)
         if (
             close_match
             and close_match.group(1)[0] == open_char

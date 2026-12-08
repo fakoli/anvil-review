@@ -107,6 +107,21 @@ def test_no_ascii_box_frame_diagrams_in_docs() -> None:
     assert not violations, "ASCII box-frame diagram characters found in docs:\n" + "\n".join(violations)
 
 
+def test_on_page_markdown_preserves_list_indented_fenced_code() -> None:
+    """Parent-relative links inside 4-space-indented fenced blocks stay literal."""
+    hooks = _load_mkdocs_hooks()
+    source = (
+        "- Example:\n\n"
+        "    ```markdown\n"
+        "    [Readme](../README.md)\n"
+        "    ```\n\n"
+        "[Live](../README.md)\n"
+    )
+    rewritten = hooks.on_page_markdown(source)
+    assert "    [Readme](../README.md)" in rewritten
+    assert "[Live](https://github.com/fakoli/anvil-review/blob/main/README.md)" in rewritten
+
+
 def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_ones(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -128,17 +143,22 @@ def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_on
     page.write_text(valid_html, encoding="utf-8")
     assert hooks.audit_rendered_site_images(tmp_path) == []
 
-    broken_html = '<img src="img/logo.svg"><img src="../../outside.png">'
+    broken_html = (
+        '<img src="img/logo.svg">'
+        '<img src="../../outside.png">'
+        '<img src="../img/lo&amp;#103;o.svg">'
+    )
     page.write_text(broken_html, encoding="utf-8")
     issues = hooks.audit_rendered_site_images(tmp_path)
     assert issues == [
         "architecture/index.html: broken relative image src='img/logo.svg'",
         "architecture/index.html: broken relative image src='../../outside.png'",
+        "architecture/index.html: broken relative image src='../img/lo&#103;o.svg'",
     ]
 
 
 def test_collapsed_list_auditor_handles_code_spans_entities_and_escaped_markers() -> None:
-    """Collapsed-list audit skips code, entities, and escaped markers while catching real collapses."""
+    """Collapsed-list audit skips inline children, entities, and escaped markers while catching collapses."""
     hooks = _load_mkdocs_hooks()
 
     valid_html = (
@@ -147,6 +167,10 @@ def test_collapsed_list_auditor_handles_code_spans_entities_and_escaped_markers(
         "<p>Use <code>Example:\n- option</code> here.</p>"
         "<p>Flags:\n<code>--strict</code> - Abort on warnings.</p>"
         "<p>Intro:\n&#45; entity hyphen</p>"
+        "<p>Intro:\n<strong>- literal</strong></p>"
+        "<p>Intro:\n<em>- literal</em></p>"
+        '<p>Intro:\n<a href="#x">- literal</a></p>'
+        '<p>Icon:\n<img src="x.svg"> - caption</p>'
     )
     assert hooks.audit_page_collapsed_lists(valid_html, page_label="index.md") == []
 
@@ -178,9 +202,11 @@ def test_collapsed_list_auditor_handles_code_spans_entities_and_escaped_markers(
         "<p>Prose:\n+ First item</p>"
         "<p>Steps:\n1. First</p>"
         "<p><code>--strict</code>\n- Next bullet</p>"
+        "<p>Intro:\n- <strong>bold</strong> item</p>"
+        '<p>Icon:<img src="x.svg">\n- collapsed after void tag</p>'
     )
     issues = hooks.audit_page_collapsed_lists(collapsed_html, page_label="index.md")
-    assert len(issues) == 4
+    assert len(issues) == 6
     assert all("collapsed Markdown list inside <p>" in item for item in issues)
 
 
