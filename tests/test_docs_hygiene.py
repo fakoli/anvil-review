@@ -6,7 +6,7 @@ import importlib.util
 import logging
 import pathlib
 import re
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS_DIR = REPO_ROOT / "docs"
@@ -110,7 +110,7 @@ def test_no_ascii_box_frame_diagrams_in_docs() -> None:
 def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_ones(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Rendered-HTML audit catches broken subpage/escaped relative `<img>` URLs only."""
+    """Rendered-HTML image audit catches broken subpage/escaped relative `<img>` URLs only."""
     hooks = _load_mkdocs_hooks()
     (tmp_path / "img").mkdir()
     (tmp_path / "img" / "logo.svg").write_text("<svg></svg>", encoding="utf-8")
@@ -126,33 +126,52 @@ def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_on
         '<code>&lt;img src="img/example.png"&gt;</code>'
     )
     page.write_text(valid_html, encoding="utf-8")
-    assert hooks.audit_rendered_site(tmp_path) == []
+    assert hooks.audit_rendered_site_images(tmp_path) == []
 
     broken_html = '<img src="img/logo.svg"><img src="../../outside.png">'
     page.write_text(broken_html, encoding="utf-8")
-    issues = hooks.audit_rendered_site(tmp_path)
+    issues = hooks.audit_rendered_site_images(tmp_path)
     assert issues == [
         "architecture/index.html: broken relative image src='img/logo.svg'",
         "architecture/index.html: broken relative image src='../../outside.png'",
     ]
 
 
-def test_rendered_site_auditor_flags_collapsed_lists_and_ignores_code_spans(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Rendered-HTML audit detects collapsed `<p>` lists across markers while skipping `<code>`."""
+def test_collapsed_list_auditor_handles_code_spans_entities_and_escaped_markers() -> None:
+    """Collapsed-list audit skips code, entities, and escaped markers while catching real collapses."""
     hooks = _load_mkdocs_hooks()
-    page = tmp_path / "index.html"
 
     valid_html = (
         "<ul><li>First</li><li>Second</li></ul>"
         "<pre><code>Example:\n- option</code></pre>"
         "<p>Use <code>Example:\n- option</code> here.</p>"
         "<p>Flags:\n<code>--strict</code> - Abort on warnings.</p>"
-        "<p><code>Example:\n- option</code> - details.</p>"
+        "<p>Intro:\n&#45; entity hyphen</p>"
     )
-    page.write_text(valid_html, encoding="utf-8")
-    assert hooks.audit_rendered_site(tmp_path) == []
+    assert hooks.audit_page_collapsed_lists(valid_html, page_label="index.md") == []
+
+    escaped_cases = [
+        ("Intro:\n\\- literal hyphen", "<p>Intro:\n- literal hyphen</p>"),
+        ("Intro:\n\\* literal star", "<p>Intro:\n* literal star</p>"),
+        ("Intro:\n\\+ literal plus", "<p>Intro:\n+ literal plus</p>"),
+        ("Intro:\n1\\. literal number", "<p>Intro:\n1. literal number</p>"),
+    ]
+    for raw_md, rendered_html in escaped_cases:
+        assert (
+            hooks.audit_page_collapsed_lists(
+                rendered_html, page_markdown=raw_md, page_label="guide.md"
+            )
+            == []
+        )
+
+    mixed_md = "Intro:\n\\- literal hyphen\n\nReal:\n- collapsed item"
+    mixed_html = "<p>Intro:\n- literal hyphen</p>\n<p>Real:\n- collapsed item</p>"
+    mixed_issues = hooks.audit_page_collapsed_lists(
+        mixed_html, page_markdown=mixed_md, page_label="guide.md"
+    )
+    assert mixed_issues == [
+        "guide.md: collapsed Markdown list inside <p>: 'Real: - collapsed item'"
+    ]
 
     collapsed_html = (
         "<p><strong>Requirements:</strong>\n- First item</p>"
@@ -160,17 +179,17 @@ def test_rendered_site_auditor_flags_collapsed_lists_and_ignores_code_spans(
         "<p>Steps:\n1. First</p>"
         "<p><code>--strict</code>\n- Next bullet</p>"
     )
-    page.write_text(collapsed_html, encoding="utf-8")
-    issues = hooks.audit_rendered_site(tmp_path)
+    issues = hooks.audit_page_collapsed_lists(collapsed_html, page_label="index.md")
     assert len(issues) == 4
     assert all("collapsed Markdown list inside <p>" in item for item in issues)
 
 
-def test_on_post_build_logs_warnings_for_issues(
+def test_hooks_log_warnings_for_page_and_site_issues(
     tmp_path: pathlib.Path, caplog: object
 ) -> None:
-    """`on_post_build` emits warnings on `mkdocs.hooks` so `--strict` aborts on violations."""
+    """`on_page_content` and `on_post_build` log warnings so `--strict` fails on violations."""
     hooks = _load_mkdocs_hooks()
+
     (tmp_path / "architecture").mkdir()
     (tmp_path / "architecture" / "index.html").write_text(
         '<img src="img/missing.png">', encoding="utf-8"
@@ -178,3 +197,24 @@ def test_on_post_build_logs_warnings_for_issues(
     with caplog.at_level(logging.WARNING, logger="mkdocs.hooks"):
         hooks.on_post_build({"site_dir": str(tmp_path)})
     assert any("img/missing.png" in record.getMessage() for record in caplog.records)
+
+    caplog.clear()
+    escaped_html = "<p>Intro:\n- literal item</p>"
+    with caplog.at_level(logging.WARNING, logger="mkdocs.hooks"):
+        returned = hooks.on_page_content(
+            escaped_html,
+            page=SimpleNamespace(markdown="Intro:\n\\- literal item", file=SimpleNamespace(src_uri="guide.md")),
+            config={},
+        )
+    assert returned == escaped_html
+    assert not caplog.records
+
+    collapsed_html = "<p>Intro:\n- collapsed item</p>"
+    with caplog.at_level(logging.WARNING, logger="mkdocs.hooks"):
+        returned = hooks.on_page_content(
+            collapsed_html,
+            page=SimpleNamespace(markdown="Intro:\n- collapsed item", file=SimpleNamespace(src_uri="guide.md")),
+            config={},
+        )
+    assert returned == collapsed_html
+    assert any("guide.md" in record.getMessage() for record in caplog.records)

@@ -3,32 +3,38 @@
 Rewrites repo-relative parent links in Markdown pages (for example ``../README.md``
 or ``../benchmarks/corpus.json``) into canonical GitHub URLs outside fenced code
 blocks so shared docs work both on GitHub and inside strict MkDocs builds, and
-audits the rendered HTML site for broken relative images and collapsed lists.
+audits rendered pages/HTML for collapsed Markdown lists and broken relative images.
 """
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
 import pathlib
 import re
+from collections.abc import Iterator, Mapping
 from html.parser import HTMLParser
-from typing import Mapping
 from urllib.parse import unquote, urlsplit
 
 _LOG = logging.getLogger("mkdocs.hooks")
 _REPO_BLOB_BASE = "https://github.com/fakoli/anvil-review/blob/main/"
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_CLOSE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
 _REL_PARENT_LINK_RE = re.compile(r"\]\(\.\./([^)\s#]+(?:#[^)\s]*)?)\)")
 _COLLAPSED_LIST_LINE_RE = re.compile(r"^\s*(?:[-*+] |\d+\. )")
+_ESCAPED_LIST_LINE_RE = re.compile(
+    r"^(\s*(?:>\s*)*)(?:\\([-*+])|(\d+)\\\.)(?=\s|$)(.*)$"
+)
+_ESCAPED_MARKER_PLACEHOLDER = "ANVIL_ESCAPED_LIST_MARKER"
 
 
 class _RenderedHtmlAuditor(HTMLParser):
-    """Collect relative image sources and collapsed Markdown list paragraphs from HTML."""
+    """Collect relative image sources and collapsed Markdown list lines from HTML."""
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__(convert_charrefs=False)
         self.relative_imgs: list[str] = []
-        self.collapsed_lists: list[str] = []
+        self.collapsed_lines: list[tuple[str, str]] = []
         self._p_stack: list[list[str]] = []
         self._code_depth = 0
 
@@ -36,17 +42,17 @@ class _RenderedHtmlAuditor(HTMLParser):
         chunks = self._p_stack.pop()
         text = "".join(chunks)
         lines = text.splitlines()
+        snippet = " ".join(text.split())[:120]
         for line in lines[1:]:
             if _COLLAPSED_LIST_LINE_RE.match(line):
-                self.collapsed_lists.append(" ".join(text.split())[:120])
-                break
+                self.collapsed_lines.append((line.strip(), snippet))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         if tag == "img":
             src = dict(attrs).get("src")
             if src:
-                self.relative_imgs.append(src.strip())
+                self.relative_imgs.append(html_lib.unescape(src.strip()))
         elif tag == "p":
             self._p_stack.append([])
         elif tag in ("code", "pre"):
@@ -67,10 +73,49 @@ class _RenderedHtmlAuditor(HTMLParser):
         elif data:
             self._p_stack[-1].append("x" + ("\nx" * data.count("\n")))
 
+    def handle_charref(self, name: str) -> None:
+        del name
+        if self._p_stack:
+            self._p_stack[-1].append("x")
+
+    def handle_entityref(self, name: str) -> None:
+        del name
+        if self._p_stack:
+            self._p_stack[-1].append("x")
+
     def close(self) -> None:
         super().close()
         while self._p_stack:
             self._flush_paragraph()
+
+
+def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
+    """Yield `(line_with_ending, in_fence)` respecting CommonMark fence chars and lengths."""
+    open_char: str | None = None
+    open_len = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if open_char is None:
+            match = _OPEN_FENCE_RE.match(body)
+            if match:
+                run, info = match.group(1), match.group(2)
+                if not (run[0] == "`" and "`" in info):
+                    open_char = run[0]
+                    open_len = len(run)
+                    yield line, True
+                    continue
+            yield line, False
+            continue
+
+        close_match = _CLOSE_FENCE_RE.match(body)
+        if (
+            close_match
+            and close_match.group(1)[0] == open_char
+            and len(close_match.group(1)) >= open_len
+        ):
+            open_char = None
+            open_len = 0
+        yield line, True
 
 
 def _rewrite_line(line: str) -> str:
@@ -83,36 +128,84 @@ def _rewrite_line(line: str) -> str:
 def on_page_markdown(markdown: str, **kwargs: object) -> str:
     """Rewrite ``../<path>`` Markdown links to GitHub blob URLs outside fences."""
     del kwargs
-    out: list[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
+    return "".join(
+        line if in_fence else _rewrite_line(line)
+        for line, in_fence in _iter_lines_with_fence_state(markdown)
+    )
 
-    for line in markdown.splitlines(keepends=True):
-        stripped = line.lstrip()
-        match = _FENCE_RE.match(stripped)
-        if match:
-            marker = match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
+
+def _replace_escaped_list_markers(page_markdown: str) -> tuple[str, set[str]]:
+    """Neutralize intentionally escaped list markers (`\\-`, `\\*`, `\\+`, `1\\.`) for auditing."""
+    escaped_lines: set[str] = set()
+    out: list[str] = []
+
+    for line, in_fence in _iter_lines_with_fence_state(page_markdown):
+        if in_fence:
             out.append(line)
             continue
 
-        out.append(line if in_fence else _rewrite_line(line))
+        body = line.rstrip("\r\n")
+        ending = line[len(body) :]
+        match = _ESCAPED_LIST_LINE_RE.match(body)
+        if not match:
+            out.append(line)
+            continue
 
-    return "".join(out)
+        prefix, bullet, number, rest = match.groups()
+        marker = bullet if bullet is not None else f"{number}."
+        escaped_lines.add(f"{marker}{rest}".strip())
+        out.append(f"{prefix}{_ESCAPED_MARKER_PLACEHOLDER}{rest}{ending}")
+
+    return "".join(out), escaped_lines
 
 
-def audit_rendered_html(
+def audit_page_collapsed_lists(
+    html: str,
+    *,
+    page_markdown: str | None = None,
+    page_label: str = "<page>",
+    config: Mapping[str, object] | None = None,
+) -> list[str]:
+    """Audit rendered page HTML for collapsed Markdown lists inside `<p>` elements."""
+    auditor = _RenderedHtmlAuditor()
+    auditor.feed(html)
+    auditor.close()
+
+    findings = auditor.collapsed_lines
+    if not findings:
+        return []
+
+    if page_markdown is not None:
+        sanitized_md, escaped_lines = _replace_escaped_list_markers(page_markdown)
+        if escaped_lines:
+            try:
+                import markdown as md_lib  # type: ignore[import-not-found]
+            except ImportError:
+                findings = [item for item in findings if item[0] not in escaped_lines]
+            else:
+                if config and config.get("markdown_extensions") is not None:
+                    md = md_lib.Markdown(
+                        extensions=list(config["markdown_extensions"]),  # type: ignore[arg-type]
+                        extension_configs=dict(config.get("mdx_configs") or {}),  # type: ignore[arg-type]
+                    )
+                else:
+                    md = md_lib.Markdown()
+                re_rendered = md.convert(sanitized_md)
+                re_auditor = _RenderedHtmlAuditor()
+                re_auditor.feed(re_rendered)
+                re_auditor.close()
+                findings = re_auditor.collapsed_lines
+
+    return [
+        f"{page_label}: collapsed Markdown list inside <p>: {snippet!r}"
+        for _, snippet in findings
+    ]
+
+
+def audit_rendered_html_images(
     html: str, *, html_path: pathlib.Path, site_dir: pathlib.Path
 ) -> list[str]:
-    """Audit one rendered HTML file for broken relative images and collapsed lists."""
+    """Audit one rendered HTML file for broken relative `<img>` targets."""
     auditor = _RenderedHtmlAuditor()
     auditor.feed(html)
     auditor.close()
@@ -131,24 +224,39 @@ def audit_rendered_html(
         if not (target.is_relative_to(site_root) and target.is_file()):
             issues.append(f"{rel_page}: broken relative image src={src!r}")
 
-    for snippet in auditor.collapsed_lists:
-        issues.append(f"{rel_page}: collapsed Markdown list inside <p>: {snippet!r}")
-
     return issues
 
 
-def audit_rendered_site(site_dir: pathlib.Path) -> list[str]:
-    """Audit all rendered HTML files under ``site_dir``."""
+def audit_rendered_site_images(site_dir: pathlib.Path) -> list[str]:
+    """Audit all rendered HTML files under ``site_dir`` for broken relative images."""
     issues: list[str] = []
     for html_file in sorted(site_dir.rglob("*.html")):
         html = html_file.read_text(encoding="utf-8")
-        issues.extend(audit_rendered_html(html, html_path=html_file, site_dir=site_dir))
+        issues.extend(audit_rendered_html_images(html, html_path=html_file, site_dir=site_dir))
     return issues
 
 
+def on_page_content(
+    html: str, *, page: object, config: Mapping[str, object], **kwargs: object
+) -> str:
+    """Audit converted page HTML for collapsed Markdown lists using raw ``page.markdown``."""
+    del kwargs
+    page_markdown = getattr(page, "markdown", None)
+    page_file = getattr(page, "file", None)
+    page_label = getattr(page_file, "src_uri", None) or "<page>"
+    for issue in audit_page_collapsed_lists(
+        html,
+        page_markdown=page_markdown if isinstance(page_markdown, str) else None,
+        page_label=str(page_label),
+        config=config,
+    ):
+        _LOG.warning("Docs hygiene check failed: %s", issue)
+    return html
+
+
 def on_post_build(config: Mapping[str, object], **kwargs: object) -> None:
-    """Warn via ``mkdocs.hooks`` logger so ``mkdocs build --strict`` fails on HTML issues."""
+    """Warn via ``mkdocs.hooks`` logger so ``mkdocs build --strict`` fails on broken images."""
     del kwargs
     site_dir = config["site_dir"]
-    for issue in audit_rendered_site(pathlib.Path(str(site_dir))):
+    for issue in audit_rendered_site_images(pathlib.Path(str(site_dir))):
         _LOG.warning("Docs hygiene check failed: %s", issue)
