@@ -1997,3 +1997,76 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert one_line_far.verdict == "maintained"
     assert one_line_far.downgraded is True
+
+    # 9. Typed TS/Allman signature with `{` on next line preserves enclosing block.
+    _commit_files(
+        repo,
+        {
+            "src/allman.ts": (
+                "function unrelated(v: number): number {\n"
+                "    return v + 1;\n"
+                "}\n"
+                "\n"
+                "function checkTyped(\n"
+                "    a: string\n"
+                "): Promise<void>\n"
+                "{\n"
+                "    if (!a) {\n"
+                "        return;\n"
+                "    }\n"
+                "    use(a);\n"
+                "}\n"
+            ),
+        },
+        "allman_ts",
+    )
+    head_sha_ts = _git(repo, "rev-parse", "HEAD")
+    ts_finding = Finding(
+        finding_id="F8",
+        severity="blocker",
+        category="correctness",
+        path="src/allman.ts",
+        line_start=12,
+        line_end=12,
+        side="RIGHT",
+        title="Unchecked use(a)",
+        evidence="use(a)",
+        why_it_matters="Allman TS test",
+        suggested_fix="Guard a",
+        verification_proof="src/allman.ts:12",
+    )
+    ts_ok = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Guarded inside `src/allman.ts:9`.",
+                "cited_path": "src/allman.ts",
+                "cited_line": 9,
+                "unreachability_proof": "Null guard at line 9 returns early.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_ts,
+        finding=ts_finding,
+    )
+    assert ts_ok.verdict == "withdrawn"
+    assert ts_ok.downgraded is False
+
+    ts_above = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed guarded in unrelated function at `src/allman.ts:2`.",
+                "cited_path": "src/allman.ts",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in previous unrelated function within 10 lines.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha_ts,
+        finding=ts_finding,
+    )
+    assert ts_above.verdict == "maintained"
+    assert ts_above.downgraded is True

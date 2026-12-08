@@ -3063,6 +3063,8 @@ _SOURCE_CODE_CITATION_EXTENSIONS = frozenset(
         ".zsh",
     }
 )
+
+
 def _strip_code_comments_and_strings(text: str) -> str:
     """Strip comments and string literals in a single O(n) pass while preserving newlines."""
     out: list[str] = []
@@ -3204,10 +3206,11 @@ def _is_cited_path_linked_to_finding(
         def_line = finding_lines[enclosing_idx]
         def_indent = len(def_line) - len(def_line.lstrip())
         # Track bracket balance so multi-line/Black-style signatures advance to the body
-        # opener, while one-line defs (`def f(x): return x`) stop on enclosing_idx.
+        # opener, while one-line defs (`def f(x): return x`) stop cleanly on header end.
         header_end_idx = enclosing_idx
         paren_depth = 0
         one_line_body = False
+        starts_py_def = def_line.lstrip().startswith(("def ", "async def "))
         scan_limit = min(len(finding_lines), enclosing_idx + 25)
         for idx in range(enclosing_idx, scan_limit):
             s_code = _strip_code_comments_and_strings(finding_lines[idx]).strip()
@@ -3217,26 +3220,36 @@ def _is_cited_path_linked_to_finding(
                 + s_code.count("[")
                 - s_code.count("]")
             )
-            if idx == enclosing_idx and paren_depth <= 0:
-                if s_code.endswith((":", "{")):
-                    header_end_idx = idx
-                    break
-                if ":" in s_code or "{" in s_code:
-                    header_end_idx = idx
-                    one_line_body = True
-                    break
-                if idx + 1 < scan_limit:
-                    next_code = _strip_code_comments_and_strings(
-                        finding_lines[idx + 1]
-                    ).strip()
-                    if next_code.startswith("{"):
-                        header_end_idx = idx + 1
-                break
-            if paren_depth <= 0 and idx > enclosing_idx:
+            if paren_depth > 0:
+                continue
+
+            if s_code.endswith((":", "{")):
                 header_end_idx = idx
-                if not s_code.endswith((":", "{")) and (":" in s_code or "{" in s_code):
-                    one_line_body = True
                 break
+
+            # Allman-style `{` on the next line (optionally after Rust/Kotlin `where` clauses)
+            # beats typed-signature `:` heuristics (e.g. `function f(a: string): void\n{`).
+            found_next_brace = False
+            if not starts_py_def:
+                for look in range(idx + 1, min(scan_limit, idx + 4)):
+                    next_code = _strip_code_comments_and_strings(
+                        finding_lines[look]
+                    ).strip()
+                    if not next_code:
+                        continue
+                    if next_code.startswith("{"):
+                        header_end_idx = look
+                        one_line_body = not next_code.endswith("{")
+                        found_next_brace = True
+                        break
+                    if not next_code.startswith("where"):
+                        break
+            if found_next_brace:
+                break
+
+            header_end_idx = idx
+            one_line_body = True
+            break
 
         block_end_idx = header_end_idx
         if not one_line_body:
@@ -3285,8 +3298,7 @@ def _is_cited_path_linked_to_finding(
         return False
 
     symbols: set[str] = set()
-    if _is_linkable_symbol(enclosing_sym):
-        assert enclosing_sym is not None
+    if enclosing_sym is not None and _is_linkable_symbol(enclosing_sym):
         symbols.add(enclosing_sym)
 
     ctx_top = max(0, start_idx - 2)
