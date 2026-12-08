@@ -21,7 +21,7 @@ import urllib.parse
 from .case_store import load_case, load_or_create_case, load_round_record, save_case
 from .git_context import _validate_git_ref
 from .github_app import extract_finding_fingerprint, extract_review_comment_metadata
-from .github_publisher import _resolve_installation_id, _sanitize_marker_id
+from .github_publisher import _sanitize_marker_id
 from .harnesses import (
     ReviewHarness,
     build_sanitized_env,
@@ -45,6 +45,7 @@ from .queue_store import (
     MAX_INTERRUPTED_CLEANUP_ATTEMPTS,
     QueueStore,
     ReviewJob,
+    is_reply_finding_reason,
 )
 from .redact import redact_text
 from .render import _sanitize_public_base_url, render_case_bundle
@@ -121,6 +122,21 @@ class ReviewPublisher(Protocol):
           or omitting this method keeps the pending marker for bounded retry.
         """
         ...
+
+    def get_pull_request_review_comment(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+    ) -> dict[str, Any] | None: ...
+
+    def publish_review_comment_reply(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+        body: str,
+    ) -> dict[str, Any] | None: ...
 
 
 class NoOpPublisher:
@@ -945,8 +961,7 @@ class DefaultGitCheckoutManager:
 
 def is_reply_finding_job(job: ReviewJob) -> bool:
     """Return ``True`` when ``job`` represents a review-comment thread reply task."""
-    reason = str(getattr(job, "action_reason", "") or "").strip().lower()
-    return reason.startswith("pull_request_review_comment.") or reason == "reply_finding"
+    return is_reply_finding_reason(getattr(job, "action_reason", None))
 
 
 def _read_head_context_excerpt(
@@ -1170,12 +1185,14 @@ def run_thread_reply_check(
             raw_stdout,
             repo=repo_path,
             head_sha=head_sha,
+            finding=finding,
         )
         formatted_reply = _format_thread_reply_body(finding, verdict)
         return {
             "ok": True,
             "verdict": verdict.verdict,
             "downgraded": verdict.downgraded,
+            "finding_path": finding.path,
             "thread_reply_verdict": verdict.to_dict(),
             "reply_markdown": formatted_reply,
             "cited_path": verdict.cited_path,
@@ -1703,35 +1720,12 @@ class ReviewCoordinator:
         if in_reply_to_id is None:
             return None
         getter = getattr(self.publisher, "get_pull_request_review_comment", None)
-        parent: Mapping[str, Any] | None = None
-        if callable(getter) and not isinstance(self.publisher, NoOpPublisher):
-            raw_parent = getter(job, comment_id=in_reply_to_id)
-            if isinstance(raw_parent, Mapping):
-                parent = raw_parent
-        if parent is None:
-            client = getattr(self.publisher, "_client", None)
-            if client is not None and callable(
-                getattr(client, "get_pull_request_review_comment", None)
-            ):
-                try:
-                    default_inst = getattr(self.publisher, "_default_installation_id", None)
-                    inst_id = _resolve_installation_id(
-                        job, default_installation_id=default_inst
-                    )
-                    raw_parent = client.get_pull_request_review_comment(
-                        inst_id, job.repo_full_name, in_reply_to_id
-                    )
-                    if isinstance(raw_parent, Mapping):
-                        parent = raw_parent
-                except Exception as exc:
-                    _LOGGER.warning(
-                        "Failed to fetch parent review comment %s: %s",
-                        in_reply_to_id,
-                        redact_text(str(exc)),
-                    )
-        if parent is None:
+        if not callable(getter):
             return None
-        return extract_finding_fingerprint(parent.get("body"))
+        raw_parent = getter(job, comment_id=in_reply_to_id)
+        if not isinstance(raw_parent, Mapping):
+            return None
+        return extract_finding_fingerprint(raw_parent.get("body"))
 
     def _resolve_thread_reply_stage_settings(self) -> tuple[str, str | None, str | None]:
         stage_harnesses = self.config.stage_harnesses or {}
@@ -1929,6 +1923,7 @@ class ReviewCoordinator:
                 self._stats.completed += 1
 
             reply_body = str(result.get("reply_markdown") or "").strip()
+            reply_target_id = rc_meta.in_reply_to_id or rc_meta.comment_id
             publish_result: dict[str, Any] | None = None
             if reply_body and callable(
                 getattr(self.publisher, "publish_review_comment_reply", None)
@@ -1936,7 +1931,7 @@ class ReviewCoordinator:
                 ok_pub, publish_result = self._safe_publish_with_status(
                     "publish_review_comment_reply",
                     job,
-                    comment_id=rc_meta.comment_id,
+                    comment_id=reply_target_id,
                     body=reply_body,
                 )
                 if (

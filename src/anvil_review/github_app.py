@@ -21,7 +21,12 @@ from typing import Any, NamedTuple
 import urllib.parse
 
 from .models import WebhookAction
-from .queue_store import QueueStore, ReviewJob
+from .queue_store import (
+    REPLY_FINDING_REASON,
+    QueueStore,
+    ReplyConcurrencyLimitError,
+    ReviewJob,
+)
 from .repo_index import RepoIndex
 
 
@@ -216,11 +221,6 @@ class WebhookReviewCommentMetadata:
     finding_fingerprint: str | None = None
     head_sha: str | None = None
     base_ref: str | None = None
-    base_sha: str | None = None
-    path: str | None = None
-    line: int | None = None
-    commit_id: str | None = None
-    action: str = ""
     is_fork: bool = False
     requester: str | None = None
     is_bot: bool = False
@@ -448,9 +448,13 @@ def extract_review_comment_metadata(
 
     body = str(comment.get("body") or "")
     parent_comment = payload.get("parent_comment")
-    finding_fingerprint = extract_finding_fingerprint(body)
-    if finding_fingerprint is None and isinstance(parent_comment, Mapping):
-        finding_fingerprint = extract_finding_fingerprint(parent_comment.get("body"))
+    # Only trust a marker from the thread parent comment when inside an existing thread,
+    # preventing commenters from pasting/forging arbitrary markers in standalone comments or cross-threads.
+    finding_fingerprint = (
+        extract_finding_fingerprint(parent_comment.get("body"))
+        if in_reply_to_id is not None and isinstance(parent_comment, Mapping)
+        else None
+    )
 
     head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
     base = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
@@ -470,20 +474,6 @@ def extract_review_comment_metadata(
     base_ref = (
         raw_base_ref.strip()
         if isinstance(raw_base_ref, str) and raw_base_ref.strip()
-        else None
-    )
-    raw_base_sha = base.get("sha")
-    base_sha = (
-        raw_base_sha.strip()
-        if isinstance(raw_base_sha, str) and raw_base_sha.strip()
-        else None
-    )
-    raw_path = comment.get("path")
-    path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
-    raw_line = comment.get("line") if comment.get("line") is not None else comment.get("original_line")
-    line = (
-        int(raw_line)
-        if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1
         else None
     )
 
@@ -508,11 +498,6 @@ def extract_review_comment_metadata(
         finding_fingerprint=finding_fingerprint,
         head_sha=head_sha,
         base_ref=base_ref,
-        base_sha=base_sha,
-        path=path,
-        line=line,
-        commit_id=commit_id,
-        action=str(payload.get("action") or ""),
         is_fork=_detect_is_fork(pr, repo_full_name=repo),
         requester=requester,
         is_bot=_is_bot_actor(sender_map, comment_user_map),
@@ -740,10 +725,20 @@ def route_github_event(
                 meta.requester,
             )
 
-        has_marker = meta.finding_fingerprint is not None
+        if meta.in_reply_to_id is None:
+            return WebhookAction(
+                "ignore",
+                "review comment is not a reply inside an anvil-review thread",
+                meta.repo,
+                meta.pr_number,
+                meta.head_sha,
+                meta.base_ref,
+                meta.requester,
+            )
+
+        has_parent_marker = meta.finding_fingerprint is not None
         has_mention = bool(bot_mention) and bot_mention.lower() in meta.body.lower()
-        has_reply_with_mention = meta.in_reply_to_id is not None and has_mention
-        if not has_marker and not has_reply_with_mention:
+        if not has_parent_marker and not has_mention:
             return WebhookAction(
                 "ignore",
                 "review comment does not reference an anvil-review finding",
@@ -756,7 +751,7 @@ def route_github_event(
 
         return WebhookAction(
             "reply_finding",
-            "pull_request_review_comment.created",
+            REPLY_FINDING_REASON,
             meta.repo,
             meta.pr_number,
             meta.head_sha,
@@ -990,9 +985,18 @@ def handle_webhook_request(
             return (int(HTTPStatus.OK), response)
 
         if queue_store is not None:
-            job, superseded_ids = _enqueue_triggered_action(
-                config, queue_store, event_name, decision, payload
-            )
+            try:
+                job, superseded_ids = _enqueue_triggered_action(
+                    config, queue_store, event_name, decision, payload
+                )
+            except ReplyConcurrencyLimitError as limit_exc:
+                limit_response = {
+                    **response,
+                    "action": "ignore",
+                    "reason": str(limit_exc),
+                    "superseded_job_ids": [],
+                }
+                return (int(HTTPStatus.OK), limit_response)
             response["job_id"] = job.job_id
             response["job_status"] = job.status
             response["is_fork"] = job.is_fork

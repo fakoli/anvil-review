@@ -2943,6 +2943,131 @@ _THREAD_REPLY_REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 _ANTI_SYCOPHANCY_NOTE = "anti_sycophancy_downgrade: withdrawal lacked verified file:line at head_sha"
+_DEF_SYMBOL_RE = re.compile(
+    r"\b(?:async\s+def|def|class|function|func|fn)\s+([A-Za-z_][A-Za-z0-9_]{2,})\b"
+)
+_CALL_SYMBOL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(")
+_GENERIC_CALL_NAMES = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "elif",
+        "enumerate",
+        "filter",
+        "float",
+        "for",
+        "getattr",
+        "hasattr",
+        "if",
+        "int",
+        "isinstance",
+        "issubclass",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "next",
+        "open",
+        "print",
+        "range",
+        "repr",
+        "return",
+        "reversed",
+        "round",
+        "set",
+        "setattr",
+        "sorted",
+        "str",
+        "sum",
+        "super",
+        "tuple",
+        "type",
+        "while",
+        "with",
+        "zip",
+    }
+)
+
+
+def _read_git_blob_lines(
+    repo_path: Path,
+    rev: str,
+    relpath: str,
+) -> list[str] | None:
+    if rev == "WORKTREE":
+        candidate = repo_path / relpath
+        try:
+            resolved = candidate.resolve(strict=False)
+            if not resolved.is_relative_to(repo_path) or not resolved.is_file():
+                return None
+            raw_bytes = resolved.read_bytes()
+        except OSError:
+            return None
+    else:
+        exists, is_regular, blob_sha = _ls_tree_entry(repo_path, rev, relpath)
+        if not exists or not is_regular or blob_sha is None:
+            return None
+        blob_proc = _run_git_bytes(
+            repo_path, ["cat-file", "-p", "--end-of-options", blob_sha]
+        )
+        if blob_proc.returncode != 0:
+            return None
+        raw_bytes = blob_proc.stdout
+    if b"\x00" in raw_bytes:
+        return None
+    return raw_bytes.decode("utf-8", errors="replace").splitlines()
+
+
+def _is_cited_path_linked_to_finding(
+    repo_path: Path,
+    head_rev: str,
+    finding: Finding,
+    verified_path: str,
+) -> bool:
+    norm_finding_path = _normalize_finding_path(finding.path)
+    if norm_finding_path is None:
+        return False
+    if verified_path == norm_finding_path:
+        return True
+
+    finding_lines = _read_git_blob_lines(repo_path, head_rev, norm_finding_path)
+    cited_lines = _read_git_blob_lines(repo_path, head_rev, verified_path)
+    if not finding_lines or not cited_lines:
+        return False
+
+    symbols: set[str] = set()
+    start_idx = max(0, finding.line_start - 1)
+    end_idx = min(len(finding_lines), max(finding.line_start, finding.line_end))
+
+    scan_top = max(0, start_idx - 60)
+    enclosing: str | None = None
+    for line in finding_lines[scan_top:end_idx]:
+        m = _DEF_SYMBOL_RE.search(line)
+        if m:
+            enclosing = m.group(1)
+    if enclosing:
+        symbols.add(enclosing)
+
+    ctx_top = max(0, start_idx - 2)
+    ctx_bot = min(len(finding_lines), end_idx + 2)
+    for line in finding_lines[ctx_top:ctx_bot]:
+        for m in _CALL_SYMBOL_RE.finditer(line):
+            cand = m.group(1)
+            if cand not in _GENERIC_CALL_NAMES:
+                symbols.add(cand)
+
+    if not symbols:
+        return False
+
+    cited_text = "\n".join(cited_lines)
+    pattern = re.compile(
+        r"\b(?:" + "|".join(re.escape(sym) for sym in sorted(symbols)) + r")\b"
+    )
+    return pattern.search(cited_text) is not None
 
 
 @dataclass(slots=True)
@@ -2958,13 +3083,14 @@ class ThreadReplyVerdict:
     downgraded: bool = False
     notes: list[str] = field(default_factory=list)
     parse_mode: str = "json"
+    finding_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the ThreadReplyVerdict to a JSON-compatible dictionary."""
         return asdict(self)
 
 
-def _thread_reply_fallback(reason: str) -> ThreadReplyVerdict:
+def _thread_reply_fallback(reason: str, *, finding_path: str | None = None) -> ThreadReplyVerdict:
     return ThreadReplyVerdict(
         schema_version=SCHEMA_VERSION,
         verdict="maintained",
@@ -2978,6 +3104,7 @@ def _thread_reply_fallback(reason: str) -> ThreadReplyVerdict:
         downgraded=False,
         notes=[f"thread_reply_parse_error: {reason}"],
         parse_mode="fallback",
+        finding_path=finding_path,
     )
 
 
@@ -2986,8 +3113,10 @@ def verify_thread_reply_verdict(
     *,
     repo: str | Path,
     head_sha: str,
+    finding: Finding | None = None,
 ) -> ThreadReplyVerdict:
     """Parse and deterministically verify a cold thread-reply verdict against ``head_sha``."""
+    finding_path_val = finding.path if finding is not None else None
     try:
         payload, parse_mode = _extract_json_payload(
             raw_output,
@@ -2996,23 +3125,35 @@ def verify_thread_reply_verdict(
             error_label="ThreadReply",
         )
     except JudgeParseError as exc:
-        return _thread_reply_fallback(str(exc))
+        return _thread_reply_fallback(str(exc), finding_path=finding_path_val)
 
     missing = sorted(_THREAD_REPLY_REQUIRED_KEYS - set(payload.keys()))
     if missing:
-        return _thread_reply_fallback(f"missing required keys: {', '.join(missing)}")
+        return _thread_reply_fallback(
+            f"missing required keys: {', '.join(missing)}",
+            finding_path=finding_path_val,
+        )
 
     schema_version = payload.get("schema_version")
     if schema_version != SCHEMA_VERSION:
-        return _thread_reply_fallback(f"unsupported schema_version: {schema_version!r}")
+        return _thread_reply_fallback(
+            f"unsupported schema_version: {schema_version!r}",
+            finding_path=finding_path_val,
+        )
 
     verdict = payload.get("verdict")
     if not isinstance(verdict, str) or verdict not in VALID_THREAD_REPLY_VERDICTS:
-        return _thread_reply_fallback(f"invalid verdict: {verdict!r}")
+        return _thread_reply_fallback(
+            f"invalid verdict: {verdict!r}",
+            finding_path=finding_path_val,
+        )
 
     reply_markdown = payload.get("reply_markdown")
     if not isinstance(reply_markdown, str) or not reply_markdown.strip():
-        return _thread_reply_fallback("reply_markdown must be a non-empty string")
+        return _thread_reply_fallback(
+            "reply_markdown must be a non-empty string",
+            finding_path=finding_path_val,
+        )
     cleaned_reply = reply_markdown.strip()
 
     notes: list[str] = []
@@ -3056,6 +3197,7 @@ def verify_thread_reply_verdict(
             downgraded=False,
             notes=notes,
             parse_mode=parse_mode,
+            finding_path=finding_path_val,
         )
 
     # Deterministic anti-sycophancy gate for verdict == "withdrawn".
@@ -3106,6 +3248,12 @@ def verify_thread_reply_verdict(
                 fail_reason = (
                     f"line_out_of_bounds: cited {verified_line} > max_lines={blob.line_count}"
                 )
+            elif finding is not None and not _is_cited_path_linked_to_finding(
+                repo_path, head_rev, finding, verified_path
+            ):
+                fail_reason = (
+                    f"unrelated_cited_path: {verified_path} is not linked to {finding.path}"
+                )
         except (RuntimeError, ValueError, OSError) as exc:
             fail_reason = f"git_verification_error: {exc}"
 
@@ -3125,6 +3273,7 @@ def verify_thread_reply_verdict(
             downgraded=True,
             notes=notes,
             parse_mode=parse_mode,
+            finding_path=finding_path_val,
         )
 
     return ThreadReplyVerdict(
@@ -3137,4 +3286,5 @@ def verify_thread_reply_verdict(
         downgraded=False,
         notes=notes,
         parse_mode=parse_mode,
+        finding_path=finding_path_val,
     )

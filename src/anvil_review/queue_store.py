@@ -34,6 +34,45 @@ MAX_PAYLOAD_BYTES: int = 2 * 1024 * 1024
 MAX_ERROR_CHARS: int = 8192
 INTERRUPTED_JOB_ERROR: str = "interrupted: server restarted"
 MAX_INTERRUPTED_CLEANUP_ATTEMPTS: int = 3
+REPLY_FINDING_REASON: str = "pull_request_review_comment.created"
+REPLY_FINDING_REASONS: tuple[str, ...] = (REPLY_FINDING_REASON, "reply_finding")
+DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR: int = 5
+_NON_REPLY_JOB_SQL: str = (
+    "action_reason NOT LIKE 'pull_request_review_comment.%' "
+    "AND action_reason != 'reply_finding'"
+)
+_REPLY_JOB_SQL: str = (
+    "(action_reason LIKE 'pull_request_review_comment.%' "
+    "OR action_reason = 'reply_finding')"
+)
+
+
+class ReplyConcurrencyLimitError(ValueError):
+    """Raised when a pull request exceeds the active concurrent reply-job limit."""
+
+
+def is_reply_finding_reason(action_reason: str | None) -> bool:
+    """Return ``True`` when ``action_reason`` represents a review-comment reply job."""
+    reason = str(action_reason or "").strip().lower()
+    return reason.startswith("pull_request_review_comment.") or reason == "reply_finding"
+
+
+def _extract_payload_comment_id(payload_json: str) -> int | None:
+    if not payload_json:
+        return None
+    try:
+        parsed = json.loads(payload_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    comment = parsed.get("comment")
+    if not isinstance(comment, dict):
+        return None
+    cid = comment.get("id")
+    if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+        return cid
+    return None
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -398,6 +437,7 @@ class QueueStore:
         debounce_until: float | None = None,
         allow_rerun: bool = False,
         allow_concurrent: bool = False,
+        max_concurrent_replies: int = DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR,
         now_ts: float | None = None,
     ) -> tuple[ReviewJob, list[str]]:
         """Enqueue a review job and supersede older active jobs for the same PR.
@@ -450,16 +490,56 @@ class QueueStore:
             now_iso = _utc_now_iso()
 
             if allow_concurrent:
+                if is_reply_finding_reason(action_reason):
+                    comment_id = _extract_payload_comment_id(payload_json)
+                    if comment_id is not None:
+                        existing_reply = conn.execute(
+                            f"""
+                            SELECT * FROM review_jobs
+                            WHERE repo_full_name = ?
+                              AND pr_number = ?
+                              AND status IN ('queued', 'debouncing', 'running', 'completed')
+                              AND {_REPLY_JOB_SQL}
+                              AND json_extract(payload_json, '$.comment.id') = ?
+                            ORDER BY created_at DESC, rowid DESC
+                            LIMIT 1
+                            """,
+                            (repo_full_name, pr_num, comment_id),
+                        ).fetchone()
+                        if existing_reply is not None:
+                            return _row_to_job(existing_reply), []
+
+                    cap = (
+                        max(1, max_concurrent_replies)
+                        if isinstance(max_concurrent_replies, int)
+                        and not isinstance(max_concurrent_replies, bool)
+                        else DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR
+                    )
+                    active_count_row = conn.execute(
+                        f"""
+                        SELECT COUNT(*) AS cnt FROM review_jobs
+                        WHERE repo_full_name = ?
+                          AND pr_number = ?
+                          AND status IN ('queued', 'debouncing', 'running')
+                          AND {_REPLY_JOB_SQL}
+                        """,
+                        (repo_full_name, pr_num),
+                    ).fetchone()
+                    active_count = int(active_count_row["cnt"]) if active_count_row else 0
+                    if active_count >= cap:
+                        raise ReplyConcurrencyLimitError(
+                            f"Active reply job limit ({cap}) reached for {repo_full_name}#{pr_num}"
+                        )
                 stale_rows = []
             elif not allow_rerun:
                 existing = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND head_sha = ?
                       AND status IN ('queued', 'debouncing', 'running')
-                      AND action_reason != 'pull_request_review_comment.created'
+                      AND {_NON_REPLY_JOB_SQL}
                     ORDER BY created_at DESC, rowid DESC
                     LIMIT 1
                     """,
@@ -469,25 +549,25 @@ class QueueStore:
                     return _row_to_job(existing), []
 
                 stale_rows = conn.execute(
-                    """
+                    f"""
                     SELECT job_id FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND head_sha != ?
                       AND status IN ('queued', 'debouncing', 'running')
-                      AND action_reason != 'pull_request_review_comment.created'
+                      AND {_NON_REPLY_JOB_SQL}
                     ORDER BY created_at ASC, rowid ASC
                     """,
                     (repo_full_name, pr_num, head_sha),
                 ).fetchall()
             else:
                 stale_rows = conn.execute(
-                    """
+                    f"""
                     SELECT job_id FROM review_jobs
                     WHERE repo_full_name = ?
                       AND pr_number = ?
                       AND status IN ('queued', 'debouncing', 'running')
-                      AND action_reason != 'pull_request_review_comment.created'
+                      AND {_NON_REPLY_JOB_SQL}
                     ORDER BY created_at ASC, rowid ASC
                     """,
                     (repo_full_name, pr_num),

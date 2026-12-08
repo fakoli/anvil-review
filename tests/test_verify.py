@@ -1609,6 +1609,8 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         repo,
         {
             "src/guard.py": "def check(x):\n    if x <= 0:\n        raise ValueError('bad')\n    return x\n",
+            "src/caller.py": "from .guard import check\n\ndef entry(val):\n    return check(val)\n",
+            "README.md": "# Demo repo\n\nNothing to see here.\n",
             "assets/bin.dat": b"\x00\x01\x02\x03",
         },
         "base",
@@ -1618,7 +1620,22 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     _git(repo, "commit", "-m", "add symlink")
     head_sha = _git(repo, "rev-parse", "HEAD")
 
-    # 1. Valid withdrawal with verified regular file, in-bounds line, and proof stays withdrawn.
+    finding = Finding(
+        finding_id="F1",
+        severity="blocker",
+        category="correctness",
+        path="src/guard.py",
+        line_start=4,
+        line_end=4,
+        side="RIGHT",
+        title="Guard check edge case",
+        evidence="return x can violate contract",
+        why_it_matters="Guard precondition matters",
+        suggested_fix="Validate x before returning",
+        verification_proof="src/guard.py:4",
+    )
+
+    # 1. Valid withdrawal with verified finding file, in-bounds line, and proof stays withdrawn.
     valid_withdraw = json.dumps(
         {
             "schema_version": "1.0",
@@ -1629,15 +1646,37 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
             "unreachability_proof": "Caller check() raises ValueError at src/guard.py:2-3 before reaching division.",
         }
     )
-    ok_res = verify_thread_reply_verdict(valid_withdraw, repo=repo, head_sha=head_sha)
+    ok_res = verify_thread_reply_verdict(
+        valid_withdraw, repo=repo, head_sha=head_sha, finding=finding
+    )
     assert isinstance(ok_res, ThreadReplyVerdict)
     assert ok_res.verdict == "withdrawn"
     assert ok_res.downgraded is False
     assert ok_res.cited_path == "src/guard.py"
     assert ok_res.cited_line == 2
+    assert ok_res.finding_path == "src/guard.py"
 
-    # 2. Invalid withdrawals are downgraded to "maintained" with anti_sycophancy_downgrade note.
+    # 1b. Linked caller file referencing the finding's symbol is also accepted.
+    caller_withdraw = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "withdrawn",
+            "reply_markdown": "Caller `entry` calls `check(val)` at `src/caller.py:4`.",
+            "cited_path": "src/caller.py",
+            "cited_line": 4,
+            "unreachability_proof": "src/caller.py:4 always validates input via check().",
+        }
+    )
+    caller_res = verify_thread_reply_verdict(
+        caller_withdraw, repo=repo, head_sha=head_sha, finding=finding
+    )
+    assert caller_res.verdict == "withdrawn"
+    assert caller_res.downgraded is False
+    assert caller_res.cited_path == "src/caller.py"
+
+    # 2. Invalid or unrelated withdrawals are downgraded to "maintained" with anti_sycophancy_downgrade note.
     bad_cases = [
+        {"cited_path": "README.md", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "src/missing.py", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "../etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "/etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
@@ -1657,9 +1696,12 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
                 **overrides,
             }
         )
-        res = verify_thread_reply_verdict(raw, repo=repo, head_sha=head_sha)
+        res = verify_thread_reply_verdict(
+            raw, repo=repo, head_sha=head_sha, finding=finding
+        )
         assert res.verdict == "maintained", f"Expected downgrade for {overrides}"
         assert res.downgraded is True
+        assert res.finding_path == "src/guard.py"
         assert any(
             "anti_sycophancy_downgrade: withdrawal lacked verified file:line at head_sha" in n
             for n in res.notes
@@ -1667,9 +1709,12 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         assert "anti_sycophancy_downgrade" in res.reply_markdown
 
     # 3. Malformed JSON falls back safely to "maintained".
-    malformed = verify_thread_reply_verdict("not valid json {{{", repo=repo, head_sha=head_sha)
+    malformed = verify_thread_reply_verdict(
+        "not valid json {{{", repo=repo, head_sha=head_sha, finding=finding
+    )
     assert malformed.verdict == "maintained"
     assert malformed.parse_mode == "fallback"
+    assert malformed.finding_path == "src/guard.py"
 
     # 4. Clarified verdict is preserved without downgrade.
     clarified = json.dumps(
@@ -1682,6 +1727,9 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
             "unreachability_proof": None,
         }
     )
-    clar_res = verify_thread_reply_verdict(clarified, repo=repo, head_sha=head_sha)
+    clar_res = verify_thread_reply_verdict(
+        clarified, repo=repo, head_sha=head_sha, finding=finding
+    )
     assert clar_res.verdict == "clarified"
     assert clar_res.downgraded is False
+    assert clar_res.finding_path == "src/guard.py"

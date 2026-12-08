@@ -112,6 +112,26 @@ class RecordingPublisher:
             "cleanup_complete": True,
         }
 
+    def get_pull_request_review_comment(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+    ) -> dict[str, Any] | None:
+        del job, comment_id
+        return None
+
+    def publish_review_comment_reply(
+        self,
+        job: ReviewJob,
+        *,
+        comment_id: int,
+        body: str,
+    ) -> dict[str, Any] | None:
+        with self.lock:
+            self.events.append(("reply", job.job_id, job.head_sha, None, {"comment_id": comment_id, "body": body}, None))
+        return {"status": "published"}
+
     def events_of(self, kind: str) -> list[tuple[str, str, str, str | None, dict[str, Any] | None, str | None]]:
         with self.lock:
             return [ev for ev in self.events if ev[0] == kind]
@@ -2347,7 +2367,7 @@ def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
                 "base": {"ref": "main", "sha": head_sha, "repo": {"full_name": "org/demo"}},
             },
             "comment": {
-                "id": 500,
+                "id": 502,
                 "in_reply_to_id": 500,
                 "body": "@anvil-review x is always non-zero here",
                 "path": "src/app.py",
@@ -2411,13 +2431,17 @@ def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
             publisher=publisher,
             review_runner=run_review_pipeline,
         )
+        rc_payload_fail = {
+            **rc_payload,
+            "comment": {**dict(rc_payload["comment"]), "id": 503},  # type: ignore[arg-type]
+        }
         job_fail, _ = store.enqueue_job(
             "org/demo",
             7,
             head_sha,
             base_ref="main",
             action_reason="pull_request_review_comment.created",
-            payload=rc_payload,
+            payload=rc_payload_fail,
             allow_rerun=True,
             allow_concurrent=True,
         )
@@ -2456,13 +2480,17 @@ def test_coordinator_reply_finding_end_to_end_and_sandbox_guard(
                 )
             },
         )
+        rc_payload_ok = {
+            **rc_payload,
+            "comment": {**dict(rc_payload["comment"]), "id": 504},  # type: ignore[arg-type]
+        }
         job_ok, _ = store.enqueue_job(
             "org/demo",
             7,
             head_sha,
             base_ref="main",
             action_reason="pull_request_review_comment.created",
-            payload=rc_payload,
+            payload=rc_payload_ok,
             allow_rerun=True,
             allow_concurrent=True,
         )

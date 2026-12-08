@@ -1266,23 +1266,34 @@ def test_route_pull_request_review_comment_bot_guard_and_markers() -> None:
         res = route_github_event("pull_request_review_comment", bot_payload)
         assert res.action == "ignore", f"Expected bot ignore for {overrides}"
 
-    # 3. Marker in comment.body or parent_comment.body triggers reply_finding.
-    with_body_marker = _make_review_comment_payload(
+    # 3. Top-level comments (in_reply_to_id=None) are ignored even with a pasted marker.
+    with_body_marker_top = _make_review_comment_payload(
         body="<!-- anvil-review:finding=abc123def456 --> This is guarded.",
         in_reply_to_id=None,
     )
-    res_body = route_github_event("pull_request_review_comment", with_body_marker)
-    assert res_body.action == "reply_finding"
-    assert res_body.reason == "pull_request_review_comment.created"
+    res_body_top = route_github_event("pull_request_review_comment", with_body_marker_top)
+    assert res_body_top.action == "ignore"
+
+    # In-thread reply without parent marker or bot mention ignores self-pasted marker;
+    # parent marker wins over any marker pasted in the reply body.
+    with_self_marker_reply = _make_review_comment_payload(
+        body="<!-- anvil-review:finding=hijack_fp --> check",
+        in_reply_to_id=8001,
+        parent_body=None,
+    )
+    assert extract_review_comment_metadata(with_self_marker_reply).finding_fingerprint is None
+    assert route_github_event("pull_request_review_comment", with_self_marker_reply).action == "ignore"
 
     with_parent_marker = _make_review_comment_payload(
-        body="Not reachable because x > 0.",
+        body="<!-- anvil-review:finding=hijack_fp --> Not reachable because x > 0.",
+        in_reply_to_id=8001,
         parent_body="<!-- anvil-review:finding=fp_parent_99 -->\n**[blocker]** `F1`",
     )
     meta_parent = extract_review_comment_metadata(with_parent_marker)
     assert meta_parent.finding_fingerprint == "fp_parent_99"
     res_parent = route_github_event("pull_request_review_comment", with_parent_marker)
     assert res_parent.action == "reply_finding"
+    assert res_parent.reason == "pull_request_review_comment.created"
 
     # 4. in_reply_to_id + bot_mention (without marker in payload) triggers reply_finding.
     reply_mention = _make_review_comment_payload(
@@ -1292,7 +1303,7 @@ def test_route_pull_request_review_comment_bot_guard_and_markers() -> None:
     )
     assert route_github_event("pull_request_review_comment", reply_mention).action == "reply_finding"
 
-    # 5. Missing both marker and (in_reply_to_id + bot_mention) -> ignore.
+    # 5. Missing both parent marker and (in_reply_to_id + bot_mention) -> ignore.
     no_marker_no_mention = _make_review_comment_payload(
         body="Looks good to me!",
         in_reply_to_id=8001,
@@ -1328,6 +1339,7 @@ def test_handle_webhook_request_enqueues_reply_finding_concurrently(tmp_path: Pa
             "org/repo", 42, "deadbeef1234", action_reason="pull_request.opened"
         )
         seen_on_enqueued: list[str] = []
+        created_reply_ids: list[str] = []
 
         for idx, cid in enumerate((9001, 9002), start=1):
             payload = _make_review_comment_payload(
@@ -1352,9 +1364,72 @@ def test_handle_webhook_request_enqueues_reply_finding_concurrently(tmp_path: Pa
             assert resp["action"] == "reply_finding"
             assert resp["superseded_job_ids"] == []
             assert resp["job_status"] == "queued"
+            created_reply_ids.append(str(resp["job_id"]))
+
+        # Same comment_id with a new delivery ID deduplicates cleanly to existing reply job.
+        dup_payload = _make_review_comment_payload(
+            comment_id=9001,
+            body="@anvil-review check finding 1",
+            in_reply_to_id=8001,
+        )
+        dup_raw = json.dumps(dup_payload).encode("utf-8")
+        dup_status, dup_resp = handle_webhook_request(
+            cfg,
+            {
+                "X-GitHub-Event": "pull_request_review_comment",
+                "X-GitHub-Delivery": "deliv-rc-9001-retry",
+                "X-Hub-Signature-256": _sign("sec-rc", dup_raw),
+            },
+            dup_raw,
+            queue_store=store,
+        )
+        assert dup_status == 202
+        assert dup_resp["job_id"] == created_reply_ids[0]
+
+        # Fill remaining capacity up to 5 active reply jobs, then verify 6th is capped cleanly.
+        for cid in (9003, 9004, 9005):
+            extra_raw = json.dumps(
+                _make_review_comment_payload(
+                    comment_id=cid,
+                    body="@anvil-review check extra",
+                    in_reply_to_id=8000 + cid,
+                )
+            ).encode("utf-8")
+            st, _ = handle_webhook_request(
+                cfg,
+                {
+                    "X-GitHub-Event": "pull_request_review_comment",
+                    "X-GitHub-Delivery": f"deliv-rc-{cid}",
+                    "X-Hub-Signature-256": _sign("sec-rc", extra_raw),
+                },
+                extra_raw,
+                queue_store=store,
+            )
+            assert st == 202
+
+        capped_raw = json.dumps(
+            _make_review_comment_payload(
+                comment_id=9006,
+                body="@anvil-review spam",
+                in_reply_to_id=8999,
+            )
+        ).encode("utf-8")
+        cap_status, cap_resp = handle_webhook_request(
+            cfg,
+            {
+                "X-GitHub-Event": "pull_request_review_comment",
+                "X-GitHub-Delivery": "deliv-rc-9006",
+                "X-Hub-Signature-256": _sign("sec-rc", capped_raw),
+            },
+            capped_raw,
+            queue_store=store,
+        )
+        assert cap_status == 200
+        assert cap_resp["action"] == "ignore"
+        assert "limit" in cap_resp["reason"].lower()
 
         jobs = store.list_jobs(repo_full_name="org/repo", pr_number=42)
-        assert [j.status for j in jobs] == ["queued", "queued", "queued"]
+        assert [j.status for j in jobs] == ["queued"] * 6
         assert jobs[0].job_id == pr_job.job_id
         assert seen_on_enqueued == []
     finally:
