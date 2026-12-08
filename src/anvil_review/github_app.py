@@ -521,6 +521,18 @@ def route_github_event(
                 pr_num,
                 requester=requester,
             )
+        if re.search(
+            rf"(?<!\S){re.escape(bot_mention)}\s+test-plan(?=$|[\s.,:;!?])",
+            body,
+            re.IGNORECASE,
+        ):
+            return WebhookAction(
+                "trigger_review",
+                "issue_comment.test_plan",
+                repo_validated,
+                pr_num,
+                requester=requester,
+            )
         return WebhookAction(
             "trigger_review",
             "issue_comment.mention",

@@ -377,6 +377,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run opt-in isolated Stage 2 claim-vs-evidence provenance lane",
     )
     p_run.add_argument(
+        "--escalation-stage-model",
+        default=None,
+        help="Optional escalated model for Stage 3 verifier_judge on medium_high risk rounds",
+    )
+    p_run.add_argument(
+        "--verification-plan",
+        action="store_true",
+        default=False,
+        help="Generate a blind post-Approve live/hardware verification plan when blockers == 0",
+    )
+    p_run.add_argument(
         "--host-dir",
         default=None,
         help="Work-order directory for host-delegated stages (default: <out>/.host)",
@@ -473,6 +484,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_srv.add_argument("--model", default=None, help="Explicit model for default harness")
     p_srv.add_argument("--effort", default=None, help="Optional reasoning/effort override")
+    p_srv.add_argument(
+        "--escalation-stage-model",
+        default=None,
+        help="Optional escalated model for Stage 3 verifier_judge on medium_high risk rounds",
+    )
     _add_model_selection_flags(p_srv)
     p_srv.add_argument("--timeout", type=int, default=300, help="Per-stage timeout seconds")
     _add_openshell_flags(p_srv)
@@ -824,6 +840,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         repos_dir=args.repos_dir,
         repo_url_template=args.repo_url_template,
         include_repo_activity=not args.no_repo_activity,
+        escalation_stage_model=getattr(args, "escalation_stage_model", None),
     )
 
     client: GitHubAppClient | None = None
@@ -894,6 +911,7 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "stage_models": runtime.coordinator_config.stage_models or {},
         "stage_efforts": runtime.coordinator_config.stage_efforts or {},
         "allow_default_model": runtime.coordinator_config.allow_default_model,
+        "escalation_stage_model": runtime.coordinator_config.escalation_stage_model,
         "github_configured": runtime.github_configured,
         "app_id": runtime.app_config.app_id or None,
         "api_base_url": runtime.client.api_base_url if runtime.client is not None else None,
@@ -1151,6 +1169,8 @@ def _handle_run(args: argparse.Namespace) -> int:
             strict_specialists=args.strict_specialists,
             host_dir=args.host_dir,
             trust=args.trust,
+            escalation_stage_model=getattr(args, "escalation_stage_model", None),
+            generate_verification_plan=bool(getattr(args, "verification_plan", False)),
         )
     finally:
         try:
