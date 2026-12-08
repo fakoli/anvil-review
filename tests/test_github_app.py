@@ -1211,6 +1211,8 @@ def _make_review_comment_payload(
     body: str = "Why is this a bug?",
     in_reply_to_id: int | None = 8001,
     parent_body: str | None = None,
+    parent_user_login: str = "anvil-review[bot]",
+    parent_user_type: str = "Bot",
     sender_login: str = "alice",
     sender_type: str = "User",
     comment_user_login: str = "alice",
@@ -1239,7 +1241,11 @@ def _make_review_comment_payload(
         "sender": {"login": sender_login, "type": sender_type},
     }
     if parent_body is not None:
-        payload["parent_comment"] = {"id": in_reply_to_id or 8001, "body": parent_body}
+        payload["parent_comment"] = {
+            "id": in_reply_to_id or 8001,
+            "body": parent_body,
+            "user": {"login": parent_user_login, "type": parent_user_type},
+        }
     return payload
 
 
@@ -1294,6 +1300,27 @@ def test_route_pull_request_review_comment_bot_guard_and_markers() -> None:
     res_parent = route_github_event("pull_request_review_comment", with_parent_marker)
     assert res_parent.action == "reply_finding"
     assert res_parent.reason == "pull_request_review_comment.created"
+
+    # Human-authored or third-party bot parent carrying copied marker must not be trusted.
+    human_parent_marker = _make_review_comment_payload(
+        body="Not reachable.",
+        in_reply_to_id=8001,
+        parent_body="<!-- anvil-review:finding=fp_parent_99 --> copied marker",
+        parent_user_login="mallory",
+        parent_user_type="User",
+    )
+    assert extract_review_comment_metadata(human_parent_marker).finding_fingerprint is None
+    assert route_github_event("pull_request_review_comment", human_parent_marker).action == "ignore"
+
+    other_bot_parent_marker = _make_review_comment_payload(
+        body="Not reachable.",
+        in_reply_to_id=8001,
+        parent_body="<!-- anvil-review:finding=fp_parent_99 --> copied marker",
+        parent_user_login="other-bot[bot]",
+        parent_user_type="Bot",
+    )
+    assert extract_review_comment_metadata(other_bot_parent_marker).finding_fingerprint is None
+    assert route_github_event("pull_request_review_comment", other_bot_parent_marker).action == "ignore"
 
     # 4. in_reply_to_id + bot_mention (without marker in payload) triggers reply_finding.
     reply_mention = _make_review_comment_payload(
@@ -1428,8 +1455,29 @@ def test_handle_webhook_request_enqueues_reply_finding_concurrently(tmp_path: Pa
         assert cap_resp["action"] == "ignore"
         assert "limit" in cap_resp["reason"].lower()
 
+        # Throttled delivery_id was released; once a slot frees up, redelivery succeeds.
+        while True:
+            claimed = store.claim_next_ready_job()
+            assert claimed is not None
+            if claimed.job_id == created_reply_ids[0]:
+                break
+        assert store.complete_job(created_reply_ids[0], status="completed") is True
+        retry_status, retry_resp = handle_webhook_request(
+            cfg,
+            {
+                "X-GitHub-Event": "pull_request_review_comment",
+                "X-GitHub-Delivery": "deliv-rc-9006",
+                "X-Hub-Signature-256": _sign("sec-rc", capped_raw),
+            },
+            capped_raw,
+            queue_store=store,
+        )
+        assert retry_status == 202
+        assert retry_resp["duplicate"] is False
+        assert retry_resp["action"] == "reply_finding"
+
         jobs = store.list_jobs(repo_full_name="org/repo", pr_number=42)
-        assert [j.status for j in jobs] == ["queued"] * 6
+        assert len(jobs) == 7
         assert jobs[0].job_id == pr_job.job_id
         assert seen_on_enqueued == []
     finally:

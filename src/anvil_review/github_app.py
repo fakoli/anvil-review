@@ -411,6 +411,25 @@ def _is_bot_actor(sender_map: Mapping[str, Any], user_map: Mapping[str, Any]) ->
     return False
 
 
+def is_trusted_bot_comment_author(
+    comment_obj: Any,
+    *,
+    bot_mention: str = "@anvil-review",
+) -> bool:
+    """Return ``True`` when ``comment_obj`` was authored by the configured App bot account."""
+    if not isinstance(comment_obj, Mapping):
+        return False
+    user = comment_obj.get("user")
+    if not isinstance(user, Mapping):
+        return False
+    user_type = str(user.get("type") or "").strip().lower()
+    login = str(user.get("login") or "").strip().lower()
+    if user_type != "bot" or not login:
+        return False
+    slug = (bot_mention or "@anvil-review").lstrip("@").strip().lower() or "anvil-review"
+    return login in {slug, f"{slug}[bot]"}
+
+
 def _validate_positive_int_field(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
@@ -419,6 +438,8 @@ def _validate_positive_int_field(value: Any, name: str) -> int:
 
 def extract_review_comment_metadata(
     payload: Mapping[str, Any],
+    *,
+    bot_mention: str = "@anvil-review",
 ) -> WebhookReviewCommentMetadata:
     """Extract and validate ``pull_request_review_comment`` metadata from a webhook payload."""
     if not isinstance(payload, Mapping):
@@ -448,11 +469,12 @@ def extract_review_comment_metadata(
 
     body = str(comment.get("body") or "")
     parent_comment = payload.get("parent_comment")
-    # Only trust a marker from the thread parent comment when inside an existing thread,
-    # preventing commenters from pasting/forging arbitrary markers in standalone comments or cross-threads.
+    # Only trust a marker from the thread parent comment when inside an existing thread
+    # authored by this App's bot account, preventing human-forged marker threads.
     finding_fingerprint = (
         extract_finding_fingerprint(parent_comment.get("body"))
-        if in_reply_to_id is not None and isinstance(parent_comment, Mapping)
+        if in_reply_to_id is not None
+        and is_trusted_bot_comment_author(parent_comment, bot_mention=bot_mention)
         else None
     )
 
@@ -703,7 +725,7 @@ def route_github_event(
                 requester_opt,
             )
 
-        meta = extract_review_comment_metadata(payload)
+        meta = extract_review_comment_metadata(payload, bot_mention=bot_mention)
         if meta.is_bot:
             return WebhookAction(
                 "ignore",
@@ -990,6 +1012,8 @@ def handle_webhook_request(
                     config, queue_store, event_name, decision, payload
                 )
             except ReplyConcurrencyLimitError as limit_exc:
+                if delivery_id:
+                    queue_store.release_delivery(delivery_id)
                 limit_response = {
                     **response,
                     "action": "ignore",

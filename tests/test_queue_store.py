@@ -720,3 +720,110 @@ def test_queue_store_degrades_gracefully_without_fts5(
             summary="No crash",
         )
         assert idx.search_related_items("org/repo", ["Issue"]) == []
+
+
+def test_queue_store_reply_dedup_cap_and_delivery_release(tmp_path: Path) -> None:
+    from anvil_review.queue_store import (
+        DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR,
+        REPLY_FINDING_REASON,
+        ReplyConcurrencyLimitError,
+        is_reply_finding_reason,
+    )
+
+    assert is_reply_finding_reason(REPLY_FINDING_REASON) is True
+    assert is_reply_finding_reason("reply_finding") is True
+    assert is_reply_finding_reason("pull_request.opened") is False
+
+    with QueueStore(tmp_path / "reply-cap.sqlite3") as store:
+        assert store.record_delivery_if_new("deliv-1", "pull_request_review_comment") is True
+        assert store.record_delivery_if_new("deliv-1", "pull_request_review_comment") is False
+        store.release_delivery("deliv-1")
+        assert store.record_delivery_if_new("deliv-1", "pull_request_review_comment") is True
+
+        pr_job, _ = store.enqueue_job(
+            "org/repo", 9, "sha1", action_reason="pull_request.opened"
+        )
+        jobs = []
+        for idx in range(DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR):
+            cid = 100 + idx
+            j, sup = store.enqueue_job(
+                "org/repo",
+                9,
+                "sha1",
+                action_reason=REPLY_FINDING_REASON,
+                payload={"comment": {"id": cid}},
+                allow_rerun=True,
+                allow_concurrent=True,
+            )
+            assert sup == []
+            jobs.append(j)
+
+        # Deduplicates queued/running/completed reply job with the same comment_id.
+        dup_q, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 100}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert dup_q.job_id == jobs[0].job_id
+
+        # Non-reply PR review job stays active without being superseded by concurrent replies.
+        assert store.get_job(pr_job.job_id).status == "queued"
+
+        with pytest.raises(ReplyConcurrencyLimitError):
+            store.enqueue_job(
+                "org/repo",
+                9,
+                "sha1",
+                action_reason=REPLY_FINDING_REASON,
+                payload={"comment": {"id": 999}},
+                allow_rerun=True,
+                allow_concurrent=True,
+            )
+
+        # Completing one reply frees a slot, while keeping dedup for that completed comment_id.
+        claimed_pr = store.claim_next_ready_job()
+        assert claimed_pr is not None and claimed_pr.job_id == pr_job.job_id
+        claimed = store.claim_next_ready_job()
+        assert claimed is not None and claimed.job_id == jobs[0].job_id
+        assert store.complete_job(jobs[0].job_id, status="completed") is True
+
+        dup_done, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 100}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert dup_done.job_id == jobs[0].job_id
+
+        freed, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 999}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert freed.job_id != jobs[0].job_id
+
+        # A failed reply job does NOT block retrying that comment_id.
+        claimed_fail = store.claim_next_ready_job()
+        assert claimed_fail is not None and claimed_fail.job_id == jobs[1].job_id
+        assert store.complete_job(jobs[1].job_id, status="failed", error="boom") is True
+        retried, _ = store.enqueue_job(
+            "org/repo",
+            9,
+            "sha1",
+            action_reason=REPLY_FINDING_REASON,
+            payload={"comment": {"id": 101}},
+            allow_rerun=True,
+            allow_concurrent=True,
+        )
+        assert retried.job_id != jobs[1].job_id

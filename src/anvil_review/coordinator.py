@@ -20,7 +20,11 @@ import urllib.parse
 
 from .case_store import load_case, load_or_create_case, load_round_record, save_case
 from .git_context import _validate_git_ref
-from .github_app import extract_finding_fingerprint, extract_review_comment_metadata
+from .github_app import (
+    extract_finding_fingerprint,
+    extract_review_comment_metadata,
+    is_trusted_bot_comment_author,
+)
 from .github_publisher import _sanitize_marker_id
 from .harnesses import (
     ReviewHarness,
@@ -1192,7 +1196,6 @@ def run_thread_reply_check(
             "ok": True,
             "verdict": verdict.verdict,
             "downgraded": verdict.downgraded,
-            "finding_path": finding.path,
             "thread_reply_verdict": verdict.to_dict(),
             "reply_markdown": formatted_reply,
             "cited_path": verdict.cited_path,
@@ -1724,6 +1727,9 @@ class ReviewCoordinator:
             return None
         raw_parent = getter(job, comment_id=in_reply_to_id)
         if not isinstance(raw_parent, Mapping):
+            return None
+        bot_mention = getattr(self.publisher, "_bot_mention", None) or "@anvil-review"
+        if not is_trusted_bot_comment_author(raw_parent, bot_mention=bot_mention):
             return None
         return extract_finding_fingerprint(raw_parent.get("body"))
 

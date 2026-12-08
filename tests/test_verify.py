@@ -1605,11 +1605,32 @@ def test_verify_judge_verdict_contract_ref_base_sha_grounding(tmp_path: Path) ->
 
 def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, "thread-reply-repo")
+    caller_lines = [
+        "from .guard import check",
+        "",
+        "def filler():",
+        *[f"    x_{i} = {i}" for i in range(25)],
+        "    return 0",
+        "",
+        "def entry(val):",
+        "    return check(val)",
+    ]
     _commit_files(
         repo,
         {
-            "src/guard.py": "def check(x):\n    if x <= 0:\n        raise ValueError('bad')\n    return x\n",
-            "src/caller.py": "from .guard import check\n\ndef entry(val):\n    return check(val)\n",
+            "src/guard.py": (
+                "import os\n\n"
+                "def helper(cfg):\n"
+                "    return cfg.get('k')\n\n"
+                "def check(x, cfg=None):\n"
+                "    if x <= 0:\n"
+                "        raise ValueError('bad')\n"
+                "    if cfg is not None:\n"
+                "        return cfg.get('ok', x)\n"
+                "    return x\n"
+            ),
+            "src/caller.py": "\n".join(caller_lines) + "\n",
+            "src/unrelated.py": "def read_cfg(cfg):\n    return cfg.get('k')\n",
             "README.md": "# Demo repo\n\nNothing to see here.\n",
             "assets/bin.dat": b"\x00\x01\x02\x03",
         },
@@ -1625,25 +1646,25 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         severity="blocker",
         category="correctness",
         path="src/guard.py",
-        line_start=4,
-        line_end=4,
+        line_start=11,
+        line_end=11,
         side="RIGHT",
         title="Guard check edge case",
         evidence="return x can violate contract",
         why_it_matters="Guard precondition matters",
         suggested_fix="Validate x before returning",
-        verification_proof="src/guard.py:4",
+        verification_proof="src/guard.py:11",
     )
 
-    # 1. Valid withdrawal with verified finding file, in-bounds line, and proof stays withdrawn.
+    # 1. Valid withdrawal citing guard inside same enclosing function stays withdrawn.
     valid_withdraw = json.dumps(
         {
             "schema_version": "1.0",
             "verdict": "withdrawn",
-            "reply_markdown": "Verified guard at `src/guard.py:2` rejects non-positive inputs.",
+            "reply_markdown": "Verified guard at `src/guard.py:7` rejects non-positive inputs.",
             "cited_path": "src/guard.py",
-            "cited_line": 2,
-            "unreachability_proof": "Caller check() raises ValueError at src/guard.py:2-3 before reaching division.",
+            "cited_line": 7,
+            "unreachability_proof": "Caller check() raises ValueError at src/guard.py:7-8 before returning.",
         }
     )
     ok_res = verify_thread_reply_verdict(
@@ -1653,18 +1674,18 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     assert ok_res.verdict == "withdrawn"
     assert ok_res.downgraded is False
     assert ok_res.cited_path == "src/guard.py"
-    assert ok_res.cited_line == 2
-    assert ok_res.finding_path == "src/guard.py"
+    assert ok_res.cited_line == 7
 
-    # 1b. Linked caller file referencing the finding's symbol is also accepted.
+    # 1b. Linked caller file referencing the finding's symbol near cited_line is also accepted.
+    caller_line_num = len(caller_lines)
     caller_withdraw = json.dumps(
         {
             "schema_version": "1.0",
             "verdict": "withdrawn",
-            "reply_markdown": "Caller `entry` calls `check(val)` at `src/caller.py:4`.",
+            "reply_markdown": f"Caller `entry` calls `check(val)` at `src/caller.py:{caller_line_num}`.",
             "cited_path": "src/caller.py",
-            "cited_line": 4,
-            "unreachability_proof": "src/caller.py:4 always validates input via check().",
+            "cited_line": caller_line_num,
+            "unreachability_proof": f"src/caller.py:{caller_line_num} always validates input via check().",
         }
     )
     caller_res = verify_thread_reply_verdict(
@@ -1674,8 +1695,12 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     assert caller_res.downgraded is False
     assert caller_res.cited_path == "src/caller.py"
 
-    # 2. Invalid or unrelated withdrawals are downgraded to "maintained" with anti_sycophancy_downgrade note.
+    # 2. Invalid, same-file-unrelated, common-method, far-line, or unrelated-file withdrawals downgrade.
     bad_cases = [
+        {"cited_path": "src/guard.py", "cited_line": 1, "unreachability_proof": "import line"},
+        {"cited_path": "src/guard.py", "cited_line": 4, "unreachability_proof": "other function"},
+        {"cited_path": "src/unrelated.py", "cited_line": 2, "unreachability_proof": "shares .get()"},
+        {"cited_path": "src/caller.py", "cited_line": 15, "unreachability_proof": "far from check()"},
         {"cited_path": "README.md", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "src/missing.py", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "../etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
@@ -1684,8 +1709,8 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         {"cited_path": "assets/bin.dat", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "src/guard.py", "cited_line": 999, "unreachability_proof": "proof"},
         {"cited_path": "src/guard.py", "cited_line": 0, "unreachability_proof": "proof"},
-        {"cited_path": "src/guard.py", "cited_line": 2, "unreachability_proof": "   "},
-        {"cited_path": None, "cited_line": 2, "unreachability_proof": "proof"},
+        {"cited_path": "src/guard.py", "cited_line": 7, "unreachability_proof": "   "},
+        {"cited_path": None, "cited_line": 7, "unreachability_proof": "proof"},
     ]
     for overrides in bad_cases:
         raw = json.dumps(
@@ -1701,7 +1726,6 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         )
         assert res.verdict == "maintained", f"Expected downgrade for {overrides}"
         assert res.downgraded is True
-        assert res.finding_path == "src/guard.py"
         assert any(
             "anti_sycophancy_downgrade: withdrawal lacked verified file:line at head_sha" in n
             for n in res.notes
@@ -1714,16 +1738,15 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert malformed.verdict == "maintained"
     assert malformed.parse_mode == "fallback"
-    assert malformed.finding_path == "src/guard.py"
 
     # 4. Clarified verdict is preserved without downgrade.
     clarified = json.dumps(
         {
             "schema_version": "1.0",
             "verdict": "clarified",
-            "reply_markdown": "Clarified call path at `src/guard.py:4`.",
+            "reply_markdown": "Clarified call path at `src/guard.py:11`.",
             "cited_path": "src/guard.py",
-            "cited_line": 4,
+            "cited_line": 11,
             "unreachability_proof": None,
         }
     )
@@ -1732,4 +1755,3 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert clar_res.verdict == "clarified"
     assert clar_res.downgraded is False
-    assert clar_res.finding_path == "src/guard.py"

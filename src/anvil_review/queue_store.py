@@ -34,16 +34,18 @@ MAX_PAYLOAD_BYTES: int = 2 * 1024 * 1024
 MAX_ERROR_CHARS: int = 8192
 INTERRUPTED_JOB_ERROR: str = "interrupted: server restarted"
 MAX_INTERRUPTED_CLEANUP_ATTEMPTS: int = 3
-REPLY_FINDING_REASON: str = "pull_request_review_comment.created"
+REPLY_FINDING_PREFIX: str = "pull_request_review_comment."
+REPLY_FINDING_REASON: str = f"{REPLY_FINDING_PREFIX}created"
 REPLY_FINDING_REASONS: tuple[str, ...] = (REPLY_FINDING_REASON, "reply_finding")
 DEFAULT_MAX_ACTIVE_REPLY_JOBS_PER_PR: int = 5
+_REPLY_REASONS_SQL_LIST: str = ", ".join(f"'{r}'" for r in REPLY_FINDING_REASONS)
 _NON_REPLY_JOB_SQL: str = (
-    "action_reason NOT LIKE 'pull_request_review_comment.%' "
-    "AND action_reason != 'reply_finding'"
+    f"action_reason NOT LIKE '{REPLY_FINDING_PREFIX}%' "
+    f"AND action_reason NOT IN ({_REPLY_REASONS_SQL_LIST})"
 )
 _REPLY_JOB_SQL: str = (
-    "(action_reason LIKE 'pull_request_review_comment.%' "
-    "OR action_reason = 'reply_finding')"
+    f"(action_reason LIKE '{REPLY_FINDING_PREFIX}%' "
+    f"OR action_reason IN ({_REPLY_REASONS_SQL_LIST}))"
 )
 
 
@@ -54,7 +56,7 @@ class ReplyConcurrencyLimitError(ValueError):
 def is_reply_finding_reason(action_reason: str | None) -> bool:
     """Return ``True`` when ``action_reason`` represents a review-comment reply job."""
     reason = str(action_reason or "").strip().lower()
-    return reason.startswith("pull_request_review_comment.") or reason == "reply_finding"
+    return reason.startswith(REPLY_FINDING_PREFIX) or reason in REPLY_FINDING_REASONS
 
 
 def _extract_payload_comment_id(payload_json: str) -> int | None:
@@ -421,6 +423,16 @@ class QueueStore:
             )
             return cursor.rowcount == 1
 
+    def release_delivery(self, delivery_id: str) -> None:
+        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
+        if not delivery_id:
+            return
+        with self._write_tx() as conn:
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            )
+
     def enqueue_job(
         self,
         repo_full_name: str,
@@ -722,6 +734,16 @@ class QueueStore:
             )
             return cursor.rowcount == 1
 
+    def release_delivery(self, delivery_id: str) -> None:
+        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
+        if not delivery_id:
+            return
+        with self._write_tx() as conn:
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            )
+
     def set_job_check_run_id(self, job_id: str, check_run_id: int) -> bool:
         """Persist the GitHub Check Run ID associated with ``job_id``."""
         if not isinstance(job_id, str) or not job_id.strip():
@@ -738,6 +760,16 @@ class QueueStore:
                 (validated_id, now_iso, job_id),
             )
             return cursor.rowcount == 1
+
+    def release_delivery(self, delivery_id: str) -> None:
+        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
+        if not delivery_id:
+            return
+        with self._write_tx() as conn:
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            )
 
     def get_job_check_run_id(self, job_id: str) -> int | None:
         """Return the persisted GitHub Check Run ID for ``job_id``, or ``None``."""
@@ -859,6 +891,16 @@ class QueueStore:
                 (now_iso, job_id),
             )
             return cursor.rowcount == 1
+
+    def release_delivery(self, delivery_id: str) -> None:
+        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
+        if not delivery_id:
+            return
+        with self._write_tx() as conn:
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            )
 
     def is_superseded(self, job_id: str) -> bool:
         """Return ``True`` if ``job_id`` exists and has status ``superseded``."""
