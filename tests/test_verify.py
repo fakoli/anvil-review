@@ -1636,6 +1636,30 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
                 "msg = 'check(x) string literal'\n"
                 '"""check(x) docstring"""\n'
             ),
+            "src/multiline_doc.py": (
+                '"""Module documentation header.\n'
+                "\n"
+                + "Filler line.\n" * 10
+                + "Example: check(x) validates positive input.\n"
+                + '"""\n'
+                + "def unrelated():\n"
+                + "    return 1\n"
+            ),
+            "src/wrapped_sig.py": (
+                "def neighbor(z):\n"
+                "    return z + 1\n"
+                "\n"
+                "def wrapped(\n"
+                "    x: int,\n"
+                "    y: int,\n"
+                ") -> int:\n"
+                "    if x <= 0:\n"
+                "        return 0\n"
+                "    return x + y\n"
+            ),
+            "src/foo_spec.rb": "describe('check') { check(1) }\n",
+            "src/FooTest.java": "class FooTest { void t() { check(1); } }\n",
+            "src/app/tests.py": "from src.guard import check\nassert check(1) == 1\n",
             "src/dunder_a.py": "class A:\n    def __init__(self, x):\n        self.x = x\n",
             "src/dunder_b.py": "class B:\n    def __init__(self, y):\n        self.y = y\n",
             "tests/test_caller.py": "from src.guard import check\n\ndef test_neg():\n    assert check(1) == 1\n",
@@ -1713,6 +1737,10 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         {"cited_path": "src/unrelated.py", "cited_line": 2, "unreachability_proof": "shares .get()"},
         {"cited_path": "src/caller.py", "cited_line": 15, "unreachability_proof": "far from check()"},
         {"cited_path": "tests/test_caller.py", "cited_line": 4, "unreachability_proof": "test file calling check()"},
+        {"cited_path": "src/foo_spec.rb", "cited_line": 1, "unreachability_proof": "spec filename"},
+        {"cited_path": "src/FooTest.java", "cited_line": 1, "unreachability_proof": "java test filename"},
+        {"cited_path": "src/app/tests.py", "cited_line": 2, "unreachability_proof": "tests.py filename"},
+        {"cited_path": "src/multiline_doc.py", "cited_line": 15, "unreachability_proof": "window opens mid-docstring"},
         {"cited_path": "config.yaml", "cited_line": 2, "unreachability_proof": "yaml file mentioning check()"},
         {"cited_path": "CHANGELOG", "cited_line": 1, "unreachability_proof": "extensionless file mentioning check()"},
         {"cited_path": "docs/notes.md", "cited_line": 1, "unreachability_proof": "markdown doc naming check()"},
@@ -1869,3 +1897,54 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert far_mod_res.verdict == "maintained"
     assert far_mod_res.downgraded is True
+
+    # 7. Black-style wrapped signature keeps enclosing block intact without bleeding into neighbor().
+    wrapped_finding = Finding(
+        finding_id="F6",
+        severity="blocker",
+        category="correctness",
+        path="src/wrapped_sig.py",
+        line_start=10,
+        line_end=10,
+        side="RIGHT",
+        title="Wrapped signature finding",
+        evidence="x + y",
+        why_it_matters="Wrap test",
+        suggested_fix="Guard",
+        verification_proof="src/wrapped_sig.py:10",
+    )
+    wrapped_ok = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Guarded at `src/wrapped_sig.py:8`.",
+                "cited_path": "src/wrapped_sig.py",
+                "cited_line": 8,
+                "unreachability_proof": "Guard in wrapped() body.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha,
+        finding=wrapped_finding,
+    )
+    assert wrapped_ok.verdict == "withdrawn"
+    assert wrapped_ok.downgraded is False
+
+    wrapped_neighbor = verify_thread_reply_verdict(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "verdict": "withdrawn",
+                "reply_markdown": "Claimed guarded in neighbor at `src/wrapped_sig.py:2`.",
+                "cited_path": "src/wrapped_sig.py",
+                "cited_line": 2,
+                "unreachability_proof": "Line 2 in unrelated neighbor() within 15 lines.",
+            }
+        ),
+        repo=repo,
+        head_sha=head_sha,
+        finding=wrapped_finding,
+    )
+    assert wrapped_neighbor.verdict == "maintained"
+    assert wrapped_neighbor.downgraded is True

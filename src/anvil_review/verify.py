@@ -3075,18 +3075,32 @@ def _is_test_citation_path(relpath: str) -> bool:
     lowered_dirs = {p.lower() for p in parts[:-1]}
     if lowered_dirs & {"test", "tests", "__tests__", "spec", "specs"}:
         return True
-    name_lower = (parts[-1] if parts else "").lower()
-    stem_lower = PurePosixPath(name_lower).stem
+    name = parts[-1] if parts else ""
+    name_lower = name.lower()
+    stem = PurePosixPath(name).stem
+    stem_lower = stem.lower()
     return (
         name_lower.startswith("test_")
-        or stem_lower.endswith("_test")
-        or stem_lower.endswith(".test")
-        or stem_lower.endswith(".spec")
+        or name_lower in {"tests.py", "conftest.py"}
+        or stem_lower.endswith(("_test", "_tests", "_spec", ".test", ".spec"))
+        or stem.endswith(("Test", "Tests", "Spec"))
     )
 
 
 def _strip_code_comments_and_strings(text: str) -> str:
-    return _COMMENT_AND_STRING_RE.sub(" ", text)
+    def _preserve_newlines(match: re.Match[str]) -> str:
+        nl_count = match.group(0).count("\n")
+        return "\n" * nl_count if nl_count else " "
+
+    return _COMMENT_AND_STRING_RE.sub(_preserve_newlines, text)
+
+
+def _is_linkable_symbol(sym: str | None) -> bool:
+    return bool(
+        sym
+        and not (sym.startswith("__") and sym.endswith("__"))
+        and sym not in _GENERIC_CALL_NAMES
+    )
 
 
 def _read_git_blob_lines(
@@ -3139,7 +3153,7 @@ def _is_cited_path_linked_to_finding(
     scan_top = max(0, start_idx - 120)
     enclosing_idx: int | None = None
     enclosing_sym: str | None = None
-    for idx in range(min(end_idx - 1, len(finding_lines) - 1), scan_top - 1, -1):
+    for idx in range(end_idx - 1, scan_top - 1, -1):
         m = _DEF_SYMBOL_RE.search(finding_lines[idx])
         if m:
             enclosing_idx = idx
@@ -3150,11 +3164,21 @@ def _is_cited_path_linked_to_finding(
     if enclosing_idx is not None:
         def_line = finding_lines[enclosing_idx]
         def_indent = len(def_line) - len(def_line.lstrip())
-        block_end_idx = enclosing_idx
-        for idx in range(enclosing_idx + 1, min(len(finding_lines), enclosing_idx + 200)):
+        # Skip past multi-line / Black-style wrapped signatures before checking body dedent.
+        header_end_idx = enclosing_idx
+        for idx in range(enclosing_idx, min(len(finding_lines), enclosing_idx + 25)):
+            s_code = _strip_code_comments_and_strings(finding_lines[idx]).strip()
+            if s_code.endswith((":", "{")):
+                header_end_idx = idx
+                break
+        block_end_idx = header_end_idx
+        for idx in range(header_end_idx + 1, min(len(finding_lines), header_end_idx + 200)):
             raw = finding_lines[idx]
             stripped = raw.lstrip()
             if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                continue
+            if stripped.startswith((")", "]", "{", "->")):
+                block_end_idx = idx
                 continue
             indent = len(raw) - len(stripped)
             if indent <= def_indent:
@@ -3168,7 +3192,7 @@ def _is_cited_path_linked_to_finding(
             enclosing_sym = None
             block_end_idx = None
         elif end_idx - 1 > block_end_idx:
-            block_end_idx = min(len(finding_lines) - 1, end_idx - 1)
+            block_end_idx = len(finding_lines) - 1 if end_idx > len(finding_lines) else end_idx - 1
 
     if verified_path == norm_finding_path:
         if enclosing_idx is not None and block_end_idx is not None:
@@ -3191,11 +3215,7 @@ def _is_cited_path_linked_to_finding(
         return False
 
     symbols: set[str] = set()
-    if (
-        enclosing_sym
-        and not (enclosing_sym.startswith("__") and enclosing_sym.endswith("__"))
-        and enclosing_sym not in _GENERIC_CALL_NAMES
-    ):
+    if enclosing_sym and _is_linkable_symbol(enclosing_sym):
         symbols.add(enclosing_sym)
 
     ctx_top = max(0, start_idx - 2)
@@ -3203,26 +3223,22 @@ def _is_cited_path_linked_to_finding(
     for line in finding_lines[ctx_top:ctx_bot]:
         for m in _CALL_SYMBOL_RE.finditer(line):
             cand = m.group(1)
-            if (
-                cand not in _GENERIC_CALL_NAMES
-                and not (cand.startswith("__") and cand.endswith("__"))
-            ):
+            if _is_linkable_symbol(cand):
                 symbols.add(cand)
 
     if not symbols:
         return False
 
+    # Strip comments & string literals across the full file first (preserving newlines)
+    # so windows starting mid-docstring or mid-block-comment cannot misread closing delimiters.
+    stripped_lines = _strip_code_comments_and_strings("\n".join(cited_lines)).split("\n")
     cite_win_top = max(0, verified_line - 1 - 10)
-    cite_win_bot = min(len(cited_lines), verified_line + 10)
-    stripped_code = _strip_code_comments_and_strings(
-        "\n".join(cited_lines[cite_win_top:cite_win_bot])
-    )
-    if not stripped_code.strip():
-        return False
+    cite_win_bot = min(len(stripped_lines), verified_line + 10)
+    cited_window_text = "\n".join(stripped_lines[cite_win_top:cite_win_bot])
     pattern = re.compile(
         r"\b(?:" + "|".join(re.escape(sym) for sym in sorted(symbols)) + r")\b"
     )
-    return pattern.search(stripped_code) is not None
+    return pattern.search(cited_window_text) is not None
 
 
 @dataclass(slots=True)
