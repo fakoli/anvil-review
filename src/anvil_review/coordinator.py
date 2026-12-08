@@ -58,9 +58,8 @@ from .sandbox import OpenShellExecutor, SandboxConfig, SandboxExecutor, create_e
 from .verify import (
     Finding,
     ThreadReplyVerdict,
-    _ls_tree_entry,
     _normalize_finding_path,
-    _run_git_bytes,
+    _read_git_blob_lines,
     compute_finding_fingerprint,
     verify_thread_reply_verdict,
 )
@@ -259,6 +258,7 @@ class CoordinatorConfig:
     include_language_hints: bool = True
     strict_specialists: bool = False
     include_repo_activity: bool = True
+    bot_mention: str = "@anvil-review"
 
     def __post_init__(self) -> None:
         reject_host_harness(
@@ -982,17 +982,9 @@ def _read_head_context_excerpt(
         return ""
     try:
         head_rev = _validate_git_ref(head_sha, allow_worktree=True)
-        exists, is_regular, blob_sha = _ls_tree_entry(repo_path, head_rev, norm_path)
     except (RuntimeError, ValueError, OSError):
         return ""
-    if not exists or not is_regular or blob_sha is None:
-        return ""
-    blob_proc = _run_git_bytes(
-        repo_path, ["cat-file", "-p", "--end-of-options", blob_sha]
-    )
-    if blob_proc.returncode != 0 or b"\x00" in blob_proc.stdout:
-        return ""
-    lines = blob_proc.stdout.decode("utf-8", errors="replace").splitlines()
+    lines = _read_git_blob_lines(repo_path, head_rev, norm_path)
     if not lines:
         return ""
     start = max(1, finding.line_start - window)
@@ -1728,8 +1720,7 @@ class ReviewCoordinator:
         raw_parent = getter(job, comment_id=in_reply_to_id)
         if not isinstance(raw_parent, Mapping):
             return None
-        bot_mention = getattr(self.publisher, "_bot_mention", None) or "@anvil-review"
-        if not is_trusted_bot_comment_author(raw_parent, bot_mention=bot_mention):
+        if not is_trusted_bot_comment_author(raw_parent, bot_mention=self.config.bot_mention):
             return None
         return extract_finding_fingerprint(raw_parent.get("body"))
 
@@ -1799,7 +1790,9 @@ class ReviewCoordinator:
         result: dict[str, Any] | None = None
 
         try:
-            rc_meta = extract_review_comment_metadata(job.payload)
+            rc_meta = extract_review_comment_metadata(
+                job.payload, bot_mention=self.config.bot_mention
+            )
             fingerprint = rc_meta.finding_fingerprint
             if fingerprint is None:
                 fingerprint = self._resolve_parent_finding_fingerprint(

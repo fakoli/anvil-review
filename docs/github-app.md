@@ -43,7 +43,7 @@ Create a GitHub App under your user or organization settings with the following 
 | --- | --- |
 | `pull_request` | Triggers review on `opened`, `synchronize`, `reopened`, and `ready_for_review` for non-draft PRs unless `#anvil-review:ignore` appears in the PR body |
 | `issue_comment` | Triggers re-review on `created` comments on a pull request (not a plain issue) from non-bot accounts (`type != "Bot"` and login not ending in `[bot]`) mentioning `@anvil-review` (without `#anvil-review:ignore`) |
-| `pull_request_review_comment` | Triggers `reply_finding` on `created` in-thread replies (`in_reply_to_id` present) from non-bot accounts referencing an `anvil-review` finding (parent marker `<!-- anvil-review:finding=... -->` or `@anvil-review` mention, without `#anvil-review:ignore`); deduplicated by `comment_id` and bounded by a per-PR active reply cap (`5`), posting evidence-gated replies back to the thread root comment (`in_reply_to_id`) |
+| `pull_request_review_comment` | Triggers `reply_finding` on `created` in-thread replies (`in_reply_to_id` present) from non-bot accounts referencing an `anvil-review` finding (trusted parent marker `<!-- anvil-review:finding=... -->` authored by the `--bot-mention` `<slug>[bot]` account with `type == "Bot"`, or an in-thread `@anvil-review` mention, without `#anvil-review:ignore`); deduplicated by `comment_id` and bounded by a per-PR active reply cap (`5`), posting evidence-gated replies back to the thread root comment (`in_reply_to_id`) |
 
 Set the GitHub App **Webhook URL** to `https://review.example.test/webhook` and configure a high-entropy webhook secret.
 

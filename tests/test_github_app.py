@@ -1480,5 +1480,37 @@ def test_handle_webhook_request_enqueues_reply_finding_concurrently(tmp_path: Pa
         assert len(jobs) == 7
         assert jobs[0].job_id == pr_job.job_id
         assert seen_on_enqueued == []
+
+        # Non-default bot_mention propagates through extract_review_comment_metadata and routing.
+        custom_payload = _make_review_comment_payload(
+            comment_id=9010,
+            body="Not reachable.",
+            in_reply_to_id=8010,
+            parent_body="<!-- anvil-review:finding=fp_custom --> finding",
+            parent_user_login="custom-bot[bot]",
+            parent_user_type="Bot",
+        )
+        assert (
+            extract_review_comment_metadata(
+                custom_payload, bot_mention="@custom-bot"
+            ).finding_fingerprint
+            == "fp_custom"
+        )
+        assert (
+            route_github_event(
+                "pull_request_review_comment",
+                custom_payload,
+                bot_mention="@custom-bot",
+            ).action
+            == "reply_finding"
+        )
+        assert (
+            route_github_event(
+                "pull_request_review_comment",
+                custom_payload,
+                bot_mention="@anvil-review",
+            ).action
+            == "ignore"
+        )
     finally:
         store.close()

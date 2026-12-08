@@ -734,16 +734,6 @@ class QueueStore:
             )
             return cursor.rowcount == 1
 
-    def release_delivery(self, delivery_id: str) -> None:
-        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
-        if not delivery_id:
-            return
-        with self._write_tx() as conn:
-            conn.execute(
-                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
-                (delivery_id,),
-            )
-
     def set_job_check_run_id(self, job_id: str, check_run_id: int) -> bool:
         """Persist the GitHub Check Run ID associated with ``job_id``."""
         if not isinstance(job_id, str) or not job_id.strip():
@@ -760,16 +750,6 @@ class QueueStore:
                 (validated_id, now_iso, job_id),
             )
             return cursor.rowcount == 1
-
-    def release_delivery(self, delivery_id: str) -> None:
-        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
-        if not delivery_id:
-            return
-        with self._write_tx() as conn:
-            conn.execute(
-                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
-                (delivery_id,),
-            )
 
     def get_job_check_run_id(self, job_id: str) -> int | None:
         """Return the persisted GitHub Check Run ID for ``job_id``, or ``None``."""
@@ -891,16 +871,6 @@ class QueueStore:
                 (now_iso, job_id),
             )
             return cursor.rowcount == 1
-
-    def release_delivery(self, delivery_id: str) -> None:
-        """Delete a recorded ``delivery_id`` when a request is throttled without enqueueing."""
-        if not delivery_id:
-            return
-        with self._write_tx() as conn:
-            conn.execute(
-                "DELETE FROM webhook_deliveries WHERE delivery_id = ?",
-                (delivery_id,),
-            )
 
     def is_superseded(self, job_id: str) -> bool:
         """Return ``True`` if ``job_id`` exists and has status ``superseded``."""

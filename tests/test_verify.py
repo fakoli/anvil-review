@@ -1631,6 +1631,10 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
             ),
             "src/caller.py": "\n".join(caller_lines) + "\n",
             "src/unrelated.py": "def read_cfg(cfg):\n    return cfg.get('k')\n",
+            "src/comment_only.py": "# check(x) rejects negative inputs before return\nx = 1\n",
+            "src/dunder_a.py": "class A:\n    def __init__(self, x):\n        self.x = x\n",
+            "src/dunder_b.py": "class B:\n    def __init__(self, y):\n        self.y = y\n",
+            "docs/notes.md": "The function `check(x)` enforces `x > 0`.\n",
             "README.md": "# Demo repo\n\nNothing to see here.\n",
             "assets/bin.dat": b"\x00\x01\x02\x03",
         },
@@ -1701,6 +1705,8 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
         {"cited_path": "src/guard.py", "cited_line": 4, "unreachability_proof": "other function"},
         {"cited_path": "src/unrelated.py", "cited_line": 2, "unreachability_proof": "shares .get()"},
         {"cited_path": "src/caller.py", "cited_line": 15, "unreachability_proof": "far from check()"},
+        {"cited_path": "docs/notes.md", "cited_line": 1, "unreachability_proof": "markdown doc naming check()"},
+        {"cited_path": "src/comment_only.py", "cited_line": 1, "unreachability_proof": "comment line naming check()"},
         {"cited_path": "README.md", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "src/missing.py", "cited_line": 1, "unreachability_proof": "proof"},
         {"cited_path": "../etc/passwd", "cited_line": 1, "unreachability_proof": "proof"},
@@ -1755,3 +1761,34 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert clar_res.verdict == "clarified"
     assert clar_res.downgraded is False
+
+    # 5. Dunder enclosing symbol (__init__) cannot link across unrelated files.
+    dunder_finding = Finding(
+        finding_id="F2",
+        severity="blocker",
+        category="correctness",
+        path="src/dunder_a.py",
+        line_start=3,
+        line_end=3,
+        side="RIGHT",
+        title="Missing validation in A.__init__",
+        evidence="self.x = x unchecked",
+        why_it_matters="Bad state",
+        suggested_fix="Validate x",
+        verification_proof="src/dunder_a.py:3",
+    )
+    dunder_withdraw = json.dumps(
+        {
+            "schema_version": "1.0",
+            "verdict": "withdrawn",
+            "reply_markdown": "Claimed guarded by `src/dunder_b.py:2`.",
+            "cited_path": "src/dunder_b.py",
+            "cited_line": 2,
+            "unreachability_proof": "Unrelated __init__ cited.",
+        }
+    )
+    dunder_res = verify_thread_reply_verdict(
+        dunder_withdraw, repo=repo, head_sha=head_sha, finding=dunder_finding
+    )
+    assert dunder_res.verdict == "maintained"
+    assert dunder_res.downgraded is True

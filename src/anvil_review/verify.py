@@ -2955,9 +2955,12 @@ _GENERIC_CALL_NAMES = frozenset(
         "any",
         "append",
         "bool",
+        "build",
         "call",
         "close",
+        "create",
         "decode",
+        "delete",
         "dict",
         "dump",
         "dumps",
@@ -2965,14 +2968,17 @@ _GENERIC_CALL_NAMES = frozenset(
         "encode",
         "enumerate",
         "extend",
+        "fetch",
         "filter",
         "float",
         "for",
         "format",
         "get",
         "getattr",
+        "handle",
         "hasattr",
         "if",
+        "init",
         "int",
         "isinstance",
         "issubclass",
@@ -2983,17 +2989,22 @@ _GENERIC_CALL_NAMES = frozenset(
         "list",
         "load",
         "loads",
+        "main",
         "map",
         "max",
         "min",
         "next",
         "open",
+        "parse",
         "pop",
         "print",
+        "process",
         "put",
         "range",
         "read",
+        "render",
         "repr",
+        "reset",
         "return",
         "reversed",
         "round",
@@ -3002,12 +3013,14 @@ _GENERIC_CALL_NAMES = frozenset(
         "send",
         "set",
         "setattr",
+        "setup",
         "sorted",
         "split",
         "str",
         "strip",
         "sum",
         "super",
+        "teardown",
         "tuple",
         "type",
         "update",
@@ -3018,6 +3031,7 @@ _GENERIC_CALL_NAMES = frozenset(
         "zip",
     }
 )
+_NON_CODE_CITATION_EXTENSIONS = frozenset({".md", ".rst", ".txt", ".adoc"})
 
 
 def _read_git_blob_lines(
@@ -3090,7 +3104,7 @@ def _is_cited_path_linked_to_finding(
                         block_end_idx = idx
                     continue
                 indent = len(raw) - len(stripped)
-                if indent <= def_indent and idx > enclosing_idx:
+                if indent <= def_indent:
                     if idx < end_idx:
                         block_end_idx = end_idx - 1
                         continue
@@ -3104,12 +3118,19 @@ def _is_cited_path_linked_to_finding(
         window_end = min(len(finding_lines), finding.line_end + 15)
         return window_start <= verified_line <= window_end
 
+    if Path(verified_path).suffix.lower() in _NON_CODE_CITATION_EXTENSIONS:
+        return False
+
     cited_lines = _read_git_blob_lines(repo_path, head_rev, verified_path)
     if not cited_lines:
         return False
 
     symbols: set[str] = set()
-    if enclosing_sym:
+    if (
+        enclosing_sym
+        and not (enclosing_sym.startswith("__") and enclosing_sym.endswith("__"))
+        and enclosing_sym not in _GENERIC_CALL_NAMES
+    ):
         symbols.add(enclosing_sym)
 
     ctx_top = max(0, start_idx - 2)
@@ -3117,7 +3138,10 @@ def _is_cited_path_linked_to_finding(
     for line in finding_lines[ctx_top:ctx_bot]:
         for m in _CALL_SYMBOL_RE.finditer(line):
             cand = m.group(1)
-            if cand not in _GENERIC_CALL_NAMES:
+            if (
+                cand not in _GENERIC_CALL_NAMES
+                and not (cand.startswith("__") and cand.endswith("__"))
+            ):
                 symbols.add(cand)
 
     if not symbols:
@@ -3125,7 +3149,14 @@ def _is_cited_path_linked_to_finding(
 
     cite_win_top = max(0, verified_line - 1 - 10)
     cite_win_bot = min(len(cited_lines), verified_line + 10)
-    cited_window_text = "\n".join(cited_lines[cite_win_top:cite_win_bot])
+    code_lines = [
+        line
+        for line in cited_lines[cite_win_top:cite_win_bot]
+        if line.strip() and not line.lstrip().startswith(("#", "//", "/*", "*", "<!--", "-- "))
+    ]
+    if not code_lines:
+        return False
+    cited_window_text = "\n".join(code_lines)
     pattern = re.compile(
         r"\b(?:" + "|".join(re.escape(sym) for sym in sorted(symbols)) + r")\b"
     )

@@ -116,7 +116,7 @@ Dry-run GitHub webhook signature & routing. Always emits JSON output regardless 
 | `--payload PAYLOAD` | *(required)* | Path to JSON payload file. |
 | `--signature SIGNATURE` | `None` | Optional `X-Hub-Signature-256` value. |
 | `--secret-env SECRET_ENV` | `None` | Env var holding webhook secret. |
-| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
+| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger (also sets the trusted `<slug>[bot]` author for parent finding markers). |
 | `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
 | `--json` | `False` | Emit JSON output (accepted for CLI consistency; `webhook-check` always outputs JSON). |
 
@@ -158,7 +158,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--allow-unsandboxed-reviews` | `False` | Allow running non-mock `serve` PR reviews without OpenShell isolation (all-`mock` configs are exempt; otherwise exits `2`). |
 | `--repos-dir REPOS_DIR` | `None` | Optional local bare/mirror repos root. |
 | `--repo-url-template TEMPLATE` | `None` | Optional git clone URL template (`{repo_full_name}`, `{owner}`, `{repo}`). |
-| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger. |
+| `--bot-mention BOT_MENTION` | `"@anvil-review"` | Bot mention trigger (also sets the trusted `<slug>[bot]` author for parent finding markers). |
 | `--opt-out-tag OPT_OUT_TAG` | `"#anvil-review:ignore"` | Opt-out marker tag. |
 | `--app-id APP_ID` | `None` | Optional GitHub App ID. |
 | `--app-id-env APP_ID_ENV` | `"ANVIL_REVIEW_APP_ID"` | Env var holding GitHub App ID. |

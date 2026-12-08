@@ -403,7 +403,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wh.add_argument("--payload", required=True, help="Path to JSON payload file")
     p_wh.add_argument("--signature", default=None, help="Optional X-Hub-Signature-256 value")
     p_wh.add_argument("--secret-env", default=None, help="Env var holding webhook secret")
-    p_wh.add_argument("--bot-mention", default="@anvil-review", help="Bot mention trigger")
+    p_wh.add_argument(
+        "--bot-mention",
+        default="@anvil-review",
+        help="Bot mention trigger (also determines trusted `<slug>[bot]` author for parent finding markers)",
+    )
     p_wh.add_argument(
         "--opt-out-tag",
         default="#anvil-review:ignore",
@@ -488,7 +492,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional git clone URL template ({repo_full_name}, {owner}, {repo})",
     )
-    p_srv.add_argument("--bot-mention", default="@anvil-review", help="Bot mention trigger")
+    p_srv.add_argument(
+        "--bot-mention",
+        default="@anvil-review",
+        help="Bot mention trigger (also determines trusted `<slug>[bot]` author for parent finding markers)",
+    )
     p_srv.add_argument(
         "--opt-out-tag",
         default="#anvil-review:ignore",
@@ -824,6 +832,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         repos_dir=args.repos_dir,
         repo_url_template=args.repo_url_template,
         include_repo_activity=not args.no_repo_activity,
+        bot_mention=app_config.bot_mention,
     )
 
     client: GitHubAppClient | None = None

@@ -818,7 +818,7 @@ def _enqueue_triggered_action(
         )
 
     if event_name == "pull_request_review_comment" or decision.action == "reply_finding":
-        rc_meta = extract_review_comment_metadata(payload)
+        rc_meta = extract_review_comment_metadata(payload, bot_mention=config.bot_mention)
         head_sha = rc_meta.head_sha
         base_ref = rc_meta.base_ref or "main"
         is_fork = rc_meta.is_fork
