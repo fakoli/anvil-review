@@ -73,6 +73,7 @@ PYTHONPATH=src python3 -m anvil_review eval \
 | Defect PR count | `defect_pr_count >= 15` | `15` | PASS |
 
 Note on scoring integrity:
+
 - `recall_pct` (`61%`) counts **only** matches against pre-annotated ground-truth `expected_defects` (`14 / 23`); unannotated defects verified by `codex` never inflate recall.
 - `clean_pr_fpr_pct` (`0%`) is measured strictly against clean zero-defect PRs without adjudication (`0/6` on both `single_pass` and `no_explorer_ablation`).
 - `adjudicated_valid_extra` (`8`) captures genuine, non-trivial defects present in the multi-hunk feature PRs that were verified independently by `codex` (`gpt-6-astra`) inspecting the isolated repo at `HEAD` and `git diff`.

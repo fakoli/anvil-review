@@ -22,6 +22,7 @@ PYTHONPATH=src python3 -m anvil_review compare \
 ```
 
 What it produces:
+
 - `comparison.json` (`kind = "diff_comparison"`): candidate round status (`completed` vs `degraded`), recommendation, `counts` (`blockers`, `should_fix`, `subtract`, `nits`, `dropped`), `wall_time_s`, per-stage durations and exit codes, location-clustered finding overlap matrix, and pairwise Jaccard / actionable-overlap / speedup vs baseline.
 - `comparison.md` and `comparison.html`: human-readable redacted summary reports.
 - `candidates/<name>/`: full Case File per candidate so you can inspect raw stage transcripts side-by-side.
@@ -40,6 +41,7 @@ PYTHONPATH=src python3 -m anvil_review compare \
 ```
 
 Promotion decision rules (`select_comparison_winner`):
+
 1. Every candidate must clear all `thresholds` (`precision_pct >= 75`, `recall_pct >= 50`, `clean_pr_fpr_pct <= 10`, `p50_latency_s <= 360`, `failed_cases <= 0`, zero degraded cases, zero adjudication errors).
 2. Among passing candidates, the winner maximizes: `f1_pct` -> `precision_pct` -> lowest `clean_pr_fpr_pct` -> `recall_pct` -> lowest `p50_latency_s`.
 3. On an exact tie, the baseline retains incumbency (`status = "tie"`).
@@ -77,6 +79,7 @@ PYTHONPATH=src python3 -m anvil_review compare \
 See [benchmarks/model-matrix.example.toml](../benchmarks/model-matrix.example.toml) and [benchmarks/opus-baseline-matrix.example.toml](../benchmarks/opus-baseline-matrix.example.toml) for checked-in TOML templates (`.toml` and `.json` supported).
 
 Key fields:
+
 - `title`, `baseline` (candidate `name` to compute deltas against)
 - Optional `baseline_receipt` and `baseline_profile` (to load an immutable measured receipt as `baseline` instead of re-running it)
 - `[thresholds]`: `min_precision_pct`, `min_recall_pct`, `max_clean_fpr_pct`, `max_p50_latency_s`, `max_failed_cases`, `require_no_degraded`
@@ -115,6 +118,7 @@ PYTHONPATH=src python3 -m anvil_review validate \
 ```
 
 Checks enforced per target:
+
 - **Corpus manifest (`--manifest`):** JSON schema + computed `corpus_digest`, `defect_pr_count >= 15`, `clean_control_count >= 5`, zero defect/clean overlap; with `--check-repos`, resolves `base_ref`/`head_ref` and verifies zero `fix_sha` ancestry or branch/tag leakage.
 - **Eval receipt (`--eval-receipt`):** `schema_version == "1.0"`, `status == "measured"` (unless `--allow-simulated`), `independent_judge == true`, digest parity with `--manifest`, failed cases & adjudication errors within limits, and metric/latency thresholds on `--profile` or `selected_profile`.
 - **Comparison receipt (`--comparison-receipt`):** `schema_version == "1.0"`, `kind` validity, `>= 2` distinct candidates, valid baseline, shared diff/corpus target identity, zero degraded runs (unless `--allow-degraded`), optional winner requirement (`--require-winner`), and per-target metric thresholds.

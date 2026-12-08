@@ -104,13 +104,20 @@
 
 .ar-hero__grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2.8rem;
   align-items: center;
 }
 
+.ar-hero__grid > *,
+.ar-grid > *,
+.ar-metrics > * {
+  min-width: 0;
+}
+
 @media screen and (min-width: 58em) {
   .ar-hero__grid {
-    grid-template-columns: 1.05fr 0.95fr;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
   }
 }
 
@@ -274,6 +281,7 @@
 }
 
 .ar-art-frame {
+  margin: 0;
   border-radius: var(--ar-radius-lg);
   overflow: hidden;
   border: 1px solid var(--ink-800);
