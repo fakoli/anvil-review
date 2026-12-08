@@ -3205,12 +3205,9 @@ def _is_cited_path_linked_to_finding(
     if enclosing_idx is not None:
         def_line = finding_lines[enclosing_idx]
         def_indent = len(def_line) - len(def_line.lstrip())
-        # Track bracket balance so multi-line/Black-style signatures advance to the body
-        # opener, while one-line defs (`def f(x): return x`) stop cleanly on header end.
         header_end_idx = enclosing_idx
-        paren_depth = 0
         one_line_body = False
-        starts_py_def = def_line.lstrip().startswith(("def ", "async def "))
+        paren_depth = 0
         scan_limit = min(len(finding_lines), enclosing_idx + 25)
         for idx in range(enclosing_idx, scan_limit):
             s_code = _strip_code_comments_and_strings(finding_lines[idx]).strip()
@@ -3223,32 +3220,41 @@ def _is_cited_path_linked_to_finding(
             if paren_depth > 0:
                 continue
 
-            if s_code.endswith((":", "{")):
-                header_end_idx = idx
-                break
-
-            # Allman-style `{` on the next line (optionally after Rust/Kotlin `where` clauses)
-            # beats typed-signature `:` heuristics (e.g. `function f(a: string): void\n{`).
-            found_next_brace = False
-            if not starts_py_def:
-                for look in range(idx + 1, min(scan_limit, idx + 4)):
-                    next_code = _strip_code_comments_and_strings(
-                        finding_lines[look]
-                    ).strip()
-                    if not next_code:
-                        continue
-                    if next_code.startswith("{"):
-                        header_end_idx = look
-                        one_line_body = not next_code.endswith("{")
-                        found_next_brace = True
-                        break
-                    if not next_code.startswith("where"):
-                        break
-            if found_next_brace:
-                break
-
             header_end_idx = idx
-            one_line_body = True
+            if s_code.endswith((":", "{")):
+                break
+
+            if "{" in s_code:
+                one_line_body = "}" in s_code[s_code.find("{") :]
+                break
+
+            rparen = s_code.rfind(")")
+            tail = s_code[rparen + 1 :] if rparen != -1 else s_code
+            in_where = bool(re.search(r"\bwhere\b", tail))
+            found_brace = False
+            for look in range(idx + 1, scan_limit):
+                next_code = _strip_code_comments_and_strings(
+                    finding_lines[look]
+                ).strip()
+                if not next_code:
+                    continue
+                if next_code.startswith("{"):
+                    header_end_idx = look
+                    one_line_body = "}" in next_code[1:]
+                    found_brace = True
+                    break
+                if re.match(r"where\b", next_code):
+                    in_where = True
+                    continue
+                if in_where and not re.match(
+                    r"(?:async\s+def|def|class|function|func|fn|if|for|while)\b",
+                    next_code,
+                ):
+                    continue
+                break
+
+            if not found_brace and def_line.lstrip().startswith(("def ", "async def ")):
+                one_line_body = ":" in tail and not tail.endswith(":")
             break
 
         block_end_idx = header_end_idx

@@ -2070,3 +2070,115 @@ def test_verify_thread_reply_verdict_anti_sycophancy_gate(tmp_path: Path) -> Non
     )
     assert ts_above.verdict == "maintained"
     assert ts_above.downgraded is True
+
+    # 10. Ruby `def` without `:`/`{` and Rust `rustfmt` multi-line `where` clauses preserve spans.
+    _commit_files(
+        repo,
+        {
+            "src/sample.rb": (
+                "def prev_fn(y)\n"
+                "  y + 1\n"
+                "end\n"
+                "\n"
+                "def target_fn(x)\n"
+                "  return 0 if x <= 0\n"
+                "  x + 2\n"
+                "end\n"
+            ),
+            "src/sample.rs": (
+                "fn prev_rs() -> i32 { 1 }\n"
+                "\n"
+                "fn target_rs<T>(x: T) -> T\n"
+                "where\n"
+                "    T: Clone,\n"
+                "{\n"
+                "    x.clone()\n"
+                "}\n"
+            ),
+        },
+        "ruby_rust",
+    )
+    head_sha_rr = _git(repo, "rev-parse", "HEAD")
+    rb_finding = Finding(
+        finding_id="F9",
+        severity="blocker",
+        category="correctness",
+        path="src/sample.rb",
+        line_start=7,
+        line_end=7,
+        side="RIGHT",
+        title="Ruby target_fn check",
+        evidence="x + 2",
+        why_it_matters="Ruby span test",
+        suggested_fix="Guard",
+        verification_proof="src/sample.rb:7",
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Guarded inside `src/sample.rb:6`.",
+                    "cited_path": "src/sample.rb",
+                    "cited_line": 6,
+                    "unreachability_proof": "Line 6 returns early in target_fn.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rb_finding,
+        ).verdict
+        == "withdrawn"
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Claimed in prev_fn at `src/sample.rb:2`.",
+                    "cited_path": "src/sample.rb",
+                    "cited_line": 2,
+                    "unreachability_proof": "Line 2 is in prev_fn within 15 lines.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rb_finding,
+        ).verdict
+        == "maintained"
+    )
+
+    rs_finding = Finding(
+        finding_id="F10",
+        severity="blocker",
+        category="correctness",
+        path="src/sample.rs",
+        line_start=7,
+        line_end=7,
+        side="RIGHT",
+        title="Rust target_rs check",
+        evidence="x.clone()",
+        why_it_matters="Rust where span test",
+        suggested_fix="Guard",
+        verification_proof="src/sample.rs:7",
+    )
+    assert (
+        verify_thread_reply_verdict(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "verdict": "withdrawn",
+                    "reply_markdown": "Claimed in prev_rs at `src/sample.rs:1`.",
+                    "cited_path": "src/sample.rs",
+                    "cited_line": 1,
+                    "unreachability_proof": "Line 1 in unrelated prev_rs within 15 lines.",
+                }
+            ),
+            repo=repo,
+            head_sha=head_sha_rr,
+            finding=rs_finding,
+        ).verdict
+        == "maintained"
+    )
