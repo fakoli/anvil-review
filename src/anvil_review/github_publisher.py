@@ -1224,22 +1224,26 @@ class GitHubReviewPublisher:
                     pr_number,
                     labels=labels_to_apply,
                 )
-                requested_set = {
-                    item.strip()
-                    for item in labels_to_apply
-                    if isinstance(item, str) and item.strip()
-                }
+                ordered_requested = list(
+                    dict.fromkeys(
+                        item.strip()
+                        for item in labels_to_apply
+                        if isinstance(item, str) and item.strip()
+                    )
+                )
+                requested_set = set(ordered_requested)
                 if isinstance(applied_resp, Sequence) and not isinstance(applied_resp, (str, bytes)):
                     labels_applied = list(
                         dict.fromkeys(
-                            str(entry["name"])
+                            entry["name"]
                             for entry in applied_resp
                             if isinstance(entry, Mapping)
-                            and entry.get("name") in requested_set
+                            and isinstance(entry.get("name"), str)
+                            and entry["name"] in requested_set
                         )
                     )
                 if not labels_applied:
-                    labels_applied = list(dict.fromkeys(requested_set)) if requested_set else list(labels_to_apply)
+                    labels_applied = ordered_requested or list(labels_to_apply)
             except Exception as exc:
                 warn_msg = redact_text(
                     f"Failed to apply PR labels {labels_to_apply!r} on {repo}#{pr_number}: "

@@ -68,7 +68,7 @@ Every research insight included in v1 maps to concrete code in `src/anvil_review
 | Excluded Practice | Research Justification |
 | --- | --- |
 | **Intrinsic self-correction without tools** ("double-check your answer") | Shown ineffective in Kamoi et al. (2024); replaced with isolated context + live file reads + Stage 4 code/line verification. |
-| **Feeding PR descriptions / author intent to code reviewers** | Creates a 32/33 CVE framing-bias bypass vector (`arXiv:2603.18740`); `pr_body` is excluded from all blind stages (`charter_gate`, `explorer`, Stage 2 code specialists, `verifier_judge`, `verification_plan`) and quarantined solely to opt-in non-waiving `evidence_provenance`. |
+| **Feeding PR descriptions / author intent to code reviewers** | Creates a 32/33 CVE framing-bias bypass vector (`arXiv:2603.18740`); `pr_body` is excluded from all non-provenance stages (`charter_gate`, `explorer`, Stage 2 code specialists, `verifier_judge`, `thread_reply`, `verification_plan`) and quarantined solely to opt-in non-waiving `evidence_provenance`. |
 | **Open-ended agent debate loops** | Drives high latency, role drift, and verification failure modes (Cemri et al. MAST 2025; Anthropic Dec 2024). |
 | **Embedding RAG / vector DB / external graph stores** | Adds operational dependencies and loses exact structural/blame freshness compared to local `git` + `Read`/`Grep`/`Glob` on single-repo PRs (`pyproject.toml` stays `dependencies = []`). |
 | **Flooding PRs with 15+ inline nits** | Measurably slows PR merge velocity by +42% (`arXiv:2412.18531`). |

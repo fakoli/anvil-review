@@ -1369,7 +1369,7 @@ def build_stage_prompt(
 ) -> tuple[str, str]:
     """Build ``(system_prompt, user_prompt)`` for one pipeline stage.
 
-    ``pr_body`` is intentionally excluded from all blind stages (``charter_gate``,
+    ``pr_body`` is intentionally excluded from all non-provenance stages (``charter_gate``,
     ``explorer``, Stage 2 code specialists, ``verifier_judge``, and ``verification_plan``)
     and delivered exclusively to the opt-in isolated ``evidence_provenance`` governance lane.
     """

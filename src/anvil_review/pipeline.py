@@ -2669,60 +2669,42 @@ def run_review_pipeline(
         ) -> StageSpec:
             h = _resolve_stage_harness(stage, norm_harness, overrides, instances)
             used_harnesses[stage] = h.name
-            sys_prompt, user_prompt = build_stage_prompt(
-                stage,
-                prompt_diff_ctx,
-                round_number=round_number,
-                prior_explorer=prior_explorer_text,
-                explorer_dossier=explorer_dossier_text,
-                specialist_reports=specialist_reports,
-                title=case.title,
-                repo_policy=repo_policy,
-                include_language_hints=include_language_hints,
-                context_pack=context_pack_md,
-                pr_body=pr_body,
-                prior_head_sha=effective_prior_head,
-                prior_findings=prior_code_round_findings or (),
-                prior_resolved=prior_code_resolved or (),
-                prior_suppressed=prior_code_suppressed or (),
-                prior_dropped=(
+            prompt_kwargs: dict[str, Any] = {
+                "round_number": round_number,
+                "prior_explorer": prior_explorer_text,
+                "explorer_dossier": explorer_dossier_text,
+                "specialist_reports": specialist_reports,
+                "title": case.title,
+                "repo_policy": repo_policy,
+                "include_language_hints": include_language_hints,
+                "context_pack": context_pack_md,
+                "prior_head_sha": effective_prior_head,
+                "prior_findings": prior_code_round_findings or (),
+                "prior_resolved": prior_code_resolved or (),
+                "prior_suppressed": prior_code_suppressed or (),
+                "prior_dropped": (
                     prior_round_ctx.prior_dropped if stage == "verifier_judge" else None
                 ),
-                prefilter_summary=prefilter_summary,
-                clean_pr_fast_path=clean_pr_fast_path,
-                repo_activity=(
+                "prefilter_summary": prefilter_summary,
+                "clean_pr_fast_path": clean_pr_fast_path,
+                "repo_activity": (
                     effective_repo_activity
                     if stage == "explorer"
                     else None
                 ),
+            }
+            sys_prompt, user_prompt = build_stage_prompt(
+                stage,
+                prompt_diff_ctx,
+                pr_body=pr_body,
+                **prompt_kwargs,
             )
             if stage != "evidence_provenance" and pr_body:
                 no_body_sys, no_body_user = build_stage_prompt(
                     stage,
                     prompt_diff_ctx,
-                    round_number=round_number,
-                    prior_explorer=prior_explorer_text,
-                    explorer_dossier=explorer_dossier_text,
-                    specialist_reports=specialist_reports,
-                    title=case.title,
-                    repo_policy=repo_policy,
-                    include_language_hints=include_language_hints,
-                    context_pack=context_pack_md,
                     pr_body=None,
-                    prior_head_sha=effective_prior_head,
-                    prior_findings=prior_code_round_findings or (),
-                    prior_resolved=prior_code_resolved or (),
-                    prior_suppressed=prior_code_suppressed or (),
-                    prior_dropped=(
-                        prior_round_ctx.prior_dropped if stage == "verifier_judge" else None
-                    ),
-                    prefilter_summary=prefilter_summary,
-                    clean_pr_fast_path=clean_pr_fast_path,
-                    repo_activity=(
-                        effective_repo_activity
-                        if stage == "explorer"
-                        else None
-                    ),
+                    **prompt_kwargs,
                 )
                 if (sys_prompt, user_prompt) != (no_body_sys, no_body_user):
                     diff_summary["security_audit"]["pr_body_blind_code_isolated"] = False

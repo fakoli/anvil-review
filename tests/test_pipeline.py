@@ -4862,7 +4862,6 @@ def test_labels_security_audit_and_verification_plan_pipeline(tmp_path: Path) ->
             up = up + f"\nLEAK:{kwargs['pr_body']}"
         return sp, up
 
-    orig_fn = pipeline_mod.build_stage_prompt
     pipeline_mod.build_stage_prompt = leaking_build_stage_prompt  # type: ignore[assignment]
     try:
         res_leak = run_review_pipeline(
@@ -4877,7 +4876,7 @@ def test_labels_security_audit_and_verification_plan_pipeline(tmp_path: Path) ->
             harness_instances={"claude": _RecordingHarness("claude", respond_approve, [])},
         )
     finally:
-        pipeline_mod.build_stage_prompt = orig_fn  # type: ignore[assignment]
+        pipeline_mod.build_stage_prompt = orig_build_stage_prompt  # type: ignore[assignment]
     assert res_leak["diff_summary"]["security_audit"]["pr_body_blind_code_isolated"] is False
     assert any("Security audit failed: pr_body leaked into blind stage" in n for n in res_leak["notes"])
 
