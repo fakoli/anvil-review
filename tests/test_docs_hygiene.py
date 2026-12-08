@@ -148,6 +148,8 @@ def test_rendered_site_auditor_flags_collapsed_lists_and_ignores_code_spans(
         "<ul><li>First</li><li>Second</li></ul>"
         "<pre><code>Example:\n- option</code></pre>"
         "<p>Use <code>Example:\n- option</code> here.</p>"
+        "<p>Flags:\n<code>--strict</code> - Abort on warnings.</p>"
+        "<p><code>Example:\n- option</code> - details.</p>"
     )
     page.write_text(valid_html, encoding="utf-8")
     assert hooks.audit_rendered_site(tmp_path) == []
@@ -156,10 +158,11 @@ def test_rendered_site_auditor_flags_collapsed_lists_and_ignores_code_spans(
         "<p><strong>Requirements:</strong>\n- First item</p>"
         "<p>Prose:\n+ First item</p>"
         "<p>Steps:\n1. First</p>"
+        "<p><code>--strict</code>\n- Next bullet</p>"
     )
     page.write_text(collapsed_html, encoding="utf-8")
     issues = hooks.audit_rendered_site(tmp_path)
-    assert len(issues) == 3
+    assert len(issues) == 4
     assert all("collapsed Markdown list inside <p>" in item for item in issues)
 
 

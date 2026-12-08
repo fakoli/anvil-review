@@ -60,8 +60,12 @@ class _RenderedHtmlAuditor(HTMLParser):
             self._code_depth -= 1
 
     def handle_data(self, data: str) -> None:
-        if self._p_stack and self._code_depth == 0:
+        if not self._p_stack:
+            return
+        if self._code_depth == 0:
             self._p_stack[-1].append(data)
+        elif data:
+            self._p_stack[-1].append("x" + ("\nx" * data.count("\n")))
 
     def close(self) -> None:
         super().close()
