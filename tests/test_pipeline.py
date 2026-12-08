@@ -4988,3 +4988,110 @@ def test_adjudicator_independence_and_convergence_guard_telemetry(tmp_path: Path
     assert "adjudicator: same-model" in Path(res_homo["outputs"]["case_html"]).read_text(
         encoding="utf-8"
     )
+
+
+def test_pipeline_local_executor_auto_stages_worktree_for_non_head_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When --head differs from checked-out HEAD in local mode, auto-stage detached worktree."""
+    import subprocess
+    from anvil_review.harnesses import ReviewHarness
+    from anvil_review.models import HarnessResult
+
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text="",
+        base_docs={"feature.py": "MODE = 'base'\n"},
+        head_docs={"feature.py": "MODE = 'branch_target'\n"},
+    )
+    target_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Advance checked-out HEAD so checked-out tree != target_sha.
+    (repo / "feature.py").write_text("MODE = 'newer_main'\n", encoding="utf-8")
+    _git(repo, "add", "feature.py")
+    _git(repo, "commit", "-m", "chore: advance checked-out HEAD")
+
+    monkeypatch.setattr(
+        "anvil_review.pipeline._should_pass_sandbox_executor",
+        lambda *args, **kwargs: True,
+    )
+    observed_cwds: list[tuple[str, str]] = []
+
+    class _LocalStageHarness(ReviewHarness):
+        name = "mock"
+        binary = ""
+        confinement_mode = "in-memory"
+
+        def available_path(self) -> str:
+            return "(builtin)"
+
+        def build_command(self, **kwargs):
+            del kwargs
+            return ["mock-stage"]
+
+        def run(
+            self,
+            *,
+            prompt: str,
+            system_prompt: str,
+            cwd: str | Path,
+            timeout_s: int = 300,
+            model: str | None = None,
+            effort: str | None = None,
+            json_schema=None,
+            executor=None,
+        ):
+            assert executor is not None
+            app_text = (Path(cwd) / "feature.py").read_text(encoding="utf-8").strip()
+            observed_cwds.append((str(Path(cwd).resolve()), app_text))
+            code, _, _ = executor(["python3", "-c", "print('ok')"], None, Path(cwd), timeout_s, {})
+            assert code == 0
+            out = (
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "recommendation": "Approve",
+                        "summary_markdown": "Clean.",
+                        "findings": [],
+                        "dropped_findings": [],
+                    }
+                )
+                if "Skeptical Verification Judge" in system_prompt
+                else "No issues.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+            )
+            return HarnessResult(
+                harness="mock",
+                model=model or "mock-v1",
+                command=["mock-stage"],
+                exit_code=0,
+                stdout=out,
+                stderr="",
+                duration_s=0.01,
+                resolved_model=model or "mock-v1",
+            )
+
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref=target_sha,
+        out_dir=tmp_path / "case-wt",
+        harness_name="mock",
+        tier="light",
+        sandbox_backend="local",
+        harness_instances={"mock": _LocalStageHarness()},
+    )
+    assert res["status"] == "completed"
+    assert res["diff_summary"]["local_worktree_staged"] is True
+    assert observed_cwds
+    for cwd_seen, app_val in observed_cwds:
+        assert cwd_seen != str(repo.resolve())
+        assert app_val == "MODE = 'branch_target'"
+        assert not Path(cwd_seen).exists()
+
+    wt_list = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "anvil-review-local-" not in wt_list

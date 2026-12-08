@@ -350,6 +350,17 @@ _REPO_BOUNDARY_INSTRUCTION = (
     "(such as `/`, `/usr`, `/home`, parent directories, or installed site-packages)."
 )
 
+_DIFF_FIRST_CONTEXT_DISCIPLINE = (
+    "\nDiff-first review discipline: review ONLY the PR diff and its direct interactions "
+    "(changed files, modified hunks, and 1-hop callers/callees/contracts) — do NOT audit "
+    "unrelated repository files. Read the pre-staged `Stage 0 Context Pack` (`Diff-Rooted "
+    "Impact Map`, `Modified Small File Snapshots`, and `Symbol Caller References`) FIRST; "
+    "do NOT re-read files already included in full in `Modified Small File Snapshots`. "
+    "Invoke file read/grep/ls tools ONLY when a specific omitted/truncated line range or "
+    "unchanged caller/contract is needed to prove or disprove a concrete defect in the diff, "
+    "and conclude promptly once the changed hunks and their direct interactions are verified."
+)
+
 _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT = (
     "You are Stage 3 (Skeptical Verification Judge — Clean-PR Confirmation) in the Anvil Review pipeline.\n"
     "All Stage 2 specialists completed with zero failures and zero actionable (`blocker`/`should_fix`) "
@@ -368,6 +379,7 @@ _VERIFIER_JUDGE_CLEAN_PR_SYSTEM_PROMPT = (
     "`\"path/to/doc.md\"` or `\"path/to/doc.md#section-anchor\"` when citing a base-SHA doc under "
     "`Trusted-Base Repository Policy`, or `null` when none applies), and `dropped_findings`."
     + _REPO_BOUNDARY_INSTRUCTION
+    + _DIFF_FIRST_CONTEXT_DISCIPLINE
 )
 
 
@@ -635,6 +647,8 @@ for _spec_key in _STAGE2_SPECIALIST_KEYS:
     _SYSTEM_PROMPTS[_spec_key] = _SYSTEM_PROMPTS[_spec_key] + _SPECIALIST_CLAIMS_OUTPUT_INSTRUCTION
 for _prompt_key in tuple(_SYSTEM_PROMPTS):
     _SYSTEM_PROMPTS[_prompt_key] = _SYSTEM_PROMPTS[_prompt_key] + _REPO_BOUNDARY_INSTRUCTION
+for _diff_key in (*_STAGE2_SPECIALIST_KEYS, "verifier_judge"):
+    _SYSTEM_PROMPTS[_diff_key] = _SYSTEM_PROMPTS[_diff_key] + _DIFF_FIRST_CONTEXT_DISCIPLINE
 
 
 _LANGUAGE_HINT_RULES: tuple[tuple[frozenset[str], str], ...] = (

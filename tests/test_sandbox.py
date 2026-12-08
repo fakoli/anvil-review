@@ -1290,3 +1290,54 @@ def test_openshell_live_lifecycle_smoke(tmp_path: Path) -> None:
     assert probe_out["has_dirty"] is False
     assert probe_out["app_py"] == "VALUE = 2\n"
 
+
+def test_local_executor_auto_stages_detached_worktree_when_head_differs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sha1, sha2 = _init_git_repo(repo)
+    executor = LocalExecutor()
+
+    # WORKTREE or already-checked-out HEAD stages nothing.
+    assert executor.prepare(cwd=repo, head_sha="WORKTREE") is None
+    assert executor.staged_worktree_path is None
+    assert executor.prepare(cwd=repo, head_sha=sha2) is None
+    assert executor.staged_worktree_path is None
+    assert executor.cleanup() is None
+
+    # Non-git directories degrade cleanly with no worktree.
+    plain_dir = tmp_path / "non_git"
+    plain_dir.mkdir()
+    assert executor.prepare(cwd=plain_dir, head_sha=sha1) is None
+    assert executor.staged_worktree_path is None
+
+    # Reviewing sha1 while sha2 is checked out stages a temporary detached worktree.
+    assert executor.prepare(cwd=repo, head_sha=sha1) is None
+    wt_path = executor.staged_worktree_path
+    assert wt_path is not None and wt_path.is_dir()
+    assert wt_path.resolve() != repo.resolve()
+
+    probe_py = (
+        "import json, pathlib; "
+        "cwd = pathlib.Path.cwd(); "
+        "print(json.dumps({'cwd': str(cwd), 'app_py': (cwd / 'app.py').read_text(encoding='utf-8')}))"
+    )
+    receipt = executor.execute([sys.executable, "-c", probe_py], cwd=repo)
+    assert receipt.exit_code == 0, receipt.stderr
+    out = json.loads(receipt.stdout)
+    assert Path(out["cwd"]).resolve() == wt_path.resolve()
+    assert out["app_py"] == "VALUE = 1\n"
+
+    clean_receipt = executor.cleanup()
+    assert clean_receipt is not None
+    assert clean_receipt.custody_verified is True
+    assert clean_receipt.teardown_status == "completed"
+    assert executor.staged_worktree_path is None
+    assert not wt_path.exists()
+    assert not wt_path.parent.exists()
+    wt_list = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert str(wt_path) not in wt_list
+

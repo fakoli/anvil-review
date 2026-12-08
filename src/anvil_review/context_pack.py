@@ -24,14 +24,84 @@ from .git_context import (
 from .policy import RepoPolicy
 
 
-MAX_SNAPSHOT_LINES = 250
-MAX_SNAPSHOT_TOTAL_BYTES = 24 * 1024
-MAX_GREP_MATCHES = 20
-MAX_GREP_BYTES = 12 * 1024
-MAX_SYMBOLS = 16
+MAX_SNAPSHOT_LINES = 400
+MAX_SNAPSHOT_TOTAL_BYTES = 40 * 1024
+MAX_GREP_MATCHES = 30
+MAX_GREP_BYTES = 16 * 1024
+MAX_SYMBOLS = 20
 MAX_SIBLING_TESTS = 12
 MAX_GREP_LINE_CHARS = 240
+MAX_IMPACT_FILES = 16
+MAX_IMPORTER_EDGES = 20
+MAX_IMPACT_MAP_BYTES = 8 * 1024
 _MAX_SCAN_FILE_BYTES = 256 * 1024
+
+_CALL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "len",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "list",
+        "dict",
+        "set",
+        "tuple",
+        "print",
+        "isinstance",
+        "issubclass",
+        "getattr",
+        "setattr",
+        "hasattr",
+        "range",
+        "enumerate",
+        "sorted",
+        "min",
+        "max",
+        "sum",
+        "any",
+        "all",
+        "zip",
+        "map",
+        "filter",
+        "super",
+        "type",
+        "object",
+        "open",
+        "append",
+        "extend",
+        "get",
+        "items",
+        "keys",
+        "values",
+        "pop",
+        "update",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "split",
+        "splitlines",
+        "join",
+        "replace",
+        "format",
+        "startswith",
+        "endswith",
+        "lower",
+        "upper",
+        "encode",
+        "decode",
+        "add",
+        "discard",
+        "copy",
+        "clear",
+        "read_text",
+        "write_text",
+        "exists",
+        "is_file",
+        "is_dir",
+        "resolve",
+    }
+)
 
 _PYTHON_SUFFIXES: frozenset[str] = frozenset({".py", ".pyi"})
 _JS_TS_SUFFIXES: frozenset[str] = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
@@ -108,6 +178,29 @@ class CallerMatch:
 
 
 @dataclass(slots=True)
+class SymbolChange:
+    """Hierarchy and signature/call summary for a changed class, method, or function."""
+
+    path: str
+    qualname: str
+    kind: str
+    line_start: int
+    line_end: int
+    signature: str = ""
+    calls: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class FileImpact:
+    """Diff-rooted dependency and hierarchy summary for one modified file."""
+
+    path: str
+    changed_symbols: list[SymbolChange] = field(default_factory=list)
+    imports: list[str] = field(default_factory=list)
+    imported_by: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class ContextPack:
     """Deterministic Stage 0 pre-staged context appended to the blind shared prefix."""
 
@@ -117,6 +210,7 @@ class ContextPack:
     extracted_symbols: list[str] = field(default_factory=list)
     caller_matches: list[CallerMatch] = field(default_factory=list)
     sibling_tests: list[str] = field(default_factory=list)
+    impact_map: list[FileImpact] = field(default_factory=list)
     snapshot_bytes: int = 0
     grep_bytes: int = 0
     skipped_large_files: list[str] = field(default_factory=list)
@@ -129,6 +223,7 @@ class ContextPack:
             or self.function_context_diff
             or self.caller_matches
             or self.sibling_tests
+            or self.impact_map
             or self.skipped_large_files
         )
 
@@ -466,6 +561,282 @@ def _select_top_symbols(
     return sorted(sym for sym, _ in ranked[:cap])
 
 
+def _compact_py_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    try:
+        args_str = ast.unparse(node.args)
+    except Exception:
+        args_str = "..."
+    ret = ""
+    if node.returns is not None:
+        try:
+            ret = f" -> {ast.unparse(node.returns)}"
+        except Exception:
+            ret = ""
+    sig = f"({args_str}){ret}"
+    sig = " ".join(sig.split())
+    if len(sig) > 120:
+        return sig[:117] + "..."
+    return sig
+
+
+def _format_call_target(func_node: ast.AST) -> str | None:
+    if isinstance(func_node, ast.Name):
+        ident = func_node.id
+        return None if ident in _CALL_STOPWORDS or len(ident) < 2 else ident
+    if isinstance(func_node, ast.Attribute):
+        attr = func_node.attr
+        if attr in _CALL_STOPWORDS or len(attr) < 2:
+            return None
+        if isinstance(func_node.value, ast.Name):
+            base = func_node.value.id
+            if base in {"self", "cls"}:
+                return f"{base}.{attr}"
+            return f"{base}.{attr}"
+        return attr
+    return None
+
+
+def _extract_python_calls(node: ast.AST, *, max_calls: int = 12) -> list[str]:
+    calls: list[str] = []
+    seen: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            target = _format_call_target(child.func)
+            if target and target not in seen:
+                seen.add(target)
+                calls.append(target)
+                if len(calls) >= max_calls:
+                    break
+    return calls
+
+
+def _extract_python_file_impact(
+    relpath: str,
+    text: str,
+    line_ranges: Sequence[tuple[int, int]],
+) -> tuple[list[SymbolChange], list[str]]:
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return [], []
+
+    imports: list[str] = []
+    seen_imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name
+                if mod and mod not in seen_imports:
+                    seen_imports.add(mod)
+                    imports.append(mod)
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * (node.level or 0)
+            mod = f"{prefix}{node.module or ''}"
+            names = [alias.name for alias in node.names[:4] if alias.name != "*"]
+            suffix = f" ({', '.join(names)}{', ...' if len(node.names) > 4 else ''})" if names else ""
+            entry = f"{mod}{suffix}".strip() or prefix
+            if entry and entry not in seen_imports:
+                seen_imports.add(entry)
+                imports.append(entry)
+        if len(imports) >= 16:
+            break
+
+    changed_symbols: list[SymbolChange] = []
+
+    def _visit_body(stmts: Sequence[ast.stmt], class_stack: tuple[str, ...]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                start = stmt.lineno
+                end = getattr(stmt, "end_lineno", None) or start
+                qual = ".".join((*class_stack, stmt.name))
+                if line_ranges and _overlaps_any(start, end, line_ranges):
+                    changed_symbols.append(
+                        SymbolChange(
+                            path=relpath,
+                            qualname=qual,
+                            kind="class",
+                            line_start=start,
+                            line_end=end,
+                        )
+                    )
+                _visit_body(stmt.body, (*class_stack, stmt.name))
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                start = stmt.lineno
+                end = getattr(stmt, "end_lineno", None) or start
+                qual = ".".join((*class_stack, stmt.name))
+                kind = "method" if class_stack else "function"
+                if line_ranges and _overlaps_any(start, end, line_ranges):
+                    changed_symbols.append(
+                        SymbolChange(
+                            path=relpath,
+                            qualname=qual,
+                            kind=kind,
+                            line_start=start,
+                            line_end=end,
+                            signature=_compact_py_signature(stmt),
+                            calls=_extract_python_calls(stmt),
+                        )
+                    )
+
+    if line_ranges:
+        _visit_body(tree.body, ())
+    return changed_symbols, imports[:16]
+
+
+_JS_TS_IMPORT_RE = re.compile(
+    r"""^\s*(?:import\s+.*?\s+from\s+|import\s+|.*?\brequire\()\s*['"]([^'"]+)['"]"""
+)
+_RUST_USE_RE = re.compile(r"^\s*(?:pub\s+)?use\s+([^;]+);")
+_GO_IMPORT_RE = re.compile(r'^\s*(?:import\s+)?(?:\w+\s+)?"([^"]+)"')
+
+
+def _extract_regex_file_impact(
+    relpath: str,
+    suffix: str,
+    text: str,
+    line_ranges: Sequence[tuple[int, int]],
+) -> tuple[list[SymbolChange], list[str]]:
+    defs: list[tuple[int, str, str]] = []
+    imports: list[str] = []
+    seen_imports: set[str] = set()
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        imp: str | None = None
+        if suffix in _JS_TS_SUFFIXES:
+            im = _JS_TS_IMPORT_RE.match(line)
+            if im:
+                imp = im.group(1)
+        elif suffix in _RUST_SUFFIXES:
+            im = _RUST_USE_RE.match(line)
+            if im:
+                imp = im.group(1).strip()
+        elif suffix in _GO_SUFFIXES:
+            im = _GO_IMPORT_RE.match(line)
+            if im and ("import" in line or "/" in im.group(1)):
+                imp = im.group(1)
+        if imp and imp not in seen_imports and len(imports) < 16:
+            seen_imports.add(imp)
+            imports.append(imp)
+
+        name: str | None = None
+        if suffix in _JS_TS_SUFFIXES:
+            m = _JS_TS_DEF_RE.match(line) or _JS_TS_FUNC_EXPR_RE.match(line)
+            if m:
+                name = next((g for g in m.groups() if g), None)
+        elif suffix in _RUST_SUFFIXES:
+            m = _RUST_DEF_RE.match(line)
+            if m:
+                name = m.group(1)
+        elif suffix in _GO_SUFFIXES:
+            m = _GO_DEF_RE.match(line)
+            if m:
+                name = next((g for g in m.groups() if g), None)
+        if name:
+            defs.append((lineno, name, "symbol"))
+
+    if not defs or not line_ranges:
+        return [], imports
+
+    changed_symbols: list[SymbolChange] = []
+    seen_syms: set[tuple[str, int]] = set()
+    for r_start, r_end in line_ranges:
+        matched = [(ln, nm, kd) for ln, nm, kd in defs if r_start <= ln <= r_end]
+        if not matched:
+            preceding = [(ln, nm, kd) for ln, nm, kd in defs if ln < r_start and r_start - ln <= 120]
+            if preceding:
+                matched = [preceding[-1]]
+        for ln, nm, kd in matched:
+            if (nm, ln) not in seen_syms:
+                seen_syms.add((nm, ln))
+                changed_symbols.append(
+                    SymbolChange(path=relpath, qualname=nm, kind=kd, line_start=ln, line_end=ln)
+                )
+    return changed_symbols, imports
+
+
+def _extract_file_impact_symbols(
+    relpath: str,
+    text: str,
+    line_ranges: Sequence[tuple[int, int]],
+) -> tuple[list[SymbolChange], list[str]]:
+    suffix = PurePosixPath(relpath).suffix.lower()
+    if suffix in _PYTHON_SUFFIXES:
+        return _extract_python_file_impact(relpath, text, line_ranges)
+    if suffix in (_JS_TS_SUFFIXES | _RUST_SUFFIXES | _GO_SUFFIXES):
+        return _extract_regex_file_impact(relpath, suffix, text, line_ranges)
+    return [], []
+
+
+def _collect_module_importers(
+    repo_path: Path,
+    target_ref: str,
+    candidates: Sequence[str],
+    *,
+    changed_files: Sequence[str],
+    repo_policy: RepoPolicy | None,
+    max_importers: int = MAX_IMPORTER_EDGES,
+) -> dict[str, list[str]]:
+    if max_importers <= 0:
+        return {}
+    changed_set = set(changed_files)
+    is_worktree = target_ref == "WORKTREE"
+    ref_prefix = f"{target_ref}:" if not is_worktree else ""
+    importers_by_path: dict[str, list[str]] = {}
+    total_edges = 0
+
+    for relpath in candidates:
+        if total_edges >= max_importers:
+            break
+        if _is_test_path(relpath) or _is_doc_path(relpath):
+            continue
+        posix = PurePosixPath(relpath)
+        suffix = posix.suffix.lower()
+        stem = posix.stem
+        if len(stem) < 3 or stem.lower() in _GENERIC_STEMS or not re.fullmatch(r"[A-Za-z0-9_-]+", stem):
+            continue
+        if suffix in _PYTHON_SUFFIXES:
+            pattern = rf"^[[:space:]]*(from[[:space:]]+[A-Za-z0-9_.]*\b{re.escape(stem)}\b|import[[:space:]]+[A-Za-z0-9_.,[:space:]]*\b{re.escape(stem)}\b)"
+        elif suffix in _JS_TS_SUFFIXES:
+            pattern = rf"""(from[[:space:]]+['"][^'"]*/{re.escape(stem)}(['"/]|\.)|require\(['"][^'"]*/{re.escape(stem)})"""
+        else:
+            continue
+
+        cmd = ["grep", "-n", "-E", "-I", "-z", "--max-count", "1", "-e", pattern]
+        if not is_worktree:
+            cmd.append(target_ref)
+        cmd.append("--")
+        code, raw_out, _ = _run_git_bytes(repo_path, cmd)
+        if code not in (0, 1) or not raw_out:
+            continue
+        hits: list[str] = []
+        seen_hits: set[str] = set()
+        for line in raw_out.decode("utf-8", errors="replace").split("\n"):
+            if not line:
+                continue
+            raw_hit = line.split("\x00", 1)[0]
+            hit_path = raw_hit[len(ref_prefix) :] if ref_prefix and raw_hit.startswith(ref_prefix) else raw_hit
+            if (
+                not hit_path
+                or hit_path == relpath
+                or hit_path in changed_set
+                or hit_path in seen_hits
+                or not is_safe_repo_relpath(hit_path)
+                or is_generated_or_lockfile(hit_path)
+                or (repo_policy is not None and repo_policy.is_ignored(hit_path))
+            ):
+                continue
+            seen_hits.add(hit_path)
+            hits.append(hit_path)
+            if len(hits) >= 8:
+                break
+        if hits:
+            remaining = max_importers - total_edges
+            bounded_hits = sorted(hits)[:remaining]
+            importers_by_path[relpath] = bounded_hits
+            total_edges += len(bounded_hits)
+    return importers_by_path
+
+
 def _scan_files_for_pack(
     repo_path: Path,
     target_ref: str,
@@ -477,6 +848,7 @@ def _scan_files_for_pack(
     list[str],
     dict[str, set[int]],
     dict[str, tuple[bool, bool, bool, bool, str, str]],
+    list[FileImpact],
 ]:
     file_diffs = diff_ctx.file_diffs or (
         parse_unified_diff(diff_ctx.diff_text) if diff_ctx.diff_text else []
@@ -486,6 +858,7 @@ def _scan_files_for_pack(
     read_files: list[tuple[str, str, int]] = []
     oversized_paths: list[str] = []
     symbol_priorities: dict[str, tuple[bool, bool, bool, bool, str, str]] = {}
+    raw_impacts: dict[str, tuple[list[SymbolChange], list[str]]] = {}
     for relpath in candidates:
         text, byte_size = _read_repo_text_file(repo_path, target_ref, relpath, warnings)
         if text is None:
@@ -501,8 +874,21 @@ def _scan_files_for_pack(
                 prev = symbol_priorities.get(sym)
                 if prev is None or prio < prev:
                     symbol_priorities[sym] = prio
+        sym_changes, file_imports = _extract_file_impact_symbols(relpath, text, line_ranges)
+        if sym_changes or file_imports:
+            raw_impacts[relpath] = (sym_changes, file_imports)
         read_files.append((relpath, text, byte_size))
-    return read_files, oversized_paths, mod_lines_by_path, symbol_priorities
+
+    prelim_impacts: list[FileImpact] = [
+        FileImpact(
+            path=relpath,
+            changed_symbols=raw_impacts[relpath][0],
+            imports=raw_impacts[relpath][1],
+        )
+        for relpath in candidates
+        if relpath in raw_impacts
+    ]
+    return read_files, oversized_paths, mod_lines_by_path, symbol_priorities, prelim_impacts
 
 
 def extract_modified_symbols(
@@ -530,7 +916,7 @@ def extract_modified_symbols(
         high_risk_files=high_risk_files,
     )
     warnings: list[str] = []
-    _, _, _, symbol_priorities = _scan_files_for_pack(
+    _, _, _, symbol_priorities, _ = _scan_files_for_pack(
         repo_path, target_ref, diff_ctx, candidates, warnings
     )
     return _select_top_symbols(symbol_priorities, max_symbols)
@@ -696,6 +1082,8 @@ def build_context_pack(
     max_grep_matches: int = MAX_GREP_MATCHES,
     max_grep_bytes: int = MAX_GREP_BYTES,
     max_symbols: int = MAX_SYMBOLS,
+    max_impact_files: int = MAX_IMPACT_FILES,
+    max_importer_edges: int = MAX_IMPORTER_EDGES,
 ) -> ContextPack:
     """Build a bounded, symlink-safe Stage 0 Context Pack from ``head_sha`` or ``WORKTREE``."""
     repo_path = Path(repo).resolve()
@@ -714,8 +1102,8 @@ def build_context_pack(
         repo_policy,
         high_risk_files=high_risk_files,
     )
-    read_files, skipped_large_files, mod_lines_by_path, symbol_priorities = _scan_files_for_pack(
-        repo_path, target_ref, diff_ctx, candidates, warnings
+    read_files, skipped_large_files, mod_lines_by_path, symbol_priorities, prelim_impacts = (
+        _scan_files_for_pack(repo_path, target_ref, diff_ctx, candidates, warnings)
     )
 
     snapshots: list[FileSnapshot] = []
@@ -777,6 +1165,28 @@ def build_context_pack(
         changed_files=candidates,
         repo_policy=repo_policy,
     )
+    importers_by_path = _collect_module_importers(
+        repo_path,
+        target_ref,
+        candidates[:max_impact_files] if max_impact_files > 0 else (),
+        changed_files=candidates,
+        repo_policy=repo_policy,
+        max_importers=max_importer_edges,
+    )
+    impact_by_path: dict[str, FileImpact] = {item.path: item for item in prelim_impacts}
+    impact_map: list[FileImpact] = []
+    for relpath in candidates:
+        if max_impact_files <= 0 or len(impact_map) >= max_impact_files:
+            break
+        existing = impact_by_path.get(relpath)
+        imported_by = importers_by_path.get(relpath, [])
+        if existing is None and not imported_by:
+            continue
+        if existing is None:
+            impact_map.append(FileImpact(path=relpath, imported_by=imported_by))
+        else:
+            existing.imported_by = imported_by
+            impact_map.append(existing)
 
     return ContextPack(
         head_ref=target_ref,
@@ -785,6 +1195,7 @@ def build_context_pack(
         extracted_symbols=extracted_symbols,
         caller_matches=caller_matches,
         sibling_tests=sibling_tests,
+        impact_map=impact_map,
         snapshot_bytes=snapshot_bytes,
         grep_bytes=grep_bytes,
         skipped_large_files=skipped_large_files,
@@ -817,6 +1228,49 @@ def _sanitize_inline_path(text: str) -> str:
     return cleaned.replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _format_impact_map_section(impact_map: Sequence[FileImpact]) -> str:
+    if not impact_map:
+        return ""
+    header = "### Diff-Rooted Impact Map (Hierarchy, Dependencies & 1-Hop Callers)"
+    entries: list[str] = [header]
+    used_bytes = len(header.encode("utf-8"))
+    truncated = 0
+
+    for idx, item in enumerate(impact_map):
+        block_lines = [f"- `{_sanitize_inline_path(item.path)}`"]
+        if item.imports:
+            imp_str = ", ".join(_sanitize_inline_path(imp) for imp in item.imports[:12])
+            extra_imp = f" (+{len(item.imports) - 12})" if len(item.imports) > 12 else ""
+            block_lines.append(f"  - imports: `{imp_str}`{extra_imp}")
+        if item.imported_by:
+            by_str = ", ".join(f"`{_sanitize_inline_path(p)}`" for p in item.imported_by[:8])
+            block_lines.append(f"  - imported_by (1-hop): {by_str}")
+        if item.changed_symbols:
+            for sym in item.changed_symbols[:16]:
+                sig = _neutralize_context_prose(sym.signature) if sym.signature else ""
+                sig_part = f"`{sig}` " if sig else ""
+                calls_part = (
+                    " -> calls: " + ", ".join(f"`{_sanitize_inline_path(c)}`" for c in sym.calls[:8])
+                    if sym.calls
+                    else ""
+                )
+                block_lines.append(
+                    f"  - {sym.kind} `{_sanitize_inline_path(sym.qualname)}` "
+                    f"(L{sym.line_start}-L{sym.line_end}) {sig_part}{calls_part}".rstrip()
+                )
+        entry_text = "\n".join(block_lines)
+        entry_bytes = len(entry_text.encode("utf-8")) + 1
+        if used_bytes + entry_bytes > MAX_IMPACT_MAP_BYTES and idx > 0:
+            truncated = len(impact_map) - idx
+            break
+        entries.append(entry_text)
+        used_bytes += entry_bytes
+
+    if truncated > 0:
+        entries.append(f"- ... ({truncated} additional changed file(s) omitted by 8 KB impact-map budget)")
+    return "\n".join(entries)
+
+
 def format_context_pack_markdown(pack: ContextPack) -> str:
     """Format a :class:`ContextPack` into delimited, fence-safe Markdown."""
     if pack.is_empty():
@@ -824,6 +1278,10 @@ def format_context_pack_markdown(pack: ContextPack) -> str:
 
     safe_head = _sanitize_inline_attr(pack.head_ref)
     inner: list[str] = []
+
+    impact_section = _format_impact_map_section(pack.impact_map)
+    if impact_section:
+        inner.append(impact_section)
 
     if pack.file_snapshots:
         snap_lines = [

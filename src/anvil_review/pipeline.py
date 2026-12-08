@@ -84,6 +84,7 @@ from .repo_index import (
     sanitize_and_bound_repo_activity,
 )
 from .sandbox import (
+    LocalExecutor,
     OpenShellExecutor,
     SandboxConfig,
     SandboxError,
@@ -2463,6 +2464,7 @@ def run_review_pipeline(
     diff_summary["risk_reasons"] = init_risk_reasons
     diff_summary["stage3_escalated"] = False
     diff_summary["stage3_model"] = None
+    local_worktree_staged = False
 
     stage_artifacts: dict[str, StageArtifact] = {}
     used_harnesses: dict[str, str] = {}
@@ -2761,6 +2763,8 @@ def run_review_pipeline(
             )
 
         executor_prepared = False
+        stage_repo_path = repo_path
+        local_worktree_staged = False
         try:
             if _is_cancelled(cancel_event):
                 _trigger_executor_cancel()
@@ -2803,6 +2807,40 @@ def run_review_pipeline(
                         notes.append(status_reason)
                         summary = ReviewSummary(recommendation="Error")
                         aborted = True
+                elif isinstance(active_executor, LocalExecutor) and host_session is None:
+                    uses_active_executor = any(
+                        _should_pass_sandbox_executor(
+                            _resolve_stage_harness(st, norm_harness, overrides, instances),
+                            explicit_executor_given=explicit_exec,
+                            sandbox_backend=effective_sandbox_backend,
+                        )
+                        for st in planned_stages
+                    )
+                    if uses_active_executor:
+                        executor_prepared = True
+                        prep_receipt = active_executor.prepare(
+                            cwd=repo_path,
+                            head_sha=diff_ctx.head_sha,
+                            cancel_token=cancel_event,
+                        )
+                        if prep_receipt is not None and (
+                            prep_receipt.cancelled or prep_receipt.exit_code != 0
+                        ):
+                            status = "failed"
+                            status_reason = (
+                                "Review run cancelled during local worktree setup."
+                                if prep_receipt.cancelled
+                                else (
+                                    prep_receipt.stderr
+                                    or f"Local worktree setup failed with exit code {prep_receipt.exit_code}."
+                                )
+                            )
+                            notes.append(status_reason)
+                            summary = ReviewSummary(recommendation="Error")
+                            aborted = True
+                        elif active_executor.staged_worktree_path is not None:
+                            stage_repo_path = active_executor.staged_worktree_path
+                            local_worktree_staged = True
                 else:
                     prepare_fn = getattr(active_executor, "prepare", None)
                     if callable(prepare_fn):
@@ -2818,7 +2856,7 @@ def run_review_pipeline(
                         host_session=host_session,
                         receipts_out=stage_receipts,
                         receipts_lock=receipts_lock,
-                        repo_path=repo_path,
+                        repo_path=stage_repo_path,
                         case_path=case_path,
                         round_number=round_number,
                         timeout_s=timeout_s,
@@ -2971,7 +3009,7 @@ def run_review_pipeline(
                         host_session=host_session,
                         receipts_out=stage_receipts,
                         receipts_lock=receipts_lock,
-                        repo_path=repo_path,
+                        repo_path=stage_repo_path,
                         case_path=case_path,
                         round_number=round_number,
                         timeout_s=timeout_s,
@@ -3052,7 +3090,7 @@ def run_review_pipeline(
                             host_session=host_session,
                             receipts_out=stage_receipts,
                             receipts_lock=receipts_lock,
-                            repo_path=repo_path,
+                            repo_path=stage_repo_path,
                             case_path=case_path,
                             round_number=round_number,
                             timeout_s=timeout_s,
@@ -3157,7 +3195,7 @@ def run_review_pipeline(
                             host_session=host_session,
                             receipts_out=stage_receipts,
                             receipts_lock=receipts_lock,
-                            repo_path=repo_path,
+                            repo_path=stage_repo_path,
                             case_path=case_path,
                             round_number=round_number,
                             timeout_s=timeout_s,
@@ -3375,7 +3413,7 @@ def run_review_pipeline(
                             host_session=host_session,
                             receipts_out=stage_receipts,
                             receipts_lock=receipts_lock,
-                            repo_path=repo_path,
+                            repo_path=stage_repo_path,
                             case_path=case_path,
                             round_number=round_number,
                             timeout_s=timeout_s,
@@ -3526,7 +3564,7 @@ def run_review_pipeline(
                                             host_session=host_session,
                                             receipts_out=stage_receipts,
                                             receipts_lock=receipts_lock,
-                                            repo_path=repo_path,
+                                            repo_path=stage_repo_path,
                                             case_path=case_path,
                                             round_number=round_number,
                                             timeout_s=timeout_s,
@@ -3837,6 +3875,7 @@ def run_review_pipeline(
     )
     diff_summary["adjudicator_independent"] = adjudicator_independent
     diff_summary["convergence_guard_active"] = convergence_guard_active
+    diff_summary["local_worktree_staged"] = local_worktree_staged
 
     round_record = RoundRecord(
         round_number=round_number,

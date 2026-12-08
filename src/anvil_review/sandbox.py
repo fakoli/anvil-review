@@ -515,7 +515,7 @@ class SandboxExecutor(ABC):
 
 
 class LocalExecutor(SandboxExecutor):
-    """Local isolated process-group executor with allowlisted environment."""
+    """Local isolated process-group executor with allowlisted environment and optional worktree staging."""
 
     def __init__(
         self,
@@ -533,6 +533,223 @@ class LocalExecutor(SandboxExecutor):
             DEFAULT_LOCAL_ENV_ALLOWLIST if allowed_env_keys is None else allowed_env_keys
         )
         self._tracker = _ProcessGroupTracker(grace_period_s=grace_period_s)
+        self._worktree_lock = threading.Lock()
+        self._source_repo: Path | None = None
+        self._staged_worktree: Path | None = None
+        self._staged_temp_parent: Path | None = None
+        self._staged_head_sha: str | None = None
+        self._setup_s: float | None = None
+
+    @property
+    def staged_worktree_path(self) -> Path | None:
+        """Return the active detached worktree directory when staged for a non-HEAD commit."""
+        with self._worktree_lock:
+            return self._staged_worktree
+
+    def prepare(
+        self,
+        *,
+        cwd: str | Path | None = None,
+        head_sha: str | None = None,
+        cancel_token: Any = None,
+    ) -> SandboxReceipt | None:
+        """Stage a temporary detached git worktree when ``head_sha`` differs from checked-out ``HEAD``."""
+        if cwd is None or head_sha is None:
+            return None
+        clean_sha = str(head_sha).strip()
+        if not clean_sha or clean_sha == "WORKTREE" or _is_cancelled(cancel_token):
+            return None
+        if clean_sha.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", clean_sha):
+            raise SandboxError(f"Invalid head_sha for local worktree staging: {head_sha!r}.")
+
+        repo_path = Path(cwd).resolve()
+        if not repo_path.is_dir():
+            return None
+        with self._worktree_lock:
+            if self._staged_worktree is not None:
+                if self._source_repo == repo_path and self._staged_head_sha == clean_sha:
+                    return None
+                raise SandboxError(
+                    "LocalExecutor already holds an active staged worktree; clean up before preparing another."
+                )
+
+        try:
+            head_proc = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--verify", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if head_proc.returncode != 0:
+            return None
+        checked_out_sha = (head_proc.stdout or "").strip()
+
+        try:
+            target_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_path),
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    f"{clean_sha}^{{commit}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if target_proc.returncode != 0:
+            return None
+        resolved_target_sha = (target_proc.stdout or "").strip() or clean_sha
+        if checked_out_sha == resolved_target_sha:
+            return None
+
+        if _is_cancelled(cancel_token):
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=130,
+                stdout="",
+                stderr="Review run cancelled during local worktree setup.",
+                duration_s=0.0,
+                cancelled=True,
+                custody_verified=True,
+                teardown_status="cancelled",
+                sandbox_setup_s=0.0,
+            )
+
+        started = time.monotonic()
+        temp_parent = Path(tempfile.mkdtemp(prefix="anvil-review-local-"))
+        wt_dir = temp_parent / "workspace"
+        try:
+            wt_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_path),
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--quiet",
+                    str(wt_dir),
+                    resolved_target_sha,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            setup_s = round(time.monotonic() - started, 3)
+            shutil.rmtree(temp_parent, ignore_errors=True)
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=1,
+                stdout="",
+                stderr=str(exc) or "Failed to stage detached local git worktree.",
+                duration_s=setup_s,
+                custody_verified=True,
+                teardown_status="failed",
+                sandbox_setup_s=setup_s,
+            )
+
+        setup_s = round(time.monotonic() - started, 3)
+        if wt_proc.returncode != 0 or not wt_dir.is_dir():
+            shutil.rmtree(temp_parent, ignore_errors=True)
+            err = (wt_proc.stderr or wt_proc.stdout or "").strip()
+            return SandboxReceipt(
+                backend="local",
+                sandbox_name=None,
+                exit_code=wt_proc.returncode or 1,
+                stdout="",
+                stderr=err or "Failed to stage detached local git worktree.",
+                duration_s=setup_s,
+                custody_verified=True,
+                teardown_status="failed",
+                sandbox_setup_s=setup_s,
+            )
+
+        with self._worktree_lock:
+            self._source_repo = repo_path
+            self._staged_worktree = wt_dir
+            self._staged_temp_parent = temp_parent
+            self._staged_head_sha = resolved_target_sha
+            self._setup_s = setup_s
+        return None
+
+    def cleanup(self) -> SandboxReceipt | None:
+        """Remove any temporary detached worktree created by :meth:`prepare`."""
+        with self._worktree_lock:
+            wt_dir = self._staged_worktree
+            temp_parent = self._staged_temp_parent
+            source_repo = self._source_repo
+            setup_s = self._setup_s
+            self._staged_worktree = None
+            self._staged_temp_parent = None
+            self._source_repo = None
+            self._staged_head_sha = None
+            self._setup_s = None
+
+        if wt_dir is None and temp_parent is None:
+            return None
+
+        started = time.monotonic()
+        errors: list[str] = []
+        if source_repo is not None and wt_dir is not None:
+            try:
+                rm_proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(source_repo),
+                        "worktree",
+                        "remove",
+                        "--force",
+                        str(wt_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if rm_proc.returncode != 0 and rm_proc.stderr.strip():
+                    errors.append(rm_proc.stderr.strip())
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc))
+
+        if temp_parent is not None and temp_parent.exists():
+            shutil.rmtree(temp_parent, ignore_errors=True)
+        if source_repo is not None:
+            try:
+                subprocess.run(
+                    ["git", "-C", str(source_repo), "worktree", "prune"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        teardown_s = round(time.monotonic() - started, 3)
+        wt_gone = wt_dir is None or not wt_dir.exists()
+        parent_gone = temp_parent is None or not temp_parent.exists()
+        custody_verified = wt_gone and parent_gone
+        return SandboxReceipt(
+            backend="local",
+            sandbox_name=None,
+            exit_code=0 if custody_verified else 1,
+            stdout="",
+            stderr="; ".join(errors),
+            duration_s=teardown_s,
+            custody_verified=custody_verified,
+            teardown_status="completed" if custody_verified else "failed",
+            sandbox_setup_s=setup_s,
+            sandbox_teardown_s=teardown_s,
+        )
 
     def build_env(self, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
         """Build an allowlisted subprocess environment merged with explicit overrides."""
@@ -554,12 +771,19 @@ class LocalExecutor(SandboxExecutor):
         cancel_token: Any = None,
     ) -> SandboxReceipt:
         """Run ``cmd`` locally in an isolated process group with allowlisted env."""
-        del head_sha  # Local execution operates in the provided working directory.
+        del head_sha  # Target ref alignment is handled by optional prepare() worktree staging.
         if not cmd:
             raise SandboxError("Command cannot be empty.")
 
         started = time.monotonic()
         cwd_path = Path(cwd).resolve()
+        with self._worktree_lock:
+            if (
+                self._staged_worktree is not None
+                and self._source_repo is not None
+                and cwd_path == self._source_repo
+            ):
+                cwd_path = self._staged_worktree
         outcome = self._tracker.run(
             cmd,
             cwd=cwd_path,
