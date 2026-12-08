@@ -231,10 +231,13 @@
   background: var(--ink-900);
   border: 1px solid var(--ink-800);
   max-inline-size: 100%;
-  overflow-x: auto;
+  overflow: hidden;
 }
 
 .ar-install code {
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
   background: transparent;
   color: var(--teal-200);
   font-family: var(--md-code-font);

@@ -4,9 +4,11 @@
 
 Anvil Review orchestrates a 4-stage pipeline (`pipeline.py`, `prompts.py`, `models.py`) fronted by deterministic merge-base diff collection and trusted-base policy loading:
 
-<figure class="ar-diagram ar-diagram--vertical">
-  <img src="img/architecture-dag.png" alt="Block diagram of the Anvil Review tiered adversarial review DAG from Stage 0 Git Context and Base Policy through optional Charter Gate, tier routing, Stage 2 Blind Parallel Specialists with opt-in Evidence Provenance, Stage 2.5 Pre-Filter, Stage 3 Skeptical Judge, Stage 4 Zero-LLM Gate, optional Stage 3.5 Verification Plan, and Case File plus GitHub Publisher">
-  <figcaption>Tiered adversarial review pipeline: Stage 0 base-commit context and routing through blind specialists, skeptical judge verification, and the zero-LLM Stage 4 git gate.</figcaption>
+<figure class="ar-diagram ar-diagram--vertical" markdown="1">
+
+![Block diagram of the Anvil Review tiered adversarial review DAG from Stage 0 Git Context and Base Policy through optional Charter Gate, tier routing, Stage 2 Blind Parallel Specialists with opt-in Evidence Provenance, Stage 2.5 Pre-Filter, Stage 3 Skeptical Judge, Stage 4 Zero-LLM Gate, optional Stage 3.5 Verification Plan, and Case File plus GitHub Publisher](img/architecture-dag.png)
+
+<figcaption>Tiered adversarial review pipeline: Stage 0 base-commit context and routing through blind specialists, skeptical judge verification, and the zero-LLM Stage 4 git gate.</figcaption>
 </figure>
 
 ### Tier Routing Rules (`auto`)

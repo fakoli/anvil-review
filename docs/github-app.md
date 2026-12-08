@@ -14,7 +14,7 @@ The core `anvil-review` package is 100% stdlib-only Python (`>=3.12`). GitHub Ap
 pip install "anvil-review[github] @ git+https://github.com/fakoli/anvil-review.git"
 ```
 
-The host also needs `git`, at least one authenticated coding-agent CLI (`claude`, `codex`, or `pi` for sandboxed `serve`/`run`; `agy` recommended for local `run` only per [operator policy](#agy-harness-policy-operator-host--interactive-session-only)), and, for sandboxed isolation, the `openshell` CLI. See the [README](../README.md#installation) for details.
+The host also needs `git`, at least one authenticated coding-agent CLI (`claude`, `codex`, or `pi` for sandboxed `serve`/`run`; `agy` recommended for local `run` only per [operator policy](#agy-harness-policy-operator-host-interactive-session-only)), and, for sandboxed isolation, the `openshell` CLI. See the [README](../README.md#installation) for details.
 
 Verify the CLI entrypoint and inspect available local harnesses:
 

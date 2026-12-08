@@ -166,4 +166,4 @@ anvil-review run \
 | `ANVIL_REVIEW_PRIVATE_KEY_PATH` | `serve` | Path to the GitHub App PEM private key (preferred). |
 | `ANVIL_REVIEW_PRIVATE_KEY_PEM` | `serve` | GitHub App PEM private key contents (fallback). |
 
-See [GitHub App deployment](github-app.md#3-secrets--credential-loading) for secret-handling rules. Harness subprocesses receive an allowlisted environment (`build_sanitized_env`), so unrelated tokens in your shell are not forwarded to coding-agent CLIs.
+See [GitHub App deployment](github-app.md#3-secrets-credential-loading) for secret-handling rules. Harness subprocesses receive an allowlisted environment (`build_sanitized_env`), so unrelated tokens in your shell are not forwarded to coding-agent CLIs.

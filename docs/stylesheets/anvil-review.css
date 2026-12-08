@@ -174,6 +174,16 @@ html {
   border-top: 1px solid var(--ar-border);
 }
 
+.md-typeset hr + h2,
+.md-typeset h1 + h2 {
+  border-top: none;
+  padding-top: 0;
+}
+
+.md-typeset hr + h2 {
+  margin-top: 1.4em;
+}
+
 .md-typeset h3 {
   font-size: 1.14em;
   line-height: 1.35;
@@ -280,6 +290,11 @@ html {
 .ar-diagram--vertical {
   max-inline-size: 46rem;
   margin-inline: auto;
+}
+
+.ar-diagram p {
+  margin: 0;
+  max-inline-size: none;
 }
 
 .ar-diagram img {

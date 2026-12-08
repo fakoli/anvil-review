@@ -89,6 +89,7 @@ validation:
     unrecognized_links: warn
 
 nav:
+  - Home: index.md
   - Getting Started: getting-started.md
   - How It Works:
       - Architecture: architecture.md
