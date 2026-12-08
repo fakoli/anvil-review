@@ -120,33 +120,42 @@ class _RenderedHtmlAuditor(HTMLParser):
 
 
 def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
-    """Yield `(line_with_ending, in_fence)` respecting SuperFences options and container indent."""
-    open_char: str | None = None
-    open_len = 0
-    for line in text.splitlines(keepends=True):
-        stripped = line.rstrip("\r\n").lstrip()
-        if open_char is None:
-            match = _OPEN_FENCE_RE.match(stripped)
-            if match:
-                run, info = match.group(1), match.group(2)
-                unquoted_info = _QUOTED_SEGMENT_RE.sub("", info)
-                if not (run[0] == "`" and "`" in unquoted_info):
-                    open_char = run[0]
-                    open_len = len(run)
-                    yield line, True
-                    continue
-            yield line, False
-            continue
+    """Yield `(line_with_ending, in_fence)` matching SuperFences block boundaries."""
+    lines = text.splitlines(keepends=True)
+    n = len(lines)
+    idx = 0
+    while idx < n:
+        line = lines[idx]
+        expanded = line.rstrip("\r\n").expandtabs(4)
+        stripped = expanded.lstrip(" ")
+        indent = len(expanded) - len(stripped)
 
-        close_match = _CLOSE_FENCE_RE.match(stripped)
-        if (
-            close_match
-            and close_match.group(1)[0] == open_char
-            and len(close_match.group(1)) >= open_len
-        ):
-            open_char = None
-            open_len = 0
-        yield line, True
+        match = _OPEN_FENCE_RE.match(stripped)
+        if match:
+            run, info = match.group(1), match.group(2)
+            unquoted_info = _QUOTED_SEGMENT_RE.sub("", info)
+            if not (run[0] == "`" and "`" in unquoted_info):
+                close_idx = -1
+                for j in range(idx + 1, n):
+                    cand_exp = lines[j].rstrip("\r\n").expandtabs(4)
+                    cand_stripped = cand_exp.lstrip(" ")
+                    cand_indent = len(cand_exp) - len(cand_stripped)
+                    close_match = _CLOSE_FENCE_RE.match(cand_stripped)
+                    if (
+                        close_match
+                        and close_match.group(1) == run
+                        and cand_indent == indent
+                    ):
+                        close_idx = j
+                        break
+                if close_idx != -1:
+                    for k in range(idx, close_idx + 1):
+                        yield lines[k], True
+                    idx = close_idx + 1
+                    continue
+
+        yield line, False
+        idx += 1
 
 
 def _rewrite_line(line: str) -> str:

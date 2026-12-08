@@ -218,6 +218,12 @@ def test_escaped_marker_sanitizer_and_fail_closed_renderer_requirement(
     assert has_escaped is True
     assert sanitized == "Literal:\nANVIL_ESCAPED_LIST_MARKER item\n\nReal:\n- item"
 
+    sanitized_span, has_span_escaped = hooks._replace_escaped_list_markers(
+        "```inline\ncode```\n\nIntro:\n\\- literal"
+    )
+    assert has_span_escaped is True
+    assert sanitized_span == "```inline\ncode```\n\nIntro:\nANVIL_ESCAPED_LIST_MARKER literal"
+
     monkeypatch.setitem(sys.modules, "markdown", None)
     with pytest.raises(RuntimeError, match="Python-Markdown"):
         hooks.audit_page_collapsed_lists(
@@ -258,6 +264,17 @@ def test_collapsed_list_auditor_escaped_markers_with_markdown() -> None:
     assert mixed_issues == [
         "guide.md: collapsed Markdown list inside <p>: 'Real: - item'"
     ]
+
+    sf_cfg = {"markdown_extensions": ["pymdownx.superfences"], "mdx_configs": {}}
+    sf_md = md_lib.Markdown(extensions=["pymdownx.superfences"])
+    span_plus_escaped = "```inline\ncode```\n\nIntro:\n\\- literal"
+    span_html = sf_md.convert(span_plus_escaped)
+    assert (
+        hooks.audit_page_collapsed_lists(
+            span_html, page_markdown=span_plus_escaped, page_label="guide.md", config=sf_cfg
+        )
+        == []
+    )
 
 
 def test_hooks_log_warnings_for_page_and_site_issues(
