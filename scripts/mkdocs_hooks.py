@@ -19,6 +19,7 @@ _LOG = logging.getLogger("mkdocs.hooks")
 _REPO_BLOB_BASE = "https://github.com/fakoli/anvil-review/blob/main/"
 _OPEN_FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 _CLOSE_FENCE_RE = re.compile(r"^(`{3,}|~{3,})\s*$")
+_QUOTED_SEGMENT_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
 _REL_PARENT_LINK_RE = re.compile(r"\]\(\.\./([^)\s#]+(?:#[^)\s]*)?)\)")
 _COLLAPSED_LIST_LINE_RE = re.compile(r"^\s*(?:[-*+] |\d+\. )")
 _ESCAPED_LIST_LINE_RE = re.compile(
@@ -46,12 +47,12 @@ _VOID_TAGS = frozenset(
 
 
 class _RenderedHtmlAuditor(HTMLParser):
-    """Collect relative image sources and collapsed Markdown list lines from HTML."""
+    """Collect relative image sources and collapsed Markdown list snippets from HTML."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self.relative_imgs: list[str] = []
-        self.collapsed_lines: list[tuple[str, str]] = []
+        self.collapsed_lists: list[str] = []
         self._p_chunks: list[list[str]] = []
         self._p_child_depths: list[int] = []
 
@@ -63,7 +64,8 @@ class _RenderedHtmlAuditor(HTMLParser):
         snippet = " ".join(text.split())[:120]
         for line in lines[1:]:
             if _COLLAPSED_LIST_LINE_RE.match(line):
-                self.collapsed_lines.append((line.strip(), snippet))
+                self.collapsed_lists.append(snippet)
+                break
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
@@ -118,7 +120,7 @@ class _RenderedHtmlAuditor(HTMLParser):
 
 
 def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
-    """Yield `(line_with_ending, in_fence)` respecting fence chars, lengths, and container indent."""
+    """Yield `(line_with_ending, in_fence)` respecting SuperFences options and container indent."""
     open_char: str | None = None
     open_len = 0
     for line in text.splitlines(keepends=True):
@@ -127,7 +129,8 @@ def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
             match = _OPEN_FENCE_RE.match(stripped)
             if match:
                 run, info = match.group(1), match.group(2)
-                if not (run[0] == "`" and "`" in info):
+                unquoted_info = _QUOTED_SEGMENT_RE.sub("", info)
+                if not (run[0] == "`" and "`" in unquoted_info):
                     open_char = run[0]
                     open_len = len(run)
                     yield line, True
@@ -162,9 +165,9 @@ def on_page_markdown(markdown: str, **kwargs: object) -> str:
     )
 
 
-def _replace_escaped_list_markers(page_markdown: str) -> tuple[str, set[str]]:
+def _replace_escaped_list_markers(page_markdown: str) -> tuple[str, bool]:
     """Neutralize intentionally escaped list markers (`\\-`, `\\*`, `\\+`, `1\\.`) for auditing."""
-    escaped_lines: set[str] = set()
+    has_escaped = False
     out: list[str] = []
 
     for line, in_fence in _iter_lines_with_fence_state(page_markdown):
@@ -179,12 +182,11 @@ def _replace_escaped_list_markers(page_markdown: str) -> tuple[str, set[str]]:
             out.append(line)
             continue
 
-        prefix, bullet, number, rest = match.groups()
-        marker = bullet if bullet is not None else f"{number}."
-        escaped_lines.add(f"{marker}{rest}".strip())
+        prefix, _bullet, _number, rest = match.groups()
+        has_escaped = True
         out.append(f"{prefix}{_ESCAPED_MARKER_PLACEHOLDER}{rest}{ending}")
 
-    return "".join(out), escaped_lines
+    return "".join(out), has_escaped
 
 
 def audit_page_collapsed_lists(
@@ -199,34 +201,37 @@ def audit_page_collapsed_lists(
     auditor.feed(html)
     auditor.close()
 
-    findings = auditor.collapsed_lines
+    findings = auditor.collapsed_lists
     if not findings:
         return []
 
     if page_markdown is not None:
-        sanitized_md, escaped_lines = _replace_escaped_list_markers(page_markdown)
-        if escaped_lines:
+        sanitized_md, has_escaped = _replace_escaped_list_markers(page_markdown)
+        if has_escaped:
             try:
                 import markdown as md_lib  # type: ignore[import-not-found]
-            except ImportError:
-                findings = [item for item in findings if item[0] not in escaped_lines]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Python-Markdown ('markdown') is required to audit pages containing "
+                    "escaped list markers."
+                ) from exc
+
+            if config and config.get("markdown_extensions") is not None:
+                md = md_lib.Markdown(
+                    extensions=list(config["markdown_extensions"]),  # type: ignore[arg-type]
+                    extension_configs=dict(config.get("mdx_configs") or {}),  # type: ignore[arg-type]
+                )
             else:
-                if config and config.get("markdown_extensions") is not None:
-                    md = md_lib.Markdown(
-                        extensions=list(config["markdown_extensions"]),  # type: ignore[arg-type]
-                        extension_configs=dict(config.get("mdx_configs") or {}),  # type: ignore[arg-type]
-                    )
-                else:
-                    md = md_lib.Markdown()
-                re_rendered = md.convert(sanitized_md)
-                re_auditor = _RenderedHtmlAuditor()
-                re_auditor.feed(re_rendered)
-                re_auditor.close()
-                findings = re_auditor.collapsed_lines
+                md = md_lib.Markdown()
+            re_rendered = md.convert(sanitized_md)
+            re_auditor = _RenderedHtmlAuditor()
+            re_auditor.feed(re_rendered)
+            re_auditor.close()
+            findings = re_auditor.collapsed_lists
 
     return [
         f"{page_label}: collapsed Markdown list inside <p>: {snippet!r}"
-        for _, snippet in findings
+        for snippet in findings
     ]
 
 

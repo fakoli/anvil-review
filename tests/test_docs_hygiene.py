@@ -6,7 +6,10 @@ import importlib.util
 import logging
 import pathlib
 import re
+import sys
 from types import ModuleType, SimpleNamespace
+
+import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS_DIR = REPO_ROOT / "docs"
@@ -107,19 +110,37 @@ def test_no_ascii_box_frame_diagrams_in_docs() -> None:
     assert not violations, "ASCII box-frame diagram characters found in docs:\n" + "\n".join(violations)
 
 
-def test_on_page_markdown_preserves_list_indented_fenced_code() -> None:
-    """Parent-relative links inside 4-space-indented fenced blocks stay literal."""
+def test_on_page_markdown_handles_superfences_backtick_titles_and_inline_code() -> None:
+    """Preserve links inside list-indented and backtick-titled fences while keeping inline spans open."""
     hooks = _load_mkdocs_hooks()
-    source = (
+
+    list_indented = (
         "- Example:\n\n"
         "    ```markdown\n"
         "    [Readme](../README.md)\n"
         "    ```\n\n"
         "[Live](../README.md)\n"
     )
-    rewritten = hooks.on_page_markdown(source)
+    rewritten = hooks.on_page_markdown(list_indented)
     assert "    [Readme](../README.md)" in rewritten
     assert "[Live](https://github.com/fakoli/anvil-review/blob/main/README.md)" in rewritten
+
+    backtick_title = (
+        '```text title="a`b"\n'
+        "[Readme](../README.md)\n"
+        "```\n\n"
+        "[Live](../README.md)\n"
+    )
+    rewritten_title = hooks.on_page_markdown(backtick_title)
+    assert "[Readme](../README.md)" in rewritten_title
+    assert "[Live](https://github.com/fakoli/anvil-review/blob/main/README.md)" in rewritten_title
+
+    inline_ticks = "```inline``` [Live](../README.md)\n"
+    rewritten_inline = hooks.on_page_markdown(inline_ticks)
+    assert (
+        rewritten_inline
+        == "```inline``` [Live](https://github.com/fakoli/anvil-review/blob/main/README.md)\n"
+    )
 
 
 def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_ones(
@@ -157,8 +178,8 @@ def test_rendered_site_auditor_flags_broken_relative_images_and_accepts_valid_on
     ]
 
 
-def test_collapsed_list_auditor_handles_code_spans_entities_and_escaped_markers() -> None:
-    """Collapsed-list audit skips inline children, entities, and escaped markers while catching collapses."""
+def test_collapsed_list_auditor_handles_inline_children_and_entities() -> None:
+    """Collapsed-list audit skips inline children and entities while catching real collapses."""
     hooks = _load_mkdocs_hooks()
 
     valid_html = (
@@ -174,29 +195,6 @@ def test_collapsed_list_auditor_handles_code_spans_entities_and_escaped_markers(
     )
     assert hooks.audit_page_collapsed_lists(valid_html, page_label="index.md") == []
 
-    escaped_cases = [
-        ("Intro:\n\\- literal hyphen", "<p>Intro:\n- literal hyphen</p>"),
-        ("Intro:\n\\* literal star", "<p>Intro:\n* literal star</p>"),
-        ("Intro:\n\\+ literal plus", "<p>Intro:\n+ literal plus</p>"),
-        ("Intro:\n1\\. literal number", "<p>Intro:\n1. literal number</p>"),
-    ]
-    for raw_md, rendered_html in escaped_cases:
-        assert (
-            hooks.audit_page_collapsed_lists(
-                rendered_html, page_markdown=raw_md, page_label="guide.md"
-            )
-            == []
-        )
-
-    mixed_md = "Intro:\n\\- literal hyphen\n\nReal:\n- collapsed item"
-    mixed_html = "<p>Intro:\n- literal hyphen</p>\n<p>Real:\n- collapsed item</p>"
-    mixed_issues = hooks.audit_page_collapsed_lists(
-        mixed_html, page_markdown=mixed_md, page_label="guide.md"
-    )
-    assert mixed_issues == [
-        "guide.md: collapsed Markdown list inside <p>: 'Real: - collapsed item'"
-    ]
-
     collapsed_html = (
         "<p><strong>Requirements:</strong>\n- First item</p>"
         "<p>Prose:\n+ First item</p>"
@@ -210,8 +208,60 @@ def test_collapsed_list_auditor_handles_code_spans_entities_and_escaped_markers(
     assert all("collapsed Markdown list inside <p>" in item for item in issues)
 
 
+def test_escaped_marker_sanitizer_and_fail_closed_renderer_requirement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Escaped marker sanitization stays occurrence-exact and fails closed without `markdown`."""
+    hooks = _load_mkdocs_hooks()
+
+    sanitized, has_escaped = hooks._replace_escaped_list_markers("Literal:\n\\- item\n\nReal:\n- item")
+    assert has_escaped is True
+    assert sanitized == "Literal:\nANVIL_ESCAPED_LIST_MARKER item\n\nReal:\n- item"
+
+    monkeypatch.setitem(sys.modules, "markdown", None)
+    with pytest.raises(RuntimeError, match="Python-Markdown"):
+        hooks.audit_page_collapsed_lists(
+            "<p>Literal:\n- item</p>",
+            page_markdown="Literal:\n\\- item",
+            page_label="guide.md",
+        )
+
+
+def test_collapsed_list_auditor_escaped_markers_with_markdown() -> None:
+    """With `markdown` installed, escaped markers never suppress later genuinely collapsed lists."""
+    md_lib = pytest.importorskip("markdown")
+    hooks = _load_mkdocs_hooks()
+    md = md_lib.Markdown()
+
+    for raw_md in (
+        "Intro:\n\\- literal hyphen",
+        "Intro:\n\\- **literal**",
+        "Intro:\n\\* star",
+        "Intro:\n\\+ plus",
+        "Intro:\n1\\. num",
+    ):
+        md.reset()
+        rendered_html = md.convert(raw_md)
+        assert (
+            hooks.audit_page_collapsed_lists(
+                rendered_html, page_markdown=raw_md, page_label="guide.md"
+            )
+            == []
+        )
+
+    mixed_md = "Literal:\n\\- item\n\nReal:\n- item"
+    md.reset()
+    mixed_html = md.convert(mixed_md)
+    mixed_issues = hooks.audit_page_collapsed_lists(
+        mixed_html, page_markdown=mixed_md, page_label="guide.md"
+    )
+    assert mixed_issues == [
+        "guide.md: collapsed Markdown list inside <p>: 'Real: - item'"
+    ]
+
+
 def test_hooks_log_warnings_for_page_and_site_issues(
-    tmp_path: pathlib.Path, caplog: object
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """`on_page_content` and `on_post_build` log warnings so `--strict` fails on violations."""
     hooks = _load_mkdocs_hooks()
@@ -225,16 +275,6 @@ def test_hooks_log_warnings_for_page_and_site_issues(
     assert any("img/missing.png" in record.getMessage() for record in caplog.records)
 
     caplog.clear()
-    escaped_html = "<p>Intro:\n- literal item</p>"
-    with caplog.at_level(logging.WARNING, logger="mkdocs.hooks"):
-        returned = hooks.on_page_content(
-            escaped_html,
-            page=SimpleNamespace(markdown="Intro:\n\\- literal item", file=SimpleNamespace(src_uri="guide.md")),
-            config={},
-        )
-    assert returned == escaped_html
-    assert not caplog.records
-
     collapsed_html = "<p>Intro:\n- collapsed item</p>"
     with caplog.at_level(logging.WARNING, logger="mkdocs.hooks"):
         returned = hooks.on_page_content(
