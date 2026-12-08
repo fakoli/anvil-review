@@ -12,9 +12,9 @@ MKDOCS_CONFIG = REPO_ROOT / "mkdocs.yml"
 
 _OPEN_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _CLOSE_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*$")
-_RAW_IMG_RE = re.compile(r"""<img\b[^>]*\bsrc=["']img/""", re.IGNORECASE)
-_LIST_START_RE = re.compile(r"^(?:- |\* |\d+\. )")
-_NON_PROSE_PREV_RE = re.compile(r"^(?:- |\* |\d+\. |#|>|<|\||<!--|[-*_]{3,}$)")
+_RAW_IMG_RE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*["']img/[^>]*>""", re.IGNORECASE)
+_LIST_START_RE = re.compile(r"^\s{0,3}(?:[-*+] |\d+\. )")
+_NON_PROSE_PREV_RE = re.compile(r"^(?:[-*+] |\d+\. |#|>|<|\||<!--|[-*_]{3,}$)")
 _BLOCK_BREAK_RE = re.compile(r"^(?:#|>|<|\||<!--|[-*_]{3,}$)")
 _GRID_COLS_RE = re.compile(r"grid-template-columns\s*:\s*([^;]+);", re.IGNORECASE)
 _MINMAX_RE = re.compile(r"minmax\([^()]*(?:\([^()]*\)[^()]*)*\)", re.IGNORECASE)
@@ -28,11 +28,19 @@ def _iter_docs_markdown() -> list[pathlib.Path]:
 
 
 def _strip_code_fences(lines: list[str]) -> list[tuple[int, str]]:
-    """Return `(1-based line number, line text)` pairs outside CommonMark code fences."""
+    """Return `(1-based line number, line text)` pairs outside YAML frontmatter and code fences."""
+    start_idx = 0
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() in ("---", "..."):
+                start_idx = idx + 1
+                break
+
     kept: list[tuple[int, str]] = []
     open_char: str | None = None
     open_len = 0
-    for line_no, line in enumerate(lines, 1):
+    for line_no in range(start_idx + 1, len(lines) + 1):
+        line = lines[line_no - 1]
         if open_char is None:
             match = _OPEN_FENCE_RE.match(line)
             if match:
@@ -55,11 +63,116 @@ def _strip_code_fences(lines: list[str]) -> list[tuple[int, str]]:
     return kept
 
 
+def _blank_inline_code_spans(text: str) -> str:
+    """Replace CommonMark backtick code spans with spaces while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\\":
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+
+        run_end = i
+        while run_end < n and text[run_end] == "`":
+            run_end += 1
+        tick_len = run_end - i
+
+        search = run_end
+        close_start = -1
+        while search < n:
+            if text[search] == "`":
+                c_end = search
+                while c_end < n and text[c_end] == "`":
+                    c_end += 1
+                if c_end - search == tick_len:
+                    close_start = search
+                    close_end = c_end
+                    break
+                search = c_end
+            else:
+                search += 1
+
+        if close_start != -1:
+            span = text[i:close_end]
+            out.append("".join("\n" if ch == "\n" else " " for ch in span))
+            i = close_end
+        else:
+            out.append(text[i:run_end])
+            i = run_end
+    return "".join(out)
+
+
+def _iter_non_code_paragraphs(lines: list[str]) -> list[tuple[int, str]]:
+    """Yield `(start_line_no, block_text)` for contiguous prose/HTML blocks outside fenced and indented code."""
+    blocks: list[tuple[int, str]] = []
+    current_lines: list[str] = []
+    block_start = 0
+    prev_line_no = 0
+    prev_blank = True
+    in_list = False
+    in_indented_code = False
+
+    def _flush() -> None:
+        nonlocal current_lines, block_start
+        if current_lines:
+            blocks.append((block_start, "\n".join(current_lines)))
+            current_lines = []
+            block_start = 0
+
+    for line_no, line in _strip_code_fences(lines):
+        if line_no != prev_line_no + 1:
+            _flush()
+            in_list = False
+            in_indented_code = False
+            prev_blank = True
+
+        stripped = line.strip()
+        is_indented = line.startswith(("    ", "\t"))
+
+        if not stripped:
+            _flush()
+            in_list = False
+            in_indented_code = False
+            prev_blank = True
+        elif in_indented_code and is_indented:
+            pass
+        elif not in_list and prev_blank and is_indented:
+            _flush()
+            in_indented_code = True
+        else:
+            in_indented_code = False
+            if _LIST_START_RE.match(line):
+                in_list = True
+            elif in_list and (line.startswith((" ", "\t")) or not _BLOCK_BREAK_RE.match(stripped)):
+                in_list = True
+            else:
+                in_list = False
+
+            if not current_lines:
+                block_start = line_no
+            current_lines.append(line)
+            prev_blank = False
+
+        prev_line_no = line_no
+
+    _flush()
+    return blocks
+
+
 def _find_raw_html_relative_imgs(lines: list[str], *, filename: str) -> list[str]:
     violations: list[str] = []
-    for line_no, line in _strip_code_fences(lines):
-        if _RAW_IMG_RE.search(line):
-            violations.append(f"{filename}:{line_no}: {line.strip()}")
+    for block_start, block_text in _iter_non_code_paragraphs(lines):
+        sanitized = _blank_inline_code_spans(block_text)
+        for match in _RAW_IMG_RE.finditer(sanitized):
+            line_no = block_start + sanitized[: match.start()].count("\n")
+            snippet = " ".join(match.group(0).split())
+            violations.append(f"{filename}:{line_no}: {snippet}")
     return violations
 
 
@@ -84,10 +197,9 @@ def _find_collapsed_markdown_lists(lines: list[str], *, filename: str) -> list[s
                 and prev_stripped
                 and not _NON_PROSE_PREV_RE.match(prev_stripped)
                 and not prev_stripped.endswith("-->")
-                and not prev_raw.startswith("  ")
             ):
                 violations.append(
-                    f"{filename}:{line_no}: {prev_stripped[:60]!r} -> {line[:60]!r}"
+                    f"{filename}:{line_no}: {prev_stripped[:60]!r} -> {stripped[:60]!r}"
                 )
             in_list = True
         elif in_list and (line.startswith((" ", "\t")) or not _BLOCK_BREAK_RE.match(stripped)):
@@ -209,8 +321,27 @@ def test_fence_tracker_respects_delimiter_and_length() -> None:
     ]
 
 
-def test_collapsed_list_detector_allows_lazy_continuations() -> None:
-    """Wrapped list items stay valid while new lists jammed against prose still fail."""
+def test_raw_image_scanner_ignores_code_and_catches_multiline_tags() -> None:
+    """Inline code spans and indented code blocks pass while multiline <img> tags still fail."""
+    code_examples = [
+        'Use `<img src="img/example.png">` inside index.',
+        "",
+        '    <img src="img/indented-example.png">',
+    ]
+    assert _find_raw_html_relative_imgs(code_examples, filename="doc.md") == []
+
+    multiline_img = [
+        "<img",
+        '  alt="Architecture diagram"',
+        '  src="img/logo.svg">',
+    ]
+    assert _find_raw_html_relative_imgs(multiline_img, filename="doc.md") == [
+        'doc.md:1: <img alt="Architecture diagram" src="img/logo.svg">'
+    ]
+
+
+def test_collapsed_list_detector_handles_markers_indent_and_continuations() -> None:
+    """Wrapped lists stay valid while `+` and indented top-level lists after prose still fail."""
     wrapped_list = [
         "- First item",
         "continued text",
@@ -218,10 +349,24 @@ def test_collapsed_list_detector_allows_lazy_continuations() -> None:
     ]
     assert _find_collapsed_markdown_lists(wrapped_list, filename="doc.md") == []
 
-    collapsed_list = [
-        "Prose lead-in:",
-        "- First item",
+    nested_list = [
+        "- Parent item",
+        "  - Nested child",
     ]
-    assert _find_collapsed_markdown_lists(collapsed_list, filename="doc.md") == [
-        "doc.md:2: 'Prose lead-in:' -> '- First item'"
+    assert _find_collapsed_markdown_lists(nested_list, filename="doc.md") == []
+
+    plus_collapsed = [
+        "Prose:",
+        "+ First item",
+    ]
+    assert _find_collapsed_markdown_lists(plus_collapsed, filename="doc.md") == [
+        "doc.md:2: 'Prose:' -> '+ First item'"
+    ]
+
+    indented_collapsed = [
+        "Prose:",
+        "  - First item",
+    ]
+    assert _find_collapsed_markdown_lists(indented_collapsed, filename="doc.md") == [
+        "doc.md:2: 'Prose:' -> '- First item'"
     ]
