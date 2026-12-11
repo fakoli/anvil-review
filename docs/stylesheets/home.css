@@ -413,3 +413,21 @@
   letter-spacing: 0.06em;
   color: var(--ar-text-muted);
 }
+
+.ar-demo-player {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: var(--ar-radius-md);
+  background: var(--ink-950);
+}
+
+.ar-demo-transcript {
+  margin-top: 1rem;
+  max-width: 70ch;
+}
+
+.ar-demo-transcript summary {
+  cursor: pointer;
+  color: var(--ar-accent-text);
+}
