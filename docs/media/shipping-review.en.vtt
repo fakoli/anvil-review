@@ -1,32 +1,45 @@
 WEBVTT
 
 00:00:00.000 --> 00:00:04.200
-A one-character change adds a $5.99 shipping fee.
+One character adds a $5.99 shipping fee.
 
-00:00:04.200 --> 00:00:11.000
-The rule promises free shipping on $50 orders.
+00:00:04.200 --> 00:00:07.739
+Shipping should be free on orders of $50 or
+more.
+
+00:00:07.739 --> 00:00:11.000
 The new comparison excludes exactly $50.
 
 00:00:11.000 --> 00:00:14.100
-Anvil Review checks the diff between two commits.
-The wait for the reviewers is shortened.
+Anvil Review checks the diff.
 
-00:00:14.100 --> 00:00:17.500
-The independent judge requests changes.
-One blocker survives verification.
+00:00:14.100 --> 00:00:15.789
+The judge requests changes.
 
-00:00:17.500 --> 00:00:22.800
-The CLI validates the Case File.
+00:00:15.789 --> 00:00:17.500
+One blocker remains.
+
+00:00:17.500 --> 00:00:19.941
+The command line validates the Case File.
+
+00:00:19.941 --> 00:00:22.800
 All six checks pass.
 
 00:00:22.800 --> 00:00:28.000
-The Case File shows the verified finding
-and the evidence at shipping.py, line 3.
+The Case File points to line three and explains
+the boundary error.
 
-00:00:28.000 --> 00:00:36.000
-A fresh review on PR #22 classifies the bug as should-fix.
-GitHub Actions posts Anvil Review’s summary.
+00:00:28.000 --> 00:00:31.846
+A fresh review of the same change marks it as
+should-fix.
 
-00:00:36.000 --> 00:00:44.000
-On the changed line, the reviewer explains the $5.99 charge
-and suggests restoring the inclusive comparison.
+00:00:31.846 --> 00:00:36.000
+GitHub Actions posts the summary on PR #22.
+
+00:00:36.000 --> 00:00:39.267
+On the changed line, the reviewer shows why the
+fee applies
+
+00:00:39.267 --> 00:00:44.000
+and suggests restoring the greater-than-or-equal
+comparison.
