@@ -26,6 +26,7 @@ hide:
       </p>
       <div class="ar-actions">
         <a class="ar-btn ar-btn--primary" href="getting-started/">Get started</a>
+        <a class="ar-btn ar-btn--ghost" href="#demo">Watch the demo</a>
         <a class="ar-btn ar-btn--ghost" href="architecture/">How it works</a>
         <a class="ar-btn ar-btn--ghost" href="https://github.com/fakoli/anvil-review">GitHub</a>
       </div>
@@ -43,6 +44,27 @@ hide:
     <figure class="ar-art-frame">
       <img src="img/hero-banner.png" alt="Anvil Review visual showing code diff streams passing into an anvil and verification prism">
     </figure>
+  </div>
+</section>
+
+<section class="ar-band" id="demo" aria-labelledby="demo-title">
+  <div class="ar-wrap">
+    <div class="ar-head">
+      <h2 id="demo-title">The $5.99 shipping bug</h2>
+      <p>Watch a real terminal review, then preview its pull request summary and inline finding. Silent walkthrough · 44 seconds.</p>
+    </div>
+    <video class="ar-demo-player" controls playsinline preload="none" width="1280" height="720"
+           aria-labelledby="demo-title" poster="media/shipping-review-poster.webp">
+      <source src="media/shipping-review.mp4" type="video/mp4">
+      <track kind="captions" src="media/shipping-review.en.vtt" srclang="en" label="English">
+      <a href="media/shipping-review.mp4">Download the walkthrough (MP4)</a>
+    </video>
+    <details class="ar-demo-transcript">
+      <summary>Read the walkthrough</summary>
+      <p>Shipping is free on orders of $50 or more. The diff changes <code>&gt;= 5000</code> to <code>&gt; 5000</code>, so a $50 order now incurs a $5.99 fee.</p>
+      <p>In the terminal, <code>anvil-review run</code> reviews the diff. The judge requests changes with one blocker. <code>anvil-review validate</code> passes all six Case File checks.</p>
+      <p>The pull request summary gives the verdict. The inline finding on <code>shipping.py:3</code> cites the free-shipping rule and suggests restoring <code>&gt;=</code>.</p>
+    </details>
   </div>
 </section>
 
