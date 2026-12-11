@@ -1,45 +1,64 @@
 WEBVTT
 
 00:00:00.000 --> 00:00:05.000
-GitHub PR #19 links the README to the published site.
-There are three ways to start a review.
+There are three ways to start an Anvil Review.
 
 00:00:05.000 --> 00:00:08.500
-In Pi, the developer asks the coding agent
-to review the checked-out PR.
+First, ask Pi to review the pull request.
 
 00:00:08.500 --> 00:00:15.000
-Pi calls Anvil Review on the diff between two commits.
-The wait for reviewers is shortened.
+Pi runs Anvil Review on the diff between the two
+commits.
 
-00:00:15.000 --> 00:00:21.000
-The independent judge approves the change.
+00:00:15.000 --> 00:00:17.639
+An independent judge approves the change.
+
+00:00:17.639 --> 00:00:21.000
 Pi reports zero verified findings.
 
-00:00:21.000 --> 00:00:30.000
-A local replay of the PR opening queues a review.
-The service finishes round one at the PR head.
+00:00:21.000 --> 00:00:25.011
+Next, a local replay shows what happens when a
+pull request opens.
 
-00:00:30.000 --> 00:00:39.000
-A sample comment containing @anvil-review
-requests another review of the same commit.
+00:00:25.011 --> 00:00:30.000
+The webhook starts round one.
 
-00:00:39.000 --> 00:00:45.000
-The Case File keeps both rounds.
-Each finished with an Approve verdict.
+00:00:30.000 --> 00:00:33.688
+For an on-demand review, mention @anvil-review
+in a comment.
 
-00:00:45.000 --> 00:00:50.000
-On demo PR #22, a one-line change
-breaks free shipping for $50 orders.
+00:00:33.688 --> 00:00:39.000
+This replay starts a second round on the same
+commit.
 
-00:00:50.000 --> 00:00:58.000
-GitHub Actions posts Anvil Review’s summary.
-The verdict is Changes Requested, with one should-fix finding.
+00:00:39.000 --> 00:00:40.913
+The Case File keeps both verdicts.
 
-00:00:58.000 --> 00:01:08.000
-The inline comment on shipping.py, line 3, explains the $5.99 fee
-and suggests restoring the inclusive comparison.
+00:00:40.913 --> 00:00:45.000
+Each round approved the change.
 
-00:01:08.000 --> 00:01:12.000
-The demo PR closes without merging.
-Both review comments remain on GitHub.
+00:00:45.000 --> 00:00:46.656
+Now look at PR #22.
+
+00:00:46.656 --> 00:00:50.000
+A one-line change breaks free shipping.
+
+00:00:50.000 --> 00:00:52.927
+GitHub Actions posts the Anvil Review summary.
+
+00:00:52.927 --> 00:00:58.000
+The verdict is changes requested, with one
+finding.
+
+00:00:58.000 --> 00:01:03.947
+On line three, the reviewer explains why a $50
+order now costs $5.99 to ship.
+
+00:01:03.947 --> 00:01:08.000
+Restoring the inclusive comparison fixes it.
+
+00:01:08.000 --> 00:01:09.840
+The demo closed without merging.
+
+00:01:09.840 --> 00:01:12.000
+Both comments are still public.

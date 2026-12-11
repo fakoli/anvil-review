@@ -51,7 +51,7 @@ hide:
   <div class="ar-wrap">
     <div class="ar-head">
       <h2 id="demo-title">Three ways to review a pull request</h2>
-      <p>Start in Pi, review a PR when it opens, or ask for another pass with <code>@anvil-review</code>. Then see what the reviewer posts when a one-line change breaks free shipping. Silent walkthrough · 72 seconds.</p>
+      <p>Watch Pi run a review, then follow local replays of a PR opening and an <code>@anvil-review</code> comment. On a separate PR, see the finding GitHub Actions posted when a one-line change broke free shipping. Narrated walkthrough · 72 seconds.</p>
     </div>
     <video class="ar-demo-player" controls playsinline preload="none" width="1280" height="720"
            aria-labelledby="demo-title" poster="media/github-review-poster.webp">
@@ -67,7 +67,7 @@ hide:
       <p>On a separate demo PR, changing <code>&gt;=</code> to <code>&gt;</code> adds a $5.99 shipping fee to $50 orders. GitHub Actions posts Anvil Review’s <em>Changes Requested</em> summary and a finding on line 3 with the suggested fix. The demo PR closed without merging.</p>
     </details>
     <details class="ar-demo-example">
-      <summary id="shipping-demo-title">Follow the $5.99 shipping bug from terminal to PR (44 seconds)</summary>
+      <summary id="shipping-demo-title">Follow the $5.99 shipping bug from terminal to PR (narrated, 44 seconds)</summary>
       <video class="ar-demo-player" controls playsinline preload="none" width="1280" height="720"
              aria-labelledby="shipping-demo-title" poster="media/shipping-review-poster.webp">
         <source src="media/shipping-review.mp4" type="video/mp4">
