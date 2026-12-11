@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import re
+import shutil
 from collections.abc import Iterator, Mapping
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
@@ -306,6 +307,9 @@ def on_page_content(
 def on_post_build(config: Mapping[str, object], **kwargs: object) -> None:
     """Warn via ``mkdocs.hooks`` logger so ``mkdocs build --strict`` fails on broken images."""
     del kwargs
-    site_dir = config["site_dir"]
-    for issue in audit_rendered_site_images(pathlib.Path(str(site_dir))):
+    site_dir = pathlib.Path(str(config["site_dir"]))
+    # Keep renderer URLs intact, including the Markdown report downloads.
+    archive = pathlib.Path(__file__).resolve().parents[1] / "published-cases"
+    shutil.copytree(archive, site_dir / "cases", dirs_exist_ok=True)
+    for issue in audit_rendered_site_images(site_dir):
         _LOG.warning("Docs hygiene check failed: %s", issue)

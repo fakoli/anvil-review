@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Round 1 Skeptical Verification Judge · Anvil Review</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<p><a href="../case.html">&larr; Back to Case File</a></p>
+<div class="card"><h1>Skeptical Verification Judge</h1>
+<p class="meta">Round 1 · Head <code>a8595235cebb</code> · Harness <code>pi</code> · Model <code>anvil/llm.primary</code> · Effort <code>low</code> · Exit 0 · 4.82s</p></div>
+<div class="card"><h3>Recommendation: Changes Requested</h3>
+<h2>Verification Summary</h2>
+<p>Verified against the pre-staged snapshot of <code>shipping.py</code> (head): the diff changes the free-shipping threshold from <code>subtotal_cents &gt;= 5000</code> to <code>subtotal_cents &gt; 5000</code>, while the docstring on line 2 states the contract: <em>&quot;Shipping is free on orders of $50 or more.&quot;</em></p>
+<p><strong>Confirmed defect (<code>shipping.py:3</code>):</strong> an order of exactly $50.00 (5000 cents) no longer qualifies for free shipping — the condition <code>5000 &gt; 5000</code> is false, so the function returns <code>599</code> instead of <code>0</code>. This silently breaks the documented contract and charges a customer $5.99 on a $50.00 order. No in-repo callers exist beyond the definition (Stage 0 caller scan), so nothing else contradicts the docstring; the docstring remains the authoritative contract. The fix is to restore <code>&gt;=</code> (or, if the intent genuinely changed to &quot;over $50&quot;, update the docstring — but &quot;or more&quot; clearly implies <code>&gt;=</code>).</p>
+<p>Severity calibrated to <code>should_fix</code>: a concrete, reproducible logic regression introduced by this diff, but confined to a single boundary value with no in-repo callers demonstrating downstream breakage.</p>
+<h2>Blockers</h2>
+<p>None.</p>
+<h2>Should Fix</h2>
+<ul>
+<li><strong>[new inline] <code>shipping.py:3</code> (RIGHT)</strong> Off-by-one: orders of exactly $50 (5000 cents) are charged $5.99 shipping, contradicting the &#x27;free on $50 or more&#x27; docstring — A customer ordering exactly $50.00 is charged a $5.99 shipping fee despite the documented free-shipping contract for orders of $50 or more. This is a customer-facing pricing regression introduced by this PR, and code now disagrees with its own documented contract.</li>
+</ul>
+<h2>Subtract / Simplify</h2>
+<p>None.</p>
+<h2>Nits</h2>
+<p>None.</p>
+<h2>Dropped on verification</h2>
+<p>None.</p>
+<p>ANVIL_REVIEW_SUMMARY: recommendation=Changes Requested blockers=0 should_fix=1 subtract=0 nits=0 dropped=0</p></div>
+</body>
+</html>

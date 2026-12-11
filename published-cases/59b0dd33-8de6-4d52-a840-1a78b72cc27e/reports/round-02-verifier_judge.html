@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Round 2 Skeptical Verification Judge · Anvil Review</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<p><a href="../case.html">&larr; Back to Case File</a></p>
+<div class="card"><h1>Skeptical Verification Judge</h1>
+<p class="meta">Round 2 · Head <code>a8595235cebb</code> · Harness <code>pi</code> · Model <code>anvil/llm.primary</code> · Effort <code>low</code> · Exit 0 · 4.28s</p></div>
+<div class="card"><h3>Recommendation: Changes Requested</h3>
+<p>The diff changes the free-shipping threshold in <code>shipping.py:3</code> from <code>subtotal_cents &gt;= 5000</code> to <code>subtotal_cents &gt; 5000</code>. The docstring contract (&#x27;Shipping is free on orders of $50 or more&#x27;) is violated at exactly $50.00: an order of 5000 cents now falls through to <code>return 599</code> and is charged shipping. This is a concrete, customer-facing pricing regression introduced by the changed line, confirmed against the repository source. Fix: restore <code>&gt;=</code>.</p>
+<h2>Blockers</h2>
+<p>None.</p>
+<h2>Should Fix</h2>
+<ul>
+<li><strong>[new inline] <code>shipping.py:3</code> (RIGHT)</strong> Off-by-one: orders of exactly $50 (5000 cents) are charged $5.99 shipping, contradicting the &#x27;free on $50 or more&#x27; docstring — A customer ordering exactly $50.00 is charged a $5.99 shipping fee, violating the documented free-shipping contract. This is a customer-facing pricing regression introduced by this PR.</li>
+</ul>
+<h2>Subtract / Simplify</h2>
+<p>None.</p>
+<h2>Nits</h2>
+<p>None.</p>
+<h2>Resolved Since Prior Round</h2>
+<ul>
+<li><code>shipping.py:3</code> Off-by-one: orders of exactly $50 (5000 cents) are charged $5.99 shipping, contradicting the &#x27;free on $50 or more&#x27; docstring</li>
+</ul>
+<h2>Dropped on verification</h2>
+<p>None.</p>
+<p>ANVIL_REVIEW_SUMMARY: recommendation=Changes Requested blockers=0 should_fix=1 subtract=0 nits=0 dropped=0</p></div>
+</body>
+</html>

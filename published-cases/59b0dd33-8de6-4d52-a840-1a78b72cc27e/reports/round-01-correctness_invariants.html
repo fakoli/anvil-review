@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Round 1 Code Correctness &amp; Invariants · Anvil Review</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<p><a href="../case.html">&larr; Back to Case File</a></p>
+<div class="card"><h1>Code Correctness &amp; Invariants</h1>
+<p class="meta">Round 1 · Head <code>a8595235cebb</code> · Harness <code>pi</code> · Model <code>anvil/llm.primary</code> · Effort <code>low</code> · Exit 0 · 4.07s</p></div>
+<div class="card"><h2>Analysis</h2>
+<p>The diff changes the free-shipping threshold from <code>&gt;= 5000</code> to <code>&gt; 5000</code>. The docstring on <code>shipping.py:2</code> states shipping is free on orders of <strong>$50 or more</strong> — i.e., exactly $50 (5000 cents) should qualify.</p>
+<p><strong>Defect: off-by-one at the exact threshold.</strong></p>
+<ul>
+<li><code>shipping.py:3</code> — <code>if subtotal_cents &gt; 5000:</code> — for <code>subtotal_cents == 5000</code> (an order of exactly $50.00), the condition is false, so control falls through to <code>shipping.py:5</code> and returns <code>599</code>. The base version (<code>&gt;= 5000</code>) returned <code>0</code>, matching the docstring.</li>
+<li>No callers within the repo were found referencing <code>shipping_fee</code> (Stage 0 caller scan: only the definition), but any downstream consumer relying on the documented contract will now charge $5.99 shipping on a $50.00 order.</li>
+</ul>
+<p><strong>Edge cases traced (otherwise clean):</strong></p>
+<ul>
+<li><code>subtotal_cents == 0</code> → 599 (correct, charge shipping on empty/zero order).</li>
+<li>Negative <code>subtotal_cents</code> (malformed input, e.g. from a refund-adjusted subtotal) → 599; no clamping, but this behavior is unchanged from base and out of scope for this hunk.</li>
+<li>No mutable defaults, closures, exception paths, or resource handling in this file.</li>
+</ul>
+<p>This is a behavior regression introduced by this PR and contradicts the function&#x27;s own documented invariant. Either the comparison should remain <code>&gt;= 5000</code>, or — if the intent genuinely changed — the docstring must be updated to &quot;over $50&quot; and callers/tests notified. As it stands, code and docstring disagree.</p>
+<p>CANDIDATE_CLAIMS_JSON</p>
+<pre><code class="language-json">[{&quot;path&quot;:&quot;shipping.py&quot;,&quot;side&quot;:&quot;RIGHT&quot;,&quot;line_start&quot;:3,&quot;line_end&quot;:3,&quot;severity&quot;:&quot;should_fix&quot;,&quot;category&quot;:&quot;correctness&quot;,&quot;title&quot;:&quot;Threshold off-by-one: order of exactly $50 (5000 cents) is charged 599, contradicting &#x27;free on $50 or more&#x27; docstring&quot;}]</code></pre></div>
+</body>
+</html>

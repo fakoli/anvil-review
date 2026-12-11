@@ -29,17 +29,16 @@ All six checks pass.
 The Case File points to line three and explains
 the boundary error.
 
-00:00:28.000 --> 00:00:31.846
-A fresh review of the same change marks it as
-should-fix.
+00:00:28.000 --> 00:00:31.881
+The GitHub app reviews the same diff on pull
+request twenty-six.
 
-00:00:31.846 --> 00:00:36.000
-GitHub Actions posts the summary on PR #22.
+00:00:31.881 --> 00:00:36.000
+It marks the boundary bug as should-fix.
 
-00:00:36.000 --> 00:00:39.267
-On the changed line, the reviewer shows why the
-fee applies
+00:00:36.000 --> 00:00:38.768
+The app posts its evidence right on line three.
 
-00:00:39.267 --> 00:00:44.000
-and suggests restoring the greater-than-or-equal
-comparison.
+00:00:38.768 --> 00:00:44.000
+Restore greater than or equal to give $50 orders
+free shipping.

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Round 1 Contracts &amp; Simplicity · Anvil Review</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<p><a href="../case.html">&larr; Back to Case File</a></p>
+<div class="card"><h1>Contracts &amp; Simplicity</h1>
+<p class="meta">Round 1 · Head <code>a8595235cebb</code> · Harness <code>pi</code> · Model <code>anvil/llm.primary</code> · Effort <code>low</code> · Exit 0 · 3.90s</p></div>
+<div class="card"><h2>Stage 2 Analysis — Contracts, Hygiene &amp; Simplicity</h2>
+<p><strong>Finding: contract/documentation mismatch — off-by-one on free-shipping threshold (<code>shipping.py:3</code>)</strong></p>
+<ul>
+<li>The function&#x27;s docstring (<code>shipping.py:2</code>) states the public contract: <em>&quot;Shipping is free on orders of $50 or more.&quot;</em> $50 = 5000 cents, so &quot;or more&quot; means <code>subtotal_cents &gt;= 5000</code>.</li>
+<li>The diff changes <code>if subtotal_cents &gt;= 5000:</code> to <code>if subtotal_cents &gt; 5000:</code>, so an order of exactly $50.00 (5000 cents) is now charged the $5.99 fee. This silently breaks the documented contract and is almost certainly a regression (e.g., a customer ordering exactly $50 gets charged).</li>
+<li>The 1-hop caller map shows <code>shipping_fee</code> has no in-repo callers beyond the definition itself, so nothing else contradicts the docstring; the docstring remains the only statement of the contract, and the new code violates it. Either restore <code>&gt;=</code> or, if <code>&gt;</code> was truly intended, update the docstring — but given the phrasing &quot;or more&quot;, <code>&gt;=</code> is the correct fix.</li>
+</ul>
+<p><strong>Hygiene / simplicity:</strong> No secrets, paths, or out-of-scope additions; the change is minimal in size. No other issues.</p>
+<p>CANDIDATE_CLAIMS_JSON</p>
+<pre><code class="language-json">[{&quot;path&quot;:&quot;shipping.py&quot;,&quot;side&quot;:&quot;RIGHT&quot;,&quot;line_start&quot;:3,&quot;line_end&quot;:3,&quot;severity&quot;:&quot;should_fix&quot;,&quot;category&quot;:&quot;correctness&quot;,&quot;title&quot;:&quot;Off-by-one: free-shipping threshold now excludes orders of exactly $50 (5000 cents), contradicting docstring &#x27;or more&#x27;&quot;}]</code></pre></div>
+</body>
+</html>

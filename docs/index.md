@@ -51,7 +51,7 @@ hide:
   <div class="ar-wrap">
     <div class="ar-head">
       <h2 id="demo-title">Three ways to review a pull request</h2>
-      <p>Watch Pi run a review, then follow local replays of a PR opening and an <code>@anvil-review</code> comment. On a separate PR, see the finding GitHub Actions posted when a one-line change broke free shipping. Narrated walkthrough · 72 seconds.</p>
+      <p>Watch Pi review a change in the terminal. Then see the GitHub App review PR #26 when it opens and again after an <code>@anvil-review</code> comment. Narrated walkthrough · 72 seconds.</p>
     </div>
     <video class="ar-demo-player" controls playsinline preload="none" width="1280" height="720"
            aria-labelledby="demo-title" poster="media/github-review-poster.webp">
@@ -59,12 +59,12 @@ hide:
       <track kind="captions" src="media/github-review.en.vtt" srclang="en" label="English">
       <a href="media/github-review.mp4">Download the walkthrough (MP4)</a>
     </video>
-    <p>On GitHub, read the <a href="https://github.com/fakoli/anvil-review/pull/22#issuecomment-7611562468">review summary on PR #22</a> or jump to the <a href="https://github.com/fakoli/anvil-review/pull/22#discussion_r4883801322">inline finding on <code>shipping.py:3</code></a>.</p>
+    <p>Read the <a href="https://github.com/fakoli/anvil-review/pull/26#issuecomment-7612102694">App’s summary on PR #26</a>, the <a href="https://github.com/fakoli/anvil-review/pull/26#discussion_r4884025902">inline finding on line 3</a>, or the <a href="https://fakoli.github.io/anvil-review/cases/59b0dd33-8de6-4d52-a840-1a78b72cc27e/case.html">hosted Case File</a>. To use it on your repository, follow the <a href="github-app/#install-the-app-on-a-repository">illustrated App setup guide</a>.</p>
     <details class="ar-demo-transcript">
       <summary>Read the walkthrough</summary>
       <p>In the Pi coding agent, a developer asks for a review of <a href="https://github.com/fakoli/anvil-review/pull/19">PR #19</a>. Pi runs <code>anvil-review run</code> on the checked-out change. The independent judge approves it with zero verified findings.</p>
-      <p>A local webhook service replays the PR opening against the same commits. The service queues and completes round one. A sample PR comment containing <code>@anvil-review</code> starts round two on demand. The Case File shows both rounds approved the same head.</p>
-      <p>On a separate demo PR, changing <code>&gt;=</code> to <code>&gt;</code> adds a $5.99 shipping fee to $50 orders. GitHub Actions posts Anvil Review’s <em>Changes Requested</em> summary and a finding on line 3 with the suggested fix. The demo PR closed without merging.</p>
+      <p>On PR #26, changing <code>&gt;=</code> to <code>&gt;</code> adds a $5.99 fee to $50 orders. Opening the PR starts round one. Anvil Review Demo requests changes in the conversation and explains the regression on the changed line.</p>
+      <p>A developer posts <a href="https://github.com/fakoli/anvil-review/pull/26#issuecomment-7612126461"><code>@anvil-review</code></a>. The App reviews the same commit again and updates its summary to round two. Both rounds appear in the linked Case File. The PR closed without merging.</p>
     </details>
     <details class="ar-demo-example">
       <summary id="shipping-demo-title">Follow the $5.99 shipping bug from terminal to PR (narrated, 44 seconds)</summary>
@@ -76,7 +76,7 @@ hide:
       </video>
       <p>Shipping is free on orders of $50 or more. The diff changes <code>&gt;= 5000</code> to <code>&gt; 5000</code>, so a $50 order now incurs a $5.99 fee.</p>
       <p>In the terminal, <code>anvil-review run</code> reviews the diff. The judge requests changes with one blocker. <code>anvil-review validate</code> passes all six Case File checks.</p>
-      <p>A fresh review of the same diff on PR #22 classifies the bug as <code>should_fix</code>. GitHub Actions posts the summary and an inline finding that suggests restoring <code>&gt;=</code>.</p>
+      <p>On PR #26 the GitHub App reviews the same diff, classifies the bug as <code>should_fix</code>, and posts an inline finding that suggests restoring <code>&gt;=</code>.</p>
     </details>
   </div>
 </section>

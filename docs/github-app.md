@@ -27,14 +27,14 @@ anvil-review harnesses --json
 
 ## 2. GitHub App Setup (Permissions & Webhook Events)
 
-Create a GitHub App under your user or organization settings with the following configuration:
+In the account or organization that owns the repository, open **Settings → Developer settings → GitHub Apps → New GitHub App**. Give the App a name and homepage. Under **Webhook**, select **Active**, enter your public webhook URL (for example, `https://review.example.test/webhook`), and set a secret. Store the same secret with the review service.
 
 ### Repository Permissions
 
 | Permission | Access | Purpose |
 | --- | --- | --- |
 | **Checks** | Read & write | Create and update Check Runs (`queued`, `in_progress`, `completed`) on `head_sha` |
-| **Issues** | Read & write *(optional for `[labels]`)* | Apply `[labels]` classification tags on `serve` completion (failures degrade non-fatally to summary warnings) |
+| **Issues** | Read-only for review requests. Read & write for labels | Subscribe to issue comments. Grant write access if you enable `[labels]` |
 | **Pull requests** | Read & write | Post bounded inline PR review comments and PR issue comments |
 | **Contents** | Read-only | Clone/fetch base and head commits for review |
 
@@ -46,7 +46,49 @@ Create a GitHub App under your user or organization settings with the following 
 | `issue_comment` | Triggers re-review on `created` comments on a pull request (not a plain issue) from non-bot accounts (`type != "Bot"` and login not ending in `[bot]`) mentioning `@anvil-review` (without `#anvil-review:ignore`); `@anvil-review test-plan` routes with reason `issue_comment.test_plan` to run Stage 3.5 `verification_plan` when `Approve`d |
 | `pull_request_review_comment` | Triggers `reply_finding` on `created` in-thread replies (`in_reply_to_id` present) from non-bot accounts referencing an `anvil-review` finding (trusted parent marker `<!-- anvil-review:finding=... -->` authored by the `--bot-mention` `<slug>[bot]` account with `type == "Bot"`, or an in-thread `@anvil-review` mention, without `#anvil-review:ignore`); deduplicated by `comment_id` and bounded by a per-PR active reply cap (`5`), posting evidence-gated replies back to the thread root comment (`in_reply_to_id`) |
 
-Set the GitHub App **Webhook URL** to `https://review.example.test/webhook` and configure a high-entropy webhook secret.
+Select **Pull request** for automatic reviews and **Issue comment** for on-demand reviews in the PR conversation. Add **Pull request review comment** if you want the App to respond to replies on individual findings.
+
+<figure markdown="1">
+
+![GitHub App event settings with Issue comment and Pull request checked](img/github-app-events.webp)
+
+<figcaption>The two subscriptions used for the automatic and on-demand reviews on PR #26.</figcaption>
+</figure>
+
+### Install the App on a repository
+
+1. Save the registration. On the App’s **General** page, note the App ID and choose **Generate a private key**. Store the downloaded PEM where the review service can read it.
+2. Open **Install App**, choose the account that owns the repository, and select **Only select repositories**.
+3. Pick the repository and click **Install**. Check the repository name and permissions on the installation page.
+
+<figure markdown="1">
+
+![GitHub installation settings showing read access to code and issues, write access to checks and pull requests, and only fakoli/anvil-review selected](img/github-app-install.webp)
+
+<figcaption>The demo installation has access to one repository.</figcaption>
+</figure>
+
+### Activate a review
+
+Start the service with the App credentials, an authenticated reviewer inside OpenShell, and the Case File host described below. Then open a non-draft PR or mark a draft ready for review.
+
+1. Open the PR’s **Conversation** tab. The App posts a summary with the verdict, round number, and **Open Case File** link. On [PR #26](https://github.com/fakoli/anvil-review/pull/26), it requested changes because a $50 order lost free shipping.
+2. Open **Files changed** to read the [finding on line 3](https://github.com/fakoli/anvil-review/pull/26#discussion_r4884025902). **View Case File** opens the same report.
+3. Return to **Conversation** and post `@anvil-review` as a new comment. On the same commit, the App updates its original summary to **Round 2**. You can follow the [actual request](https://github.com/fakoli/anvil-review/pull/26#issuecomment-7612126461) and the [updated summary](https://github.com/fakoli/anvil-review/pull/26#issuecomment-7612102694).
+
+<figure markdown="1">
+
+![The Anvil Review Demo bot on the changed shipping comparison, with evidence, a suggested fix, and a View Case File link](img/github-app-inline.webp)
+
+<figcaption>GitHub anchors the finding to the comparison that introduced the fee.</figcaption>
+</figure>
+
+<figure markdown="1">
+
+![The GitHub App’s Round 2 summary requests changes and offers Open Case File and Latest Judge Report links](img/github-app-round-two.webp)
+
+<figcaption>After the mention, the summary links to the same Case File and the second round’s judge report.</figcaption>
+</figure>
 
 ---
 
@@ -102,6 +144,14 @@ anvil-review serve \
 | `/webhook` | `POST` | `combined`, `webhook` | `202 Accepted` (enqueued `trigger_review`), `200 OK` (`ignore` or duplicate `X-GitHub-Delivery`), `400 Bad Request` (missing `X-GitHub-Event`, malformed/non-object JSON, invalid framing or PR fields), `401 Unauthorized` (invalid/missing `X-Hub-Signature-256`), `413 Payload Too Large` (body `> --max-webhook-body-bytes`), `405 Method Not Allowed` (with `Allow` header on `PUT`/`DELETE`/`PATCH`) |
 | `/healthz` | `GET`, `HEAD` | `combined`, `webhook`, `cases` | `200 OK` with `{"ok": true, "mode": "combined" \| "webhook" \| "cases"}` |
 | `/cases/<case_id>/...` | `GET`, `HEAD` | `combined`, `cases` | `200 OK` (static `.html`, `.css`, `.md`, `.txt`, `.json`), `302 Found` (`/cases/<case_id>` -> `/cases/<case_id>/case.html`), `403 Forbidden` (path traversal, dotfiles, `%2f`/`%5c`/`%00`, backslashes, or symlink escapes), `404 Not Found` |
+
+### Host the Case Files linked from GitHub
+
+Keep `--cases-dir` and the queue database on persistent storage. Point `--public-base-url` at the HTTPS origin that serves the Case Files. The [split-port configuration below](#topology-a-split-port-listener-recommended) gives the webhook and reports separate listeners. For private repositories, restrict the report host to authorized readers.
+
+After each review, `serve` writes the report and its assets under `<cases-dir>/<case_id>/`. The App puts `<public-base-url>/cases/<case_id>/case.html` in the PR summary, inline findings, and Check Run. Later rounds update that report at the same URL. The summary’s **Latest Judge Report** link points to the completed round. Open both links from GitHub as a repository reader to verify the deployment.
+
+The [public demo Case File](https://fakoli.github.io/anvil-review/cases/59b0dd33-8de6-4d52-a840-1a78b72cc27e/case.html) is archived on GitHub Pages. It contains both rounds and their linked reports, so the links on the closed PR continue to work.
 
 ### Static Case File & API Security Headers
 
@@ -306,6 +356,8 @@ openshell provider profile import --file examples/openshell/local-router-provide
 # pass `--credential ANVIL_ROUTER_TOKEN` if router authentication is enabled.
 openshell provider create --name local-pi-review --type anvil-review-local-router
 ```
+
+For an authenticated router, configure Pi’s provider in the review image’s `models.json` to read the gateway-provided token. For the profile above and Pi 0.85.1, use `"apiKey": "!printenv ANVIL_ROUTER_TOKEN"` and `"authHeader": true`. Match the provider’s model ID and request compatibility settings to your router. Run a review inside the disposable sandbox to verify that the model accepts a request.
 
 Run `serve` or `run` with `--sandbox-backend openshell --harness pi` and an explicitly pinned local model:
 
