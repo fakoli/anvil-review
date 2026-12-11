@@ -1,44 +1,40 @@
 WEBVTT
 
-00:00:00.000 --> 00:00:04.200
+00:00:00.140 --> 00:00:03.900
 One character adds a $5.99 shipping fee.
 
-00:00:04.200 --> 00:00:07.739
-Shipping should be free on orders of $50 or
-more.
+00:00:04.340 --> 00:00:07.470
+Shipping is free on orders of $50 or more.
 
-00:00:07.739 --> 00:00:11.000
-The new comparison excludes exactly $50.
+00:00:07.530 --> 00:00:10.760
+This change leaves out orders of exactly
+$50.
 
-00:00:11.000 --> 00:00:14.100
+00:00:11.140 --> 00:00:12.950
 Anvil Review checks the diff.
 
-00:00:14.100 --> 00:00:15.789
-The judge requests changes.
+00:00:14.240 --> 00:00:16.980
+The judge finds a blocker and asks for a
+change.
 
-00:00:15.789 --> 00:00:17.500
-One blocker remains.
-
-00:00:17.500 --> 00:00:19.941
+00:00:17.640 --> 00:00:20.150
 The command line validates the Case File.
 
-00:00:19.941 --> 00:00:22.800
+00:00:20.210 --> 00:00:21.710
 All six checks pass.
 
-00:00:22.800 --> 00:00:28.000
-The Case File points to line three and explains
-the boundary error.
+00:00:22.940 --> 00:00:26.760
+The Case File points to line three and
+explains the shipping charge.
 
-00:00:28.000 --> 00:00:31.881
-The GitHub app reviews the same diff on pull
-request twenty-six.
+00:00:28.140 --> 00:00:32.310
+On GitHub, the app flags the same bug on
+pull request 26.
 
-00:00:31.881 --> 00:00:36.000
-It marks the boundary bug as should-fix.
+00:00:37.210 --> 00:00:40.140
+The app points to the missing equals sign on
+line three.
 
-00:00:36.000 --> 00:00:38.768
-The app posts its evidence right on line three.
-
-00:00:38.768 --> 00:00:44.000
-Restore greater than or equal to give $50 orders
-free shipping.
+00:00:40.200 --> 00:00:43.430
+With that fix, a $50 order would ship for
+free.

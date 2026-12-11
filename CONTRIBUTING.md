@@ -92,6 +92,8 @@ Update the docs in the same pull request as the behavior they describe:
 | GitHub App behavior or deployment | [`docs/github-app.md`](docs/github-app.md) |
 | Public Python APIs or artifact schemas | [`docs/api-reference.md`](docs/api-reference.md) |
 
+When changing demo narration, transcribe the audio from the final MP4 with the captions off. Compare the words with the captions, especially commands, prices, and the last sentence. Check any mismatch in its own clip before publishing.
+
 ## Pull Request Process
 
 1. Fork the repository and create a topic branch from `main`.
