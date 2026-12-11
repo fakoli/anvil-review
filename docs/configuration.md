@@ -151,6 +151,10 @@ Explicit CLI flags override operator config defaults (for example, `--max-worker
 
 ---
 
+## Case File hosting
+
+Configure the reader URL (`--public-base-url`) on the service. To upload reports to an existing S3 or R2 bucket, also set `--case-remote` on the service command. The named remote and its credentials belong to the operator’s rclone configuration. Repository policy cannot select a destination. [Choose a report host](github-app.md#choose-where-readers-open-reports).
+
 ## Model and Effort Pinning
 
 Model, harness, and reasoning-effort bindings come exclusively from operator CLI flags or operator environment variables—**never** from `.anvil-review.toml` or any repository file—to prevent untrusted branches from downgrading reviewer capability or redirecting inference requests:

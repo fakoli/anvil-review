@@ -440,6 +440,7 @@ class GitHubReviewPublisher:
         case_dir: str | Path | None = None,
         cases_root: str | Path | None = None,
         public_base_url: str | None = None,
+        defer_case_links: bool = False,
         check_name: str = "Anvil Review",
         bot_mention: str = "@anvil-review",
         max_inline_comments: int = DEFAULT_MAX_INLINE_COMMENTS,
@@ -452,6 +453,7 @@ class GitHubReviewPublisher:
         self._case_dir = Path(case_dir).resolve() if case_dir is not None else None
         self._cases_root = Path(cases_root).resolve() if cases_root is not None else None
         self._public_base_url = _validate_http_url(public_base_url, is_base_url=True)
+        self._defer_case_links = defer_case_links
         self._check_name = check_name.strip() or "Anvil Review"
         cleaned_mention = bot_mention.strip() if isinstance(bot_mention, str) else ""
         self._bot_mention = redact_text(cleaned_mention) if cleaned_mention else "@anvil-review"
@@ -972,7 +974,9 @@ class GitHubReviewPublisher:
         )
         job_id = _non_empty_str(getattr(job, "job_id", None))
         case_id, _ = self._queue_store.get_or_create_pr_case(repo, pr_number)
-        resolved_details_url = self._resolve_details_url(details_url, case_id)
+        resolved_details_url = (
+            None if self._defer_case_links else self._resolve_details_url(details_url, case_id)
+        )
 
         summary_lines = [
             f"Review queued for `{repo}` PR #{pr_number} (`{head_sha[:12]}`).",
@@ -1020,7 +1024,9 @@ class GitHubReviewPublisher:
         )
         job_id = _non_empty_str(getattr(job, "job_id", None))
         case_id, _ = self._queue_store.get_or_create_pr_case(repo, pr_number)
-        resolved_details_url = self._resolve_details_url(details_url, case_id)
+        resolved_details_url = (
+            None if self._defer_case_links else self._resolve_details_url(details_url, case_id)
+        )
 
         summary = (
             f"Running adversarial review for `{repo}` PR #{pr_number} (`{head_sha[:12]}`).\n"
@@ -1294,7 +1300,9 @@ class GitHubReviewPublisher:
         case_id = (
             _non_empty_str(result.get("case_id")) if result is not None else None
         ) or pr_case_id
-        resolved_details_url = self._resolve_details_url(details_url, case_id)
+        resolved_details_url = (
+            None if self._defer_case_links else self._resolve_details_url(details_url, case_id)
+        )
         redacted_error = redact_text(str(error or "Review execution failed."))
 
         check_summary_lines = [
@@ -1318,27 +1326,30 @@ class GitHubReviewPublisher:
         comment_id: int | None = living_comment_id
         comment_action = "skipped"
         if result is not None or living_comment_id is not None:
-            effective_result: dict[str, Any] = dict(result) if result is not None else {}
-            effective_result.setdefault("status", "failed")
-            effective_result.setdefault("round_status", "failed")
-            effective_result.setdefault("status_reason", redacted_error)
-            effective_result.setdefault("summary", {"recommendation": "Error"})
-            case_dir = self._resolve_case_dir(case_id, effective_result)
-            report = _extract_verification_report(effective_result, case_dir=case_dir)
-            comment_body = self._render_summary_comment_body(
-                job,
-                repo=repo,
-                pr_number=pr_number,
-                head_sha=head_sha,
-                case_id=case_id,
-                fallback_case_id=pr_case_id,
-                result=effective_result,
-                report=report,
-                case_dir=case_dir,
-                details_url=resolved_details_url,
-                inline_fallback_used=False,
-                prefer_case_file=(result is not None),
-            )
+            if self._defer_case_links:
+                comment_body = f"{_build_case_marker(case_id, fallback_case_id=pr_case_id)}\n" + "\n\n".join(check_summary_lines)
+            else:
+                effective_result: dict[str, Any] = dict(result) if result is not None else {}
+                effective_result.setdefault("status", "failed")
+                effective_result.setdefault("round_status", "failed")
+                effective_result.setdefault("status_reason", redacted_error)
+                effective_result.setdefault("summary", {"recommendation": "Error"})
+                case_dir = self._resolve_case_dir(case_id, effective_result)
+                report = _extract_verification_report(effective_result, case_dir=case_dir)
+                comment_body = self._render_summary_comment_body(
+                    job,
+                    repo=repo,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    case_id=case_id,
+                    fallback_case_id=pr_case_id,
+                    result=effective_result,
+                    report=report,
+                    case_dir=case_dir,
+                    details_url=resolved_details_url,
+                    inline_fallback_used=False,
+                    prefer_case_file=(result is not None),
+                )
             markers = [_build_case_marker(case_id, fallback_case_id=pr_case_id)]
             if pr_case_id != case_id:
                 pr_marker = _build_case_marker(pr_case_id)

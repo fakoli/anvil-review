@@ -19,6 +19,7 @@ import tempfile
 import threading
 from typing import Any, Callable, Sequence
 
+from .case_upload import upload_case, validate_case_remote
 from .case_store import load_or_create_case
 from .compare import (
     CompareConfigError,
@@ -663,6 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional public HTTP/HTTPS base URL for Case File links",
     )
+    p_ren.add_argument("--case-remote", help="Publish this case to a named rclone remote:bucket[/prefix]")
     p_ren.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_wh = sub.add_parser("webhook-check", help="Dry-run GitHub webhook signature & routing")
@@ -683,6 +685,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wh.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_srv = sub.add_parser("serve", help="Run loopback webhook listener, Case File server, and queue coordinator")
+    p_srv.add_argument("--case-remote", help="Publish each review to a named rclone remote:bucket[/prefix]")
     p_srv.add_argument("--bind-host", default="127.0.0.1", help="Loopback bind IP (default 127.0.0.1)")
     p_srv.add_argument("--bind-port", type=int, default=8787, help="Webhook HTTP bind port")
     p_srv.add_argument(
@@ -1101,6 +1104,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         tier=args.tier,
         timeout_s=args.timeout,
         public_base_url=app_config.public_base_url,
+        case_remote=args.case_remote,
         repos_dir=args.repos_dir,
         repo_url_template=args.repo_url_template,
         include_repo_activity=not args.no_repo_activity,
@@ -1127,6 +1131,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
                 store,
                 cases_root=cases_dir,
                 public_base_url=app_config.public_base_url,
+                defer_case_links=bool(args.case_remote),
                 check_name=args.check_name,
                 bot_mention=app_config.bot_mention,
                 max_inline_comments=args.max_inline_comments,
@@ -1163,6 +1168,7 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "bind_port": runtime.app_config.bind_port,
         "cases_bind_port": runtime.app_config.cases_bind_port,
         "public_base_url": runtime.app_config.public_base_url,
+        "case_remote": runtime.coordinator_config.case_remote,
         "cases_dir": str(runtime.cases_dir),
         "db_path": str(runtime.store.db_path),
         "sandbox_backend": runtime.coordinator_config.sandbox_backend,
@@ -1763,8 +1769,15 @@ def _handle_run(args: argparse.Namespace) -> int:
 def _handle_render(args: argparse.Namespace) -> int:
     case_dir = Path(args.case_dir).resolve()
     public_base_url = _validate_public_base_url(args.public_base_url)
+    if args.case_remote is not None:
+        validate_case_remote(args.case_remote, public_base_url)
+        if not (case_dir / "case.json").is_file():
+            raise FileNotFoundError("Publishing requires an existing case.json.")
     case = load_or_create_case(case_dir, repo=str(case_dir), base_ref="HEAD")
     outs = render_case_bundle(case_dir, case, public_base_url=public_base_url)
+    if args.case_remote is not None:
+        assert public_base_url is not None
+        outs["published_url"] = upload_case(case_dir, args.case_remote, public_base_url)
     print(json.dumps(outs, indent=2))
     return 0
 

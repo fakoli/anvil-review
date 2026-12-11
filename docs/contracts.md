@@ -124,6 +124,8 @@ This document specifies the formal engineering, security, verification, serving,
 
 ---
 
+With `--case-remote`, the operator selects a named rclone destination. The upload stages redacted round Markdown and rendered report assets in a fresh directory. Queue state, case JSON, and unrelated files stay local. The uploader transfers dependencies before replacing the Case File entry page. An upload error fails the review job before it posts a completed summary or findings. See [Case File hosting](github-app.md#choose-where-readers-open-reports).
+
 ## 7. GitHub App Webhook, WAL Coordinator & Publisher Contract
 
 - **Files:** [`src/anvil_review/github_app.py`](../src/anvil_review/github_app.py), [`src/anvil_review/queue_store.py`](../src/anvil_review/queue_store.py), [`src/anvil_review/coordinator.py`](../src/anvil_review/coordinator.py), [`src/anvil_review/github_client.py`](../src/anvil_review/github_client.py), [`src/anvil_review/github_publisher.py`](../src/anvil_review/github_publisher.py)

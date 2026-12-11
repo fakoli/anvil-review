@@ -1895,3 +1895,23 @@ def test_add_issue_labels_and_publisher_non_fatal_isolation(
     assert res_fail["labels_applied"] == []
     assert any("Failed to apply PR labels" in w for w in res_fail["warnings"])
     store.close()
+
+
+def test_remote_upload_failure_does_not_advertise_unpublished_round(tmp_path, monkeypatch):
+    transport, state = _make_fake_github_transport()
+    store = QueueStore(tmp_path / "queue.db")
+    url = "https://reports.example.test"
+    try:
+        publisher = GitHubReviewPublisher(
+            _make_client(monkeypatch, transport), store, public_base_url=url, defer_case_links=True
+        )
+        job = _make_job(store)
+        publisher.on_queued(job)
+        publisher.on_in_progress(job)
+        publisher.on_failed(job, "Case File upload failed", result={"status": "completed"})
+        payloads = json.dumps(state["calls"])
+        assert url not in payloads
+        assert "Case File upload failed" in payloads
+        assert all(check["conclusion"] == "failure" for check in state["check_runs"].values())
+    finally:
+        store.close()

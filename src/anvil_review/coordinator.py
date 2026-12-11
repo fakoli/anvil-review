@@ -18,6 +18,7 @@ import time
 from typing import Any, Protocol, runtime_checkable
 import urllib.parse
 
+from .case_upload import upload_case, validate_case_remote
 from .case_store import load_case, load_or_create_case, load_round_record, save_case
 from .git_context import _validate_git_ref
 from .github_app import (
@@ -261,8 +262,11 @@ class CoordinatorConfig:
     bot_mention: str = "@anvil-review"
     escalation_stage_model: str | None = None
     generate_verification_plan: bool = False
+    case_remote: str | None = None
 
     def __post_init__(self) -> None:
+        if self.case_remote is not None:
+            validate_case_remote(self.case_remote, self.public_base_url)
         reject_host_harness(
             self.harness_name,
             stage_harnesses=self.stage_harnesses,
@@ -2126,6 +2130,10 @@ class ReviewCoordinator:
                             case_id=case_id,
                             job=job,
                         )
+
+                if self.config.case_remote is not None and not run.cancel_event.is_set():
+                    assert self.config.public_base_url is not None
+                    upload_case(case_dir, self.config.case_remote, self.config.public_base_url)
             except Exception as exc:
                 error_msg = redact_text(f"{type(exc).__name__}: {exc}")
                 return self._finalize_failure(
