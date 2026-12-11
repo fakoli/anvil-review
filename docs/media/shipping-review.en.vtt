@@ -31,9 +31,10 @@ explains the shipping charge.
 On GitHub, the app flags the same bug on
 pull request 26.
 
-00:00:36.140 --> 00:00:37.910
-Here's the fix on line three.
+00:00:37.210 --> 00:00:40.140
+The app points to the missing equals sign on
+line three.
 
-00:00:37.970 --> 00:00:41.740
-Put the equals sign back, and a $50 order
-ships for free.
+00:00:40.200 --> 00:00:43.430
+With that fix, a $50 order would ship for
+free.
