@@ -23,7 +23,7 @@
   <a href="#installation">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/getting-started.md">Getting started</a> ·
-  <a href="#documentation">Docs</a>
+  <a href="https://fakoli.github.io/anvil-review/">Documentation site</a>
 </p>
 
 <p align="center">
