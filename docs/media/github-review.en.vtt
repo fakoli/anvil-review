@@ -1,61 +1,55 @@
 WEBVTT
 
-00:00:00.000 --> 00:00:05.000
-There are three ways to start an Anvil Review.
+00:00:00.140 --> 00:00:02.660
+There are three ways to start an Anvil
+Review.
 
-00:00:05.000 --> 00:00:08.500
-First, ask Pi to review the pull request.
+00:00:05.140 --> 00:00:07.870
+First, we ask our coding agent for a review.
 
-00:00:08.500 --> 00:00:15.000
-Pi runs Anvil Review on the diff between the two
-commits.
+00:00:08.640 --> 00:00:12.000
+Pi runs Anvil Review on the diff between the
+two commits.
 
-00:00:15.000 --> 00:00:17.639
+00:00:15.140 --> 00:00:17.460
 An independent judge approves the change.
 
-00:00:17.639 --> 00:00:21.000
+00:00:17.520 --> 00:00:20.000
 Pi reports zero verified findings.
 
-00:00:21.000 --> 00:00:28.000
-On a separate pull request, opening number
-twenty-six sends the shipping change to the
-Anvil Review app.
+00:00:21.140 --> 00:00:25.350
+When we open pull request 26 on GitHub, the
+app starts a review.
 
-00:00:28.000 --> 00:00:29.854
-The app posts its first review.
+00:00:28.140 --> 00:00:31.230
+It requests changes and links to the full
+Case File.
 
-00:00:29.854 --> 00:00:36.000
-It requests changes and links the full Case File
-in the conversation.
+00:00:36.140 --> 00:00:37.370
+Look at line three.
 
-00:00:36.000 --> 00:00:41.376
-On line three, the app shows why a $50 order now
-costs $5.99 to ship.
+00:00:37.430 --> 00:00:43.830
+A customer who spends exactly $50 now pays
+$5.99 for shipping.
 
-00:00:41.376 --> 00:00:45.000
-It suggests restoring the inclusive comparison.
+00:00:45.140 --> 00:00:48.690
+For a second review, add a comment and tag
+Anvil Review.
 
-00:00:45.000 --> 00:00:51.000
-In a top-level comment, type @anvil-review to
-request another pass.
+00:00:51.140 --> 00:00:53.400
+The app updates its original comment.
 
-00:00:51.000 --> 00:00:53.361
-The app reviews the same commit again.
+00:00:53.460 --> 00:00:56.780
+Round two flags the same shipping bug on the
+same commit.
 
-00:00:53.361 --> 00:00:59.000
-Its original summary now shows round two, with
-one verified finding.
+00:00:59.140 --> 00:01:01.280
+Open the Case File from that comment.
 
-00:00:59.000 --> 00:01:02.402
-Open Case File takes you from GitHub to the
-hosted report.
+00:01:01.340 --> 00:01:04.920
+You can see both rounds and the evidence
+behind each finding.
 
-00:01:02.402 --> 00:01:08.000
-You can read the evidence and the judge’s report
-for each round.
-
-00:01:08.000 --> 00:01:09.945
-The demo closed without merging.
-
-00:01:09.945 --> 00:01:12.000
-The report stays online.
+00:01:07.140 --> 00:01:10.190
+The link still works after we close the pull
+request.
