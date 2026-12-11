@@ -427,7 +427,16 @@
   max-width: 70ch;
 }
 
-.ar-demo-transcript summary {
+.ar-demo-example {
+  margin-top: 1rem;
+}
+
+.ar-demo-example[open] > summary {
+  margin-bottom: 1rem;
+}
+
+.ar-demo-transcript summary,
+.ar-demo-example summary {
   cursor: pointer;
   color: var(--ar-accent-text);
 }

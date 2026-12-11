@@ -1,0 +1,37 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+GitHub PR #19 links the README to the published site.
+There are three ways to start a review.
+
+00:00:05.000 --> 00:00:08.500
+In Pi, the developer asks the coding agent
+to review the checked-out PR.
+
+00:00:08.500 --> 00:00:15.000
+Pi calls Anvil Review on the diff between two commits.
+The wait for reviewers is shortened.
+
+00:00:15.000 --> 00:00:21.000
+The independent judge approves the change.
+Pi reports zero verified findings.
+
+00:00:21.000 --> 00:00:30.000
+A local replay of the PR opening queues a review.
+The service finishes round one at the PR head.
+
+00:00:30.000 --> 00:00:39.000
+A sample comment containing @anvil-review
+requests another review of the same commit.
+
+00:00:39.000 --> 00:00:45.000
+The Case File keeps both rounds.
+Each finished with an Approve verdict.
+
+00:00:45.000 --> 00:00:51.000
+Here is a different merged PR on GitHub.
+Its author documented both review outcomes.
+
+00:00:51.000 --> 00:01:00.000
+Round one found six issues.
+Round two verified all six fixes and approved the PR.
