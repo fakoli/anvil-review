@@ -28,10 +28,18 @@ requests another review of the same commit.
 The Case File keeps both rounds.
 Each finished with an Approve verdict.
 
-00:00:45.000 --> 00:00:51.000
-Here is a different merged PR on GitHub.
-Its author documented both review outcomes.
+00:00:45.000 --> 00:00:50.000
+On demo PR #22, a one-line change
+breaks free shipping for $50 orders.
 
-00:00:51.000 --> 00:01:00.000
-Round one found six issues.
-Round two verified all six fixes and approved the PR.
+00:00:50.000 --> 00:00:58.000
+GitHub Actions posts Anvil Review’s summary.
+The verdict is Changes Requested, with one should-fix finding.
+
+00:00:58.000 --> 00:01:08.000
+The inline comment on shipping.py, line 3, explains the $5.99 fee
+and suggests restoring the inclusive comparison.
+
+00:01:08.000 --> 00:01:12.000
+The demo PR closes without merging.
+Both review comments remain on GitHub.

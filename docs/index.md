@@ -51,7 +51,7 @@ hide:
   <div class="ar-wrap">
     <div class="ar-head">
       <h2 id="demo-title">Three ways to review a pull request</h2>
-      <p>Watch Pi run a review, see what happens when a PR opens, and request another pass with <code>@anvil-review</code>. Silent walkthrough · 60 seconds.</p>
+      <p>Start in Pi, review a PR when it opens, or ask for another pass with <code>@anvil-review</code>. Then see what the reviewer posts when a one-line change breaks free shipping. Silent walkthrough · 72 seconds.</p>
     </div>
     <video class="ar-demo-player" controls playsinline preload="none" width="1280" height="720"
            aria-labelledby="demo-title" poster="media/github-review-poster.webp">
@@ -59,15 +59,15 @@ hide:
       <track kind="captions" src="media/github-review.en.vtt" srclang="en" label="English">
       <a href="media/github-review.mp4">Download the walkthrough (MP4)</a>
     </video>
-    <p>See the <a href="https://github.com/fakoli/anvil-review/pull/19">change reviewed by Pi in PR #19</a> and the <a href="https://github.com/fakoli/anvil-review/pull/17">two review verdicts recorded in PR #17</a>.</p>
+    <p>On GitHub, read the <a href="https://github.com/fakoli/anvil-review/pull/22#issuecomment-7611562468">review summary on PR #22</a> or jump to the <a href="https://github.com/fakoli/anvil-review/pull/22#discussion_r4883801322">inline finding on <code>shipping.py:3</code></a>.</p>
     <details class="ar-demo-transcript">
       <summary>Read the walkthrough</summary>
-      <p>In the Pi coding agent, a developer asks for a review of PR #19. Pi runs <code>anvil-review run</code> on the checked-out change. The independent judge approves it with zero verified findings.</p>
+      <p>In the Pi coding agent, a developer asks for a review of <a href="https://github.com/fakoli/anvil-review/pull/19">PR #19</a>. Pi runs <code>anvil-review run</code> on the checked-out change. The independent judge approves it with zero verified findings.</p>
       <p>A local webhook service replays the PR opening against the same commits. The service queues and completes round one. A sample PR comment containing <code>@anvil-review</code> starts round two on demand. The Case File shows both rounds approved the same head.</p>
-      <p>The final shots show GitHub PR #17. Its author recorded six verified findings in round one and approval after all six were resolved in round two.</p>
+      <p>On a separate demo PR, changing <code>&gt;=</code> to <code>&gt;</code> adds a $5.99 shipping fee to $50 orders. GitHub Actions posts Anvil Review’s <em>Changes Requested</em> summary and a finding on line 3 with the suggested fix. The demo PR closed without merging.</p>
     </details>
     <details class="ar-demo-example">
-      <summary id="shipping-demo-title">Watch a blocker review: the $5.99 shipping bug (44 seconds)</summary>
+      <summary id="shipping-demo-title">Follow the $5.99 shipping bug from terminal to PR (44 seconds)</summary>
       <video class="ar-demo-player" controls playsinline preload="none" width="1280" height="720"
              aria-labelledby="shipping-demo-title" poster="media/shipping-review-poster.webp">
         <source src="media/shipping-review.mp4" type="video/mp4">
@@ -76,7 +76,7 @@ hide:
       </video>
       <p>Shipping is free on orders of $50 or more. The diff changes <code>&gt;= 5000</code> to <code>&gt; 5000</code>, so a $50 order now incurs a $5.99 fee.</p>
       <p>In the terminal, <code>anvil-review run</code> reviews the diff. The judge requests changes with one blocker. <code>anvil-review validate</code> passes all six Case File checks.</p>
-      <p>The pull request summary gives the verdict. The inline finding on <code>shipping.py:3</code> cites the free-shipping rule and suggests restoring <code>&gt;=</code>.</p>
+      <p>A fresh review of the same diff on PR #22 classifies the bug as <code>should_fix</code>. GitHub Actions posts the summary and an inline finding that suggests restoring <code>&gt;=</code>.</p>
     </details>
   </div>
 </section>
