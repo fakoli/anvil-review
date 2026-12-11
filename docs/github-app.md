@@ -153,6 +153,36 @@ After each review, `serve` writes the report and its assets under `<cases-dir>/<
 
 The [public demo Case File](https://fakoli.github.io/anvil-review/cases/59b0dd33-8de6-4d52-a840-1a78b72cc27e/case.html) is archived on GitHub Pages. It contains both rounds and their linked reports, so the links on the closed PR continue to work.
 
+### Choose where readers open reports
+
+The review produces a static report that you can host independently of the worker. Playwright uses the same pattern in its example for publishing HTML test reports to Azure Blob Storage. [Playwright’s publishing example](https://playwright.dev/docs/ci-intro#publishing-report-on-the-web).
+
+| Host | Where the files live | When to use it |
+| --- | --- | --- |
+| Cloudflare Tunnel | Your review host’s persistent `--cases-dir` | You already run the host and want to avoid object-storage charges. Readers need the host and tunnel online. |
+| Cloudflare R2 Standard | Your R2 bucket | You want reports to stay available while the reviewer is offline. Cloudflare meters storage and requests above the monthly free allowance. |
+| Amazon S3 | Your S3 bucket | You already operate AWS storage and a reader-facing HTTPS endpoint. AWS storage, requests and delivery may incur charges. |
+
+**Cloudflare Tunnel.** In Cloudflare Zero Trust, create a named tunnel or use your existing connector. Add a published application route for `cases.example.test` to `http://127.0.0.1:8788` on the review host. Set `--public-base-url https://cases.example.test`. For private reports, create a self-hosted Access application on the report hostname and allow your reviewers. Route the GitHub webhook separately using the [split-port example](#topology-a-split-port-listener-recommended). [Cloudflare Tunnel documentation](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/).
+
+**R2 or S3.** Install rclone on the review host. Under the service account, run `rclone config` and create a named S3 remote such as `reports`. Select the Amazon Web Services or Cloudflare provider. For R2, use your account’s S3 endpoint and region `auto`. Scope credentials to the report bucket. Use an existing bucket and configure how readers reach it over HTTPS. For private cases, enforce reader authentication and close any public alternate route. [rclone S3 and R2 setup](https://rclone.org/s3/), [R2 custom domains](https://developers.cloudflare.com/r2/buckets/public-buckets/), [S3 with CloudFront](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html).
+
+Add these options to the service’s existing `anvil-review serve` command:
+
+```text
+--case-remote reports:review-artifacts --public-base-url https://cases.example.test
+```
+
+For a bucket prefix such as `reports:review-artifacts/team`, point the reader URL at that prefix, for example `https://cases.example.test/team` when the hostname serves the bucket root. The App uploads the linked reports before updating `cases/<case_id>/case.html` and posting the completed review. Later rounds use the same URL. Allow the entry page to revalidate in your CDN cache. Configure the [response headers below](#static-case-file-api-security-headers) on the reader-facing host.
+
+To publish an existing case or retry an upload after fixing credentials:
+
+```bash
+anvil-review render --case-dir ./case-out --case-remote reports:review-artifacts --public-base-url https://cases.example.test
+```
+
+For **zero additional hosting cost** on an existing machine and domain, use Cloudflare Tunnel on the Free plan. R2 Standard includes 10 GB-month of storage, one million Class A requests and ten million Class B requests per month across the account. Egress is free. Usage above the included storage or requests is billable. [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/), [Amazon S3 pricing](https://aws.amazon.com/s3/pricing/).
+
 ### Static Case File & API Security Headers
 
 Every `/cases/<case_id>/...` response (including `302` redirects) sends strict browser-isolation headers:

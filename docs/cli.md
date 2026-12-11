@@ -139,6 +139,7 @@ Re-render static HTML/Markdown from an existing Case File. Always emits JSON out
 | --- | --- | --- |
 | `--case-dir CASE_DIR` | *(required)* | Existing Case File directory. |
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
+| `--case-remote REMOTE:BUCKET[/PREFIX]` | `None` | Upload an existing Case File to a named rclone remote after rendering. Requires `rclone` and `--public-base-url`. |
 | `--json` | `False` | Emit JSON output (accepted for CLI consistency; `render` always outputs JSON). |
 
 ### `anvil-review webhook-check`
@@ -166,6 +167,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--cases-bind-port CASES_BIND_PORT` | `None` | Optional separate port for read-only static Case File serving. |
 | `--allow-non-loopback` | `False` | Allow binding to a non-loopback address. |
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
+| `--case-remote REMOTE:BUCKET[/PREFIX]` | `None` | Upload each review to a named rclone remote before publishing its completed GitHub review. Requires `rclone` and `--public-base-url`. |
 | `--cases-dir CASES_DIR` | `".anvil-review/cases"` | Root directory for rendered Case Files. |
 | `--db-path DB_PATH` | `".anvil-review/queue.sqlite3"` | SQLite queue database path. |
 | `--debounce-seconds DEBOUNCE_SECONDS` | `15.0` | Per-PR webhook debounce window in seconds. |

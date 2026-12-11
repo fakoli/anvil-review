@@ -1745,13 +1745,15 @@ def render_case_bundle(
     case: CaseRecord,
     *,
     public_base_url: str | None = None,
+    export_dir: Path | None = None,
 ) -> dict[str, str]:
     """Render static HTML/CSS/Markdown Case File, stage pages, and ``pr-comment.md``."""
     root = Path(case_dir).resolve()
+    output_root = export_dir.resolve() if export_dir is not None else root
     redacted_case = CaseRecord.from_dict(redact_data(case.to_dict()))
 
     with case_lock(root):
-        style_path = _resolve_contained_path(root, "assets/style.css")
+        style_path = _resolve_contained_path(output_root, "assets/style.css")
         _atomic_write_text(style_path, _CSS)
 
         rounds_html: list[str] = []
@@ -1786,6 +1788,10 @@ def render_case_bundle(
                 source_exists = False
                 source_rel = ""
                 norm_rel = _normalize_report_relpath(art.report_relpath)
+                if export_dir is not None and art.report_relpath:
+                    expected = f"rounds/round-{rnd.round_number:02d}/{safe_stage}.md"
+                    if art.report_relpath != expected or (root / expected).resolve() != root / expected:
+                        raise ValueError("Cannot publish a noncanonical or symlinked stage report.")
                 if norm_rel is not None:
                     try:
                         src_md_path = _resolve_contained_path(root, norm_rel)
@@ -1793,6 +1799,8 @@ def render_case_bundle(
                         src_md_path = None
                     if src_md_path is not None and src_md_path.is_file():
                         md_body = redact_text(src_md_path.read_text(encoding="utf-8"))
+                        if export_dir is not None:
+                            _atomic_write_text(_resolve_contained_path(output_root, norm_rel), md_body)
                         rel_parts = src_md_path.relative_to(root).parts
                         rel_posix = "/".join(rel_parts)
                         if (
@@ -1810,7 +1818,7 @@ def render_case_bundle(
                 stage_md_rel = f"reports/{stage_slug}.md"
                 stage_html_rel = f"reports/{stage_slug}.html"
                 _atomic_write_text(
-                    _resolve_contained_path(root, stage_md_rel),
+                    _resolve_contained_path(output_root, stage_md_rel),
                     md_body if md_body else "*(Report artifact unavailable.)*\n",
                 )
 
@@ -1837,7 +1845,7 @@ def render_case_bundle(
                     f'<div class="card">{markdown_to_html(md_body)}</div>'
                 )
                 _atomic_write_text(
-                    _resolve_contained_path(root, stage_html_rel),
+                    _resolve_contained_path(output_root, stage_html_rel),
                     _page_shell(
                         f"Round {rnd.round_number} {stage_title}",
                         page_body,
@@ -2087,7 +2095,7 @@ def render_case_bundle(
             f"Created {html.escape(redacted_case.created_at, quote=True)}</p></div>\n"
             + ("\n".join(reversed(rounds_html)) if rounds_html else '<div class="card"><p class="meta">No rounds recorded.</p></div>')
         )
-        case_html_path = _resolve_contained_path(root, "case.html")
+        case_html_path = _resolve_contained_path(output_root, "case.html")
         _atomic_write_text(
             case_html_path,
             _page_shell(
@@ -2097,10 +2105,10 @@ def render_case_bundle(
             ),
         )
 
-        case_md_path = _resolve_contained_path(root, "case.md")
+        case_md_path = _resolve_contained_path(output_root, "case.md")
         _atomic_write_text(case_md_path, "\n".join(case_md_lines))
 
-        pr_comment_path = _resolve_contained_path(root, "pr-comment.md")
+        pr_comment_path = _resolve_contained_path(output_root, "pr-comment.md")
         pr_comment_text = format_pr_comment(
             redacted_case,
             redacted_case.rounds[-1] if redacted_case.rounds else None,
