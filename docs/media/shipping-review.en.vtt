@@ -19,14 +19,14 @@ One blocker survives verification.
 The CLI validates the Case File.
 All six checks pass.
 
-00:00:22.800 --> 00:00:27.800
+00:00:22.800 --> 00:00:28.000
 The Case File shows the verified finding
 and the evidence at shipping.py, line 3.
 
-00:00:27.800 --> 00:00:35.300
-The pull request summary shows
-the verdict and one blocker.
+00:00:28.000 --> 00:00:36.000
+A fresh review on PR #22 classifies the bug as should-fix.
+GitHub Actions posts Anvil Review’s summary.
 
-00:00:35.300 --> 00:00:44.000
-The inline comment explains the boundary error
+00:00:36.000 --> 00:00:44.000
+On the changed line, the reviewer explains the $5.99 charge
 and suggests restoring the inclusive comparison.
