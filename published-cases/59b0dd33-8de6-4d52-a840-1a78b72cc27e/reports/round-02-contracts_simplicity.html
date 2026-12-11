@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Round 2 Contracts &amp; Simplicity · Anvil Review</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<p><a href="../case.html">&larr; Back to Case File</a></p>
+<div class="card"><h1>Contracts &amp; Simplicity</h1>
+<p class="meta">Round 2 · Head <code>a8595235cebb</code> · Harness <code>pi</code> · Model <code>anvil/llm.primary</code> · Effort <code>low</code> · Exit 0 · 3.54s</p></div>
+<div class="card"><p><strong>Analysis:</strong></p>
+<p>The only change is <code>shipping.py:3</code> switching <code>subtotal_cents &gt;= 5000</code> to <code>subtotal_cents &gt; 5000</code>. The function&#x27;s documented contract (docstring, line 2) states free shipping applies on orders of <strong>$50 or more</strong>, i.e., <code>subtotal_cents &gt;= 5000</code> should qualify for free shipping. With the new strict <code>&gt;</code> comparison, an order of exactly $50.00 (5000 cents) is charged $5.99 — a direct contract violation and a customer-facing pricing regression introduced by this PR.</p>
+<ul>
+<li>No other hunks, no callers beyond the module itself (per the impact map), no hygiene/secret issues, no scope creep. The single defect is the off-by-one boundary regression, which matches the prior round&#x27;s open finding (head SHA unchanged, so it remains unfixed).</li>
+</ul>
+<p><strong>Verdict:</strong> Re-raise the prior finding — still present, <code>should_fix</code>.</p>
+<p>CANDIDATE_CLAIMS_JSON</p>
+<pre><code class="language-json">[{&quot;path&quot;:&quot;shipping.py&quot;,&quot;side&quot;:&quot;RIGHT&quot;,&quot;line_start&quot;:3,&quot;line_end&quot;:3,&quot;severity&quot;:&quot;should_fix&quot;,&quot;category&quot;:&quot;correctness&quot;,&quot;title&quot;:&quot;Off-by-one: exactly $50 orders charged shipping, contradicting &#x27;free on $50 or more&#x27; contract&quot;}]</code></pre></div>
+</body>
+</html>

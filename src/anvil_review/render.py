@@ -208,6 +208,7 @@ code {
   border-radius: 4px;
 }
 pre code { background: transparent; padding: 0; }
+.table-scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; margin: 0.75rem 0; }
 th, td { text-align: left; padding: 0.5rem 0.65rem; border-bottom: 1px solid var(--border); }
 th.align-center, td.align-center { text-align: center; }
@@ -801,7 +802,10 @@ def _markdown_to_html_lines(lines: list[str], *, depth: int = 0) -> str:
                     body_rows.append(f"<tr>{td_html}</tr>")
                     i += 1
                 tbody = f"<tbody>{''.join(body_rows)}</tbody>" if body_rows else "<tbody></tbody>"
-                out.append(f"<table><thead><tr>{th_cells}</tr></thead>{tbody}</table>")
+                out.append(
+                    '<div class="table-scroll" tabindex="0" role="region" aria-label="Report table">'
+                    f"<table><thead><tr>{th_cells}</tr></thead>{tbody}</table></div>"
+                )
                 continue
 
         # Heading (#..######)
@@ -916,6 +920,7 @@ def _page_shell(title: str, body_html: str, *, css_href: str) -> str:
     return (
         "<!DOCTYPE html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"<title>{html.escape(title, quote=True)} · Anvil Review</title>\n"
         f'<link rel="stylesheet" href="{html.escape(css_href, quote=True)}">\n'
         f"</head>\n<body>\n{body_html}\n</body>\n</html>\n"
@@ -2034,9 +2039,10 @@ def render_case_bundle(
                     "</div>"
                 )
             stages_table = (
+                '<div class="table-scroll" role="region" aria-label="Review stages" tabindex="0">'
                 "<table><thead><tr><th>Stage</th><th>Harness</th><th>Model</th><th>Status</th>"
                 "<th>Duration</th><th>Report</th></tr></thead>"
-                f"<tbody>{''.join(rows_html)}</tbody></table>"
+                f"<tbody>{''.join(rows_html)}</tbody></table></div>"
                 if rows_html
                 else '<p class="meta">No stages executed in this round.</p>'
             )

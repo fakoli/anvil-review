@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Round 2 Code Correctness &amp; Invariants · Anvil Review</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<p><a href="../case.html">&larr; Back to Case File</a></p>
+<div class="card"><h1>Code Correctness &amp; Invariants</h1>
+<p class="meta">Round 2 · Head <code>a8595235cebb</code> · Harness <code>pi</code> · Model <code>anvil/llm.primary</code> · Effort <code>low</code> · Exit 0 · 4.74s</p></div>
+<div class="card"><h2>Stage 2 Analysis: Code Correctness &amp; Invariants</h2>
+<p><strong>Changed hunk under scrutiny:</strong> <code>shipping.py:3</code> — <code>if subtotal_cents &gt; 5000:</code> (previously <code>&gt;= 5000</code>).</p>
+<h3>Boundary/invariant trace</h3>
+<ol>
+<li><strong>Boundary case <code>subtotal_cents == 5000</code> (exactly $50.00):</strong>
+<ul>
+<li>The docstring contract at <code>shipping.py:2</code> states free shipping on orders of <strong>$50 or more</strong>.</li>
+<li>Path: <code>shipping_fee(5000)</code> → <code>5000 &gt; 5000</code> is <code>False</code> → falls through to <code>return 599</code> at <code>shipping.py:5</code>.</li>
+<li>Result: an exactly-$50 order is charged $5.99, violating the documented contract. This is a strict off-by-one introduced by the changed line.</li>
+<li><strong>Prior finding F1 remains valid</strong> — the head SHA is unchanged since the prior round, the fix was never applied, so the defect must be re-raised (not resolved).</li>
+</ul>
+</li>
+</ol>
+<ol>
+<li><strong>Other boundaries:</strong> <code>0</code> → 599 (reasonable), negative inputs → 599 (no caller or validation contract exists in-repo; the impact map shows only the definition at <code>shipping.py:1</code>, no downstream callers), so no correctness defect provable at 1 hop.</li>
+</ol>
+<ol>
+<li><strong>No other interactions:</strong> the file has no exception paths, resources, closures, or mutable defaults; the sole observable behavior change is the <code>5000</code> boundary.</li>
+</ol>
+<h3>Verdict</h3>
+<p>One confirmed defect: the <code>&gt;=</code> → <code>&gt;</code> change breaks the documented free-shipping threshold at exactly $50.00. Fix: restore <code>if subtotal_cents &gt;= 5000:</code>.</p>
+<p>CANDIDATE_CLAIMS_JSON</p>
+<pre><code class="language-json">[{&quot;path&quot;:&quot;shipping.py&quot;,&quot;side&quot;:&quot;RIGHT&quot;,&quot;line_start&quot;:3,&quot;line_end&quot;:3,&quot;severity&quot;:&quot;should_fix&quot;,&quot;category&quot;:&quot;correctness&quot;,&quot;title&quot;:&quot;Off-by-one: orders of exactly $50 (5000 cents) are charged $5.99 shipping, contradicting the &#x27;free on $50 or more&#x27; docstring&quot;}]</code></pre></div>
+</body>
+</html>

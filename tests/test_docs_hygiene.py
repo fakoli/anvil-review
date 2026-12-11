@@ -329,3 +329,16 @@ def test_hooks_log_warnings_for_page_and_site_issues(
         )
     assert returned == collapsed_html
     assert any("guide.md" in record.getMessage() for record in caplog.records)
+
+
+def test_pages_preserves_case_file_download_urls(tmp_path: pathlib.Path) -> None:
+    """A PR's case and per-round judge links survive a fresh Pages build."""
+    hooks = _load_mkdocs_hooks()
+    hooks.on_post_build({"site_dir": str(tmp_path)})
+    case_pages = list((tmp_path / "cases").glob("*/case.html"))
+    assert case_pages
+    for case_page in case_pages:
+        judge_paths = re.findall(r'href="(rounds/round-\d+/verifier_judge\.md)"', case_page.read_text())
+        assert judge_paths
+        for judge_path in judge_paths:
+            assert (case_page.parent / judge_path).is_file()

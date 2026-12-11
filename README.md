@@ -24,7 +24,8 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/getting-started.md">Getting started</a> ·
   <a href="https://fakoli.github.io/anvil-review/">Documentation site</a> ·
-  <a href="https://fakoli.github.io/anvil-review/#demo">Watch the PR demo</a>
+  <a href="https://fakoli.github.io/anvil-review/#demo">Watch the narrated PR demo</a> ·
+  <a href="https://fakoli.github.io/anvil-review/github-app/#install-the-app-on-a-repository">Set up the GitHub App</a>
 </p>
 
 <p align="center">
