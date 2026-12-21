@@ -4163,3 +4163,55 @@ def test_cli_disabled_harnesses_from_user_config_enforced(
     assert seen_fb["fallback_harness"] == "codex"
     assert seen_fb["fallback_model"] is None
     assert seen_fb["harness_models"] == {"codex": "cli-gpt"}
+
+    # Mixed host stage must not auto-apply [defaults].fallback_* and must reject explicit --fallback-harness before --fresh.
+    seen_fb.clear()
+    rc_host_stage = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-fb-host-stage"),
+            "--stage-harness",
+            "verifier_judge=host",
+            "--harness-model",
+            "host=h1",
+            "--json",
+        ]
+    )
+    assert rc_host_stage == 0
+    _ = capsys.readouterr()
+    assert seen_fb["fallback_harness"] is None
+    assert seen_fb["fallback_model"] is None
+
+    rc_host_fb_fresh = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--stage-harness",
+            "verifier_judge=host",
+            "--harness-model",
+            "host=h1",
+            "--fallback-harness",
+            "codex",
+            "--fallback-model",
+            "m2",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_host_fb_fresh == 2
+    assert "cannot be combined with --fallback-harness" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()

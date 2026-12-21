@@ -2423,6 +2423,10 @@ def run_review_pipeline(
             raise ValueError(
                 "Host-delegated reviews cannot be combined with --sandbox-backend openshell"
             )
+        if norm_fallback_harness is not None:
+            raise ValueError(
+                "Host-delegated reviews cannot be combined with fallback_harness"
+            )
         validated_host_dir = resolve_host_dir(
             repo=repo_path,
             out_dir=case_path,

@@ -2763,3 +2763,12 @@ def test_coordinator_non_mock_fallback_disables_all_mock_openshell_exemption() -
     )
     with pytest.raises(ValueError, match="Unknown harness"):
         validate_coordinator_models(cfg_unknown_fb)
+
+    cfg_unknown_fb_default = CoordinatorConfig(
+        harness_name="mock",
+        fallback_harness="nonexistent-cli",
+        allow_default_model=True,
+        sandbox_backend="openshell",
+    )
+    with pytest.raises(ValueError, match="Unknown harness"):
+        validate_coordinator_models(cfg_unknown_fb_default)

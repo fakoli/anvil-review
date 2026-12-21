@@ -1629,6 +1629,11 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
     if not getattr(args, "_sandbox_backend_explicit", False) and "sandbox_backend" in eff:
         args.sandbox_backend = eff["sandbox_backend"]
 
+    cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
+    has_cli_host_stage = any(
+        v.strip().lower() == "host" for v in cli_stage_harnesses.values()
+    ) or str(getattr(args, "adjudicator_harness", "") or "").strip().lower() == "host"
+
     harness_explicit = bool(getattr(args, "_harness_explicit", False))
     cfg_harness = eff.get("harness")
     if not harness_explicit and cfg_harness:
@@ -1644,37 +1649,37 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             args.model = eff["model"]
         if not getattr(args, "_effort_explicit", False) and "effort" in eff:
             args.effort = eff["effort"]
-        if (
-            not getattr(args, "_fallback_harness_explicit", False)
-            and "fallback_harness" in eff
-        ):
-            args.fallback_harness = eff["fallback_harness"]
-        cfg_fb_harness = eff.get("fallback_harness")
-        if cfg_fb_harness and getattr(args, "fallback_harness", None) == cfg_fb_harness:
-            cli_hm = _parse_kv_overrides(
-                getattr(args, "harness_model", ()),
-                flag_name="--harness-model",
-                spec_label="HARNESS=MODEL",
-            )
-            env_var_map = dict(_HARNESS_MODEL_ENV_VARS)
-            fb_env_key = env_var_map.get(cfg_fb_harness)
-            has_explicit_fb_harness_model = bool(
-                cfg_fb_harness in cli_hm
-                or (fb_env_key and os.environ.get(fb_env_key))
-            )
+        if not has_cli_host_stage:
             if (
-                not getattr(args, "_fallback_model_explicit", False)
-                and not has_explicit_fb_harness_model
-                and "fallback_model" in eff
+                not getattr(args, "_fallback_harness_explicit", False)
+                and "fallback_harness" in eff
             ):
-                args.fallback_model = eff["fallback_model"]
-            if (
-                not getattr(args, "_fallback_effort_explicit", False)
-                and "fallback_effort" in eff
-            ):
-                args.fallback_effort = eff["fallback_effort"]
+                args.fallback_harness = eff["fallback_harness"]
+            cfg_fb_harness = eff.get("fallback_harness")
+            if cfg_fb_harness and getattr(args, "fallback_harness", None) == cfg_fb_harness:
+                cli_hm = _parse_kv_overrides(
+                    getattr(args, "harness_model", ()),
+                    flag_name="--harness-model",
+                    spec_label="HARNESS=MODEL",
+                )
+                env_var_map = dict(_HARNESS_MODEL_ENV_VARS)
+                fb_env_key = env_var_map.get(cfg_fb_harness)
+                has_explicit_fb_harness_model = bool(
+                    cfg_fb_harness in cli_hm
+                    or (fb_env_key and os.environ.get(fb_env_key))
+                )
+                if (
+                    not getattr(args, "_fallback_model_explicit", False)
+                    and not has_explicit_fb_harness_model
+                    and "fallback_model" in eff
+                ):
+                    args.fallback_model = eff["fallback_model"]
+                if (
+                    not getattr(args, "_fallback_effort_explicit", False)
+                    and "fallback_effort" in eff
+                ):
+                    args.fallback_effort = eff["fallback_effort"]
 
-    cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
     cli_stage_models = _parse_kv_overrides(
         getattr(args, "stage_model", ()),
         flag_name="--stage-model",
@@ -1761,6 +1766,12 @@ def _handle_run(args: argparse.Namespace) -> int:
             "fallback_model and fallback_effort require fallback_harness to be set."
         )
     if norm_fb_h is not None:
+        if str(args.harness).strip().lower() == "host" or any(
+            v.strip().lower() == "host" for v in overrides.values()
+        ):
+            raise ValueError(
+                "Host-delegated reviews cannot be combined with --fallback-harness"
+            )
         effective_fb_model = fb_model or harness_models.get(norm_fb_h)
         if (
             norm_fb_h != "mock"

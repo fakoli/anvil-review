@@ -5376,3 +5376,19 @@ def test_pipeline_primary_harness_fallback_sticky_and_preserves_adjudicator(
             notes=[],
             save_outputs=False,
         )
+
+    # 7. Mixed host/CLI rounds cannot be combined with fallback_harness.
+    with pytest.raises(ValueError, match="Host-delegated reviews cannot be combined with fallback_harness"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref="HEAD",
+            out_dir=tmp_path / "case-fb-mixed-host",
+            harness_name="pi",
+            model="pi-test-model",
+            stage_harnesses={"verifier_judge": "host"},
+            harness_models={"host": "h1"},
+            fallback_harness="codex",
+            fallback_model="gpt-6.3-astra",
+            tier="light",
+        )
