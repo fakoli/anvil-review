@@ -28,6 +28,7 @@ from .github_app import (
 )
 from .github_publisher import _sanitize_marker_id
 from .harnesses import (
+    HarnessError,
     ReviewHarness,
     build_sanitized_env,
     get_harness,
@@ -395,12 +396,17 @@ def validate_coordinator_models(config: CoordinatorConfig) -> None:
         )
         if stage_model is None:
             missing.append(f"{stage_name} (harness={h_name})")
-    if config.fallback_harness is not None and config.fallback_harness != "mock":
-        fb_model = config.fallback_model or (config.harness_models or {}).get(
-            config.fallback_harness
-        )
-        if fb_model is None:
-            missing.append(f"fallback (harness={config.fallback_harness})")
+    if config.fallback_harness is not None:
+        try:
+            get_harness(config.fallback_harness)
+        except HarnessError as exc:
+            raise ValueError(str(exc)) from exc
+        if config.fallback_harness != "mock":
+            fb_model = config.fallback_model or (config.harness_models or {}).get(
+                config.fallback_harness
+            )
+            if fb_model is None:
+                missing.append(f"fallback (harness={config.fallback_harness})")
     if missing:
         detail = ", ".join(missing)
         raise ValueError(

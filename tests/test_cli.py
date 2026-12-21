@@ -4058,3 +4058,108 @@ def test_cli_disabled_harnesses_from_user_config_enforced(
     assert rc_bad_fb == 2
     assert "fallback_harness" in json.loads(capsys.readouterr().err)["error"]
     assert (keep_case / "case.json").is_file()
+
+    # --fresh must also fail before wiping when fallback model pin is missing or harness is unknown.
+    rc_unpinned_fb = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--fallback-harness",
+            "codex",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_unpinned_fb == 2
+    assert "Explicit model selection" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()
+
+    rc_unknown_fb = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--fallback-harness",
+            "nonexistent-cli",
+            "--fallback-model",
+            "m2",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_unknown_fb == 1
+    assert "Unknown harness" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()
+
+    # Explicit --harness-model codex=... must beat [defaults].fallback_model.
+    fb_cfg = tmp_path / "fb_override.toml"
+    fb_cfg.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "pi-test-model"\n'
+        'fallback_harness = "codex"\n'
+        'fallback_model = "config-gpt"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(fb_cfg))
+    seen_fb: dict[str, Any] = {}
+
+    def fake_capture_fb(**kwargs: Any) -> dict[str, Any]:
+        seen_fb.update(kwargs)
+        return {
+            "ok": True,
+            "round_number": 1,
+            "status": "completed",
+            "head_sha": "abc123def456",
+            "tier": "light",
+            "adjudicator_independent": False,
+            "convergence_guard_active": False,
+            "fallback_activated": False,
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_capture_fb)
+    rc_override = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-fb-override"),
+            "--harness-model",
+            "codex=cli-gpt",
+            "--json",
+        ]
+    )
+    assert rc_override == 0
+    _ = capsys.readouterr()
+    assert seen_fb["fallback_harness"] == "codex"
+    assert seen_fb["fallback_model"] is None
+    assert seen_fb["harness_models"] == {"codex": "cli-gpt"}

@@ -65,6 +65,7 @@ from .github_publisher import GitHubReviewPublisher
 from .git_context import collect_diff_context
 from .harnesses import (
     HarnessError,
+    get_harness,
     probe_harnesses,
     reject_host_harness,
     validate_effort_name,
@@ -1650,8 +1651,20 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             args.fallback_harness = eff["fallback_harness"]
         cfg_fb_harness = eff.get("fallback_harness")
         if cfg_fb_harness and getattr(args, "fallback_harness", None) == cfg_fb_harness:
+            cli_hm = _parse_kv_overrides(
+                getattr(args, "harness_model", ()),
+                flag_name="--harness-model",
+                spec_label="HARNESS=MODEL",
+            )
+            env_var_map = dict(_HARNESS_MODEL_ENV_VARS)
+            fb_env_key = env_var_map.get(cfg_fb_harness)
+            has_explicit_fb_harness_model = bool(
+                cfg_fb_harness in cli_hm
+                or (fb_env_key and os.environ.get(fb_env_key))
+            )
             if (
                 not getattr(args, "_fallback_model_explicit", False)
+                and not has_explicit_fb_harness_model
                 and "fallback_model" in eff
             ):
                 args.fallback_model = eff["fallback_model"]
@@ -1747,6 +1760,18 @@ def _handle_run(args: argparse.Namespace) -> int:
         raise ValueError(
             "fallback_model and fallback_effort require fallback_harness to be set."
         )
+    if norm_fb_h is not None:
+        effective_fb_model = fb_model or harness_models.get(norm_fb_h)
+        if (
+            norm_fb_h != "mock"
+            and not allow_default_model
+            and effective_fb_model is None
+        ):
+            raise ValueError(
+                f"Explicit model selection is required for fallback_harness={norm_fb_h!r}; "
+                f"pass --fallback-model, --harness-model {norm_fb_h}=MODEL, or --allow-default-model."
+            )
+        get_harness(norm_fb_h)
     resolved_out_dir = (
         Path(args.out).resolve()
         if args.out is not None

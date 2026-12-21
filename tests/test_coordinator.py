@@ -2754,3 +2754,12 @@ def test_coordinator_non_mock_fallback_disables_all_mock_openshell_exemption() -
             harness_name="mock",
             fallback_model="gpt-6.3-astra",
         )
+
+    cfg_unknown_fb = CoordinatorConfig(
+        harness_name="mock",
+        fallback_harness="nonexistent-cli",
+        fallback_model="m1",
+        sandbox_backend="openshell",
+    )
+    with pytest.raises(ValueError, match="Unknown harness"):
+        validate_coordinator_models(cfg_unknown_fb)
