@@ -1064,6 +1064,7 @@ class StageSpec:
     fallback_harness: ReviewHarness | None = None
     fallback_model: str | None = None
     fallback_effort: str | None = None
+    fallback_cmd_executor: CommandExecutor | None = None
 
 
 @dataclass(slots=True)
@@ -1118,6 +1119,15 @@ def run_stage_group(
         spec: StageSpec,
     ) -> tuple[str, StageArtifact, str, str, str | None]:
         assert spec.fallback_harness is not None
+        if (
+            sandbox_backend == "openshell"
+            and spec.fallback_harness.name != "mock"
+            and spec.fallback_cmd_executor is None
+        ):
+            raise SandboxError(
+                f"OpenShell executor required for non-mock fallback harness "
+                f"{spec.fallback_harness.name!r} on stage {spec.stage!r}."
+            )
         fb_user_prompt = spec.user_prompt
         fb_schema = spec.json_schema
         # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
@@ -1138,7 +1148,7 @@ def run_stage_group(
             spec.fallback_model,
             spec.fallback_effort,
             json_schema=fb_schema,
-            cmd_executor=spec.cmd_executor,
+            cmd_executor=spec.fallback_cmd_executor,
             cancel_event=cancel_event,
             sandbox_backend=sandbox_backend,
             sandbox_workspace_dir=sandbox_workspace_dir,
@@ -2908,6 +2918,21 @@ def run_review_pipeline(
                 and (fallback_harness_inst.name, effective_fallback_model)
                 != (h.name, st_model)
             )
+            fb_cmd_exec = (
+                _maybe_stage_executor(
+                    stage,
+                    fallback_harness_inst,
+                    active_executor,
+                    explicit_executor_given=explicit_exec,
+                    sandbox_backend=effective_sandbox_backend,
+                    head_sha=diff_ctx.head_sha,
+                    cancel_event=cancel_event,
+                    receipts_out=stage_receipts,
+                    receipts_lock=receipts_lock,
+                )
+                if attach_fb and fallback_harness_inst is not None
+                else None
+            )
             return StageSpec(
                 stage=stage,
                 harness=h,
@@ -2920,6 +2945,7 @@ def run_review_pipeline(
                 fallback_harness=fallback_harness_inst if attach_fb else None,
                 fallback_model=effective_fallback_model if attach_fb else None,
                 fallback_effort=validated_fallback_effort if attach_fb else None,
+                fallback_cmd_executor=fb_cmd_exec,
             )
 
         executor_prepared = False
@@ -2941,6 +2967,14 @@ def run_review_pipeline(
                             sandbox_backend=effective_sandbox_backend,
                         )
                         for st in planned_stages
+                    ) or (
+                        fallback_harness_inst is not None
+                        and norm_harness != "host"
+                        and _should_pass_sandbox_executor(
+                            fallback_harness_inst,
+                            explicit_executor_given=explicit_exec,
+                            sandbox_backend=effective_sandbox_backend,
+                        )
                     )
                     executor_prepared = True
                     if uses_active_executor:
@@ -2974,6 +3008,14 @@ def run_review_pipeline(
                             sandbox_backend=effective_sandbox_backend,
                         )
                         for st in planned_stages
+                    ) or (
+                        fallback_harness_inst is not None
+                        and norm_harness != "host"
+                        and _should_pass_sandbox_executor(
+                            fallback_harness_inst,
+                            explicit_executor_given=explicit_exec,
+                            sandbox_backend=effective_sandbox_backend,
+                        )
                     )
                     if uses_active_executor:
                         executor_prepared = True
@@ -4048,6 +4090,8 @@ def run_review_pipeline(
         diff_summary["fallback_harness"] = norm_fallback_harness
         diff_summary["fallback_model"] = effective_fallback_model
         diff_summary["fallback_stages"] = list(fallback_state["stages"])
+        if fallback_state["reason"]:
+            diff_summary["fallback_reason"] = fallback_state["reason"]
 
     round_record = RoundRecord(
         round_number=round_number,

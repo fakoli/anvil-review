@@ -271,7 +271,14 @@ def resolve_defaults_for_tier(
         if val is not None:
             resolved[key] = val
     if tier in _TIER_OVERRIDE_NAMES and tier in cfg.tier_overrides:
-        resolved.update(cfg.tier_overrides[tier])
+        tier_ov = cfg.tier_overrides[tier]
+        if (
+            "fallback_harness" in tier_ov
+            and tier_ov["fallback_harness"] != cfg.fallback_harness
+        ):
+            resolved.pop("fallback_model", None)
+            resolved.pop("fallback_effort", None)
+        resolved.update(tier_ov)
     return resolved
 
 

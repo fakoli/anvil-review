@@ -280,6 +280,25 @@ def test_user_config_fallback_fields_validation_tier_and_no_leak(
     assert deep["fallback_model"] == "gpt-6.3-astra"
     assert deep["fallback_effort"] == "high"
 
+    # Tier overriding fallback_harness to a different harness must NOT inherit base model/effort.
+    switch_cfg = tmp_path / "switch_fb.toml"
+    switch_cfg.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'fallback_harness = "codex"\n'
+        'fallback_model = "gpt-6.3-astra"\n'
+        'fallback_effort = "medium"\n'
+        '\n'
+        '[defaults.tiers.deep]\n'
+        'fallback_harness = "agy"\n',
+        encoding="utf-8",
+    )
+    switch_loaded = load_user_review_defaults(switch_cfg)
+    switch_deep = resolve_defaults_for_tier(switch_loaded, "deep")
+    assert switch_deep["fallback_harness"] == "agy"
+    assert "fallback_model" not in switch_deep
+    assert "fallback_effort" not in switch_deep
+
     monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
     parser = build_parser()
 

@@ -5344,3 +5344,35 @@ def test_pipeline_primary_harness_fallback_sticky_and_preserves_adjudicator(
             fallback_model="gpt-6.3-astra",
             tier="light",
         )
+
+    # 6. Non-mock fallback under OpenShell must fail closed if fallback_cmd_executor is missing.
+    from anvil_review.pipeline import StageSpec, run_stage_group
+
+    fb_spec = StageSpec(
+        stage="correctness_invariants",
+        harness=pi_fail,
+        system_prompt="sys",
+        user_prompt="usr",
+        model="pi-test-model",
+        effort="low",
+        fallback_harness=codex_ok,
+        fallback_model="gpt-6.3-astra",
+        fallback_effort="medium",
+        fallback_cmd_executor=None,
+    )
+    with pytest.raises(SandboxError, match="OpenShell executor required"):
+        run_stage_group(
+            [fb_spec],
+            repo_path=repo,
+            case_path=tmp_path / "case-fb-os-missing",
+            round_number=1,
+            timeout_s=30,
+            max_workers=1,
+            cancel_event=None,
+            on_cancel=None,
+            sandbox_backend="openshell",
+            sandbox_workspace_dir="/sandbox/workspace",
+            stage_artifacts={},
+            notes=[],
+            save_outputs=False,
+        )
