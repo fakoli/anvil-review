@@ -28,6 +28,7 @@ from .github_app import (
 )
 from .github_publisher import _sanitize_marker_id
 from .harnesses import (
+    HarnessError,
     ReviewHarness,
     build_sanitized_env,
     get_harness,
@@ -244,6 +245,9 @@ class CoordinatorConfig:
     stage_harnesses: dict[str, str] | None = None
     model: str | None = None
     effort: str | None = None
+    fallback_harness: str | None = None
+    fallback_model: str | None = None
+    fallback_effort: str | None = None
     harness_models: dict[str, str] | None = None
     stage_models: dict[str, str] | None = None
     stage_efforts: dict[str, str] | None = None
@@ -269,6 +273,7 @@ class CoordinatorConfig:
             validate_case_remote(self.case_remote, self.public_base_url)
         reject_host_harness(
             self.harness_name,
+            self.fallback_harness,
             stage_harnesses=self.stage_harnesses,
             harness_models=self.harness_models,
         )
@@ -317,6 +322,27 @@ class CoordinatorConfig:
             self.stage_harnesses = dict(self.stage_harnesses)
         self.model = validate_model_name(self.model)
         self.effort = validate_effort_name(self.effort)
+        if self.fallback_harness is not None:
+            fb_harness = self.fallback_harness.strip()
+            if not fb_harness:
+                raise ValueError("fallback_harness must be a non-empty string.")
+            if fb_harness.lower() == "host":
+                raise ValueError("fallback_harness cannot be 'host'.")
+            self.fallback_harness = fb_harness
+        self.fallback_model = validate_model_name(
+            self.fallback_model,
+            field_name="fallback_model",
+        )
+        self.fallback_effort = validate_effort_name(
+            self.fallback_effort,
+            field_name="fallback_effort",
+        )
+        if self.fallback_harness is None and (
+            self.fallback_model is not None or self.fallback_effort is not None
+        ):
+            raise ValueError(
+                "fallback_model and fallback_effort require fallback_harness to be set."
+            )
         self.escalation_stage_model = validate_model_name(
             self.escalation_stage_model,
             field_name="escalation_stage_model",
@@ -343,6 +369,11 @@ class CoordinatorConfig:
 
 def validate_coordinator_models(config: CoordinatorConfig) -> None:
     """Fail closed if a coordinator config leaves any non-mock harness without an explicit model."""
+    if config.fallback_harness is not None:
+        try:
+            get_harness(config.fallback_harness)
+        except HarnessError as exc:
+            raise ValueError(str(exc)) from exc
     if config.allow_default_model:
         return
     missing: list[str] = []
@@ -370,6 +401,12 @@ def validate_coordinator_models(config: CoordinatorConfig) -> None:
         )
         if stage_model is None:
             missing.append(f"{stage_name} (harness={h_name})")
+    if config.fallback_harness is not None and config.fallback_harness != "mock":
+        fb_model = config.fallback_model or (config.harness_models or {}).get(
+            config.fallback_harness
+        )
+        if fb_model is None:
+            missing.append(f"fallback (harness={config.fallback_harness})")
     if missing:
         detail = ", ".join(missing)
         raise ValueError(
@@ -380,8 +417,10 @@ def validate_coordinator_models(config: CoordinatorConfig) -> None:
 
 
 def all_stage_harnesses_mock(config: CoordinatorConfig) -> bool:
-    """Return True only when the default harness and every stage override are 'mock'."""
+    """Return True only when the default harness, fallback harness, and every stage override are 'mock'."""
     if config.harness_name != "mock":
+        return False
+    if config.fallback_harness is not None and config.fallback_harness != "mock":
         return False
     return all(h_name == "mock" for h_name in (config.stage_harnesses or {}).values())
 
@@ -2081,6 +2120,9 @@ class ReviewCoordinator:
                     stage_harnesses=self.config.stage_harnesses,
                     model=self.config.model,
                     effort=self.config.effort,
+                    fallback_harness=self.config.fallback_harness,
+                    fallback_model=self.config.fallback_model,
+                    fallback_effort=self.config.fallback_effort,
                     harness_models=self.config.harness_models,
                     stage_models=self.config.stage_models,
                     stage_efforts=self.config.stage_efforts,

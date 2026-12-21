@@ -3824,3 +3824,394 @@ def test_run_omitted_out_uses_persistent_branch_dir_and_fresh_resets_safely(
     err_refused = json.loads(capsys.readouterr().err)
     assert "--fresh refused" in err_refused["error"]
     assert (unrelated / "keep.txt").exists()
+
+
+def test_cli_fallback_flags_forwarded_on_run_and_serve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured_run: dict[str, Any] = {}
+
+    def fake_run_pipeline(**kwargs: Any) -> dict[str, Any]:
+        captured_run.update(kwargs)
+        return {
+            "ok": True,
+            "round_number": 1,
+            "status": "completed",
+            "head_sha": "abc123def456",
+            "tier": "light",
+            "adjudicator_independent": True,
+            "convergence_guard_active": False,
+            "fallback_activated": False,
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_run_pipeline)
+    repo, base_sha = _init_sample_repo(tmp_path)
+    rc_run = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-fb"),
+            "--harness",
+            "pi",
+            "--model",
+            "pi-test-model",
+            "--fallback-harness",
+            "codex",
+            "--fallback-model",
+            "gpt-6.3-astra",
+            "--fallback-effort",
+            "medium",
+            "--no-user-config",
+            "--json",
+        ]
+    )
+    assert rc_run == 0
+    _ = capsys.readouterr()
+    assert captured_run["fallback_harness"] == "codex"
+    assert captured_run["fallback_model"] == "gpt-6.3-astra"
+    assert captured_run["fallback_effort"] == "medium"
+
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_fb")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+    rc_srv = main(
+        [
+            "serve",
+            "--harness",
+            "pi",
+            "--model",
+            "pi-test-model",
+            "--fallback-harness",
+            "codex",
+            "--fallback-model",
+            "gpt-6.3-astra",
+            "--fallback-effort",
+            "medium",
+            "--sandbox-backend",
+            "openshell",
+            "--cases-dir",
+            str(tmp_path / "cases-fb"),
+            "--db-path",
+            str(tmp_path / "queue-fb.sqlite3"),
+            "--check-config",
+        ]
+    )
+    assert rc_srv == 0
+    srv_cfg = json.loads(capsys.readouterr().out)
+    assert srv_cfg["fallback_harness"] == "codex"
+    assert srv_cfg["fallback_model"] == "gpt-6.3-astra"
+    assert srv_cfg["fallback_effort"] == "medium"
+
+
+def test_cli_disabled_harnesses_from_user_config_enforced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "operator.toml"
+    cfg_path.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "pi-test-model"\n'
+        'disabled_harnesses = ["claude"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ANVIL_REVIEW_NO_USER_CONFIG", raising=False)
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
+    monkeypatch.setenv("ANVIL_REVIEW_WEBHOOK_SECRET", "whsec_dis")
+    monkeypatch.delenv("ANVIL_REVIEW_APP_ID", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_PRIVATE_KEY_PEM", raising=False)
+
+    # harnesses --json marks claude as disabled while preserving it in the registry.
+    rc_h = main(["harnesses", "--json"])
+    assert rc_h == 0
+    h_data = json.loads(capsys.readouterr().out)
+    assert "claude" in h_data and h_data["claude"].get("disabled") is True
+    assert "pi" in h_data and "disabled" not in h_data["pi"]
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    out_dir = str(tmp_path / "out-disabled")
+
+    for bad_argv in (
+        ["run", "--repo", str(repo), "--base", base_sha, "--out", out_dir, "--harness", "claude", "--model", "m1"],
+        ["run", "--repo", str(repo), "--base", base_sha, "--out", out_dir, "--stage-harness", "verifier_judge=claude", "--harness-model", "claude=m1"],
+        ["run", "--repo", str(repo), "--base", base_sha, "--out", out_dir, "--fallback-harness", "claude", "--fallback-model", "m1"],
+        ["serve", "--harness", "claude", "--model", "m1", "--sandbox-backend", "openshell", "--cases-dir", str(tmp_path / "cases"), "--db-path", str(tmp_path / "q.sqlite3"), "--check-config"],
+        ["eval", "--manifest", "benchmarks/corpus.json", "--harness", "claude", "--model", "m1"],
+        ["compare", "--repo", str(repo), "--base", base_sha, "--candidate", "name=c1,harness=claude,model=m1", "--candidate", "name=c2,harness=mock"],
+    ):
+        rc = main(bad_argv)
+        assert rc == 2, f"Expected exit 2 for {bad_argv}"
+        err = json.loads(capsys.readouterr().err)
+        assert "disabled by operator config" in err["error"]
+
+    # --no-user-config bypasses disabled_harnesses on run.
+    def fake_ok(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs["harness_name"] == "claude"
+        return {
+            "ok": True,
+            "round_number": 1,
+            "status": "completed",
+            "head_sha": "abc123def456",
+            "tier": "light",
+            "adjudicator_independent": False,
+            "convergence_guard_active": False,
+            "fallback_activated": False,
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_ok)
+    rc_bypass = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            out_dir,
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--no-user-config",
+            "--json",
+        ]
+    )
+    assert rc_bypass == 0
+    _ = capsys.readouterr()
+
+    # --no-user-config works on harnesses/serve/eval/compare as well.
+    rc_h_bypass = main(["harnesses", "--no-user-config", "--json"])
+    assert rc_h_bypass == 0
+    h_bypass = json.loads(capsys.readouterr().out)
+    assert "claude" in h_bypass and "disabled" not in h_bypass["claude"]
+
+    rc_srv_bypass = main(
+        [
+            "serve",
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--sandbox-backend",
+            "openshell",
+            "--cases-dir",
+            str(tmp_path / "cases"),
+            "--db-path",
+            str(tmp_path / "q.sqlite3"),
+            "--no-user-config",
+            "--check-config",
+        ]
+    )
+    assert rc_srv_bypass == 0
+    _ = capsys.readouterr()
+
+    # Invalid fallback flags must fail before --fresh clears an existing Case File.
+    keep_case = tmp_path / "keep-case"
+    keep_case.mkdir()
+    (keep_case / "case.json").write_text('{"schema_version":"1.0"}', encoding="utf-8")
+    rc_bad_fb = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--fallback-model",
+            "gpt-6.3-astra",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_bad_fb == 2
+    assert "fallback_harness" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()
+
+    # --fresh must also fail before wiping when fallback model pin is missing or harness is unknown.
+    rc_unpinned_fb = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--fallback-harness",
+            "codex",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_unpinned_fb == 2
+    assert "Explicit model selection" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()
+
+    rc_unknown_fb = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--fallback-harness",
+            "nonexistent-cli",
+            "--fallback-model",
+            "m2",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_unknown_fb == 1
+    assert "Unknown harness" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()
+
+    # Explicit --harness-model codex=... must beat [defaults].fallback_model.
+    fb_cfg = tmp_path / "fb_override.toml"
+    fb_cfg.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "pi-test-model"\n'
+        'fallback_harness = "codex"\n'
+        'fallback_model = "config-gpt"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(fb_cfg))
+    seen_fb: dict[str, Any] = {}
+
+    def fake_capture_fb(**kwargs: Any) -> dict[str, Any]:
+        seen_fb.update(kwargs)
+        return {
+            "ok": True,
+            "round_number": 1,
+            "status": "completed",
+            "head_sha": "abc123def456",
+            "tier": "light",
+            "adjudicator_independent": False,
+            "convergence_guard_active": False,
+            "fallback_activated": False,
+            "summary": {
+                "recommendation": "Approve",
+                "blockers": 0,
+                "should_fix": 0,
+                "subtract": 0,
+                "nits": 0,
+                "dropped": 0,
+            },
+            "outputs": {"case_html": "case.html", "pr_comment_md": "pr-comment.md"},
+        }
+
+    monkeypatch.setattr(cli, "run_review_pipeline", fake_capture_fb)
+    rc_override = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-fb-override"),
+            "--harness-model",
+            "codex=cli-gpt",
+            "--json",
+        ]
+    )
+    assert rc_override == 0
+    _ = capsys.readouterr()
+    assert seen_fb["fallback_harness"] == "codex"
+    assert seen_fb["fallback_model"] is None
+    assert seen_fb["harness_models"] == {"codex": "cli-gpt"}
+
+    # Mixed host stage must not auto-apply [defaults].fallback_* and must reject explicit --fallback-harness before --fresh.
+    seen_fb.clear()
+    rc_host_stage = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(tmp_path / "out-fb-host-stage"),
+            "--stage-harness",
+            "verifier_judge=host",
+            "--harness-model",
+            "host=h1",
+            "--json",
+        ]
+    )
+    assert rc_host_stage == 0
+    _ = capsys.readouterr()
+    assert seen_fb["fallback_harness"] is None
+    assert seen_fb["fallback_model"] is None
+
+    rc_host_fb_fresh = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--stage-harness",
+            "verifier_judge=host",
+            "--harness-model",
+            "host=h1",
+            "--fallback-harness",
+            "codex",
+            "--fallback-model",
+            "m2",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_host_fb_fresh == 2
+    assert "cannot be combined with --fallback-harness" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -26,12 +26,16 @@ _DEFAULT_SCALAR_KEYS: frozenset[str] = frozenset(
         "adjudicator_harness",
         "adjudicator_model",
         "adjudicator_effort",
+        "fallback_harness",
+        "fallback_model",
+        "fallback_effort",
         "timeout",
         "tier",
         "sandbox_backend",
+        "disabled_harnesses",
     }
 )
-_TIER_OVERRIDE_KEYS: frozenset[str] = _DEFAULT_SCALAR_KEYS - {"tier"}
+_TIER_OVERRIDE_KEYS: frozenset[str] = _DEFAULT_SCALAR_KEYS - {"tier", "disabled_harnesses"}
 
 
 def _clean_token(value: Any, *, field_name: str) -> str:
@@ -67,9 +71,13 @@ class UserReviewDefaults:
     adjudicator_harness: str | None = None
     adjudicator_model: str | None = None
     adjudicator_effort: str | None = None
+    fallback_harness: str | None = None
+    fallback_model: str | None = None
+    fallback_effort: str | None = None
     timeout: int | None = None
     tier: str | None = None
     sandbox_backend: str | None = None
+    disabled_harnesses: tuple[str, ...] = ()
     tier_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -112,6 +120,23 @@ def _parse_defaults_mapping(
         parsed["adjudicator_effort"] = validate_effort_name(
             raw["adjudicator_effort"], field_name=f"{context_label}.adjudicator_effort"
         )
+    if "fallback_harness" in raw:
+        fb_harness = _clean_token(
+            raw["fallback_harness"], field_name=f"{context_label}.fallback_harness"
+        )
+        if fb_harness.lower() == "host":
+            raise ValueError(
+                f"Invalid {context_label}.fallback_harness {fb_harness!r}; 'host' cannot be used as a fallback harness."
+            )
+        parsed["fallback_harness"] = fb_harness
+    if "fallback_model" in raw:
+        parsed["fallback_model"] = validate_model_name(
+            raw["fallback_model"], field_name=f"{context_label}.fallback_model"
+        )
+    if "fallback_effort" in raw:
+        parsed["fallback_effort"] = validate_effort_name(
+            raw["fallback_effort"], field_name=f"{context_label}.fallback_effort"
+        )
     if "timeout" in raw:
         timeout_val = raw["timeout"]
         if isinstance(timeout_val, bool) or not isinstance(timeout_val, int) or timeout_val < 1:
@@ -131,6 +156,22 @@ def _parse_defaults_mapping(
                 f"Invalid {context_label}.sandbox_backend {sb_val!r}; expected 'local' or 'openshell'."
             )
         parsed["sandbox_backend"] = sb_val
+    if "disabled_harnesses" in raw:
+        raw_disabled = raw["disabled_harnesses"]
+        if not isinstance(raw_disabled, list):
+            raise ValueError(
+                f"{context_label}.disabled_harnesses must be a list of non-empty harness names."
+            )
+        cleaned_disabled: list[str] = []
+        seen_disabled: set[str] = set()
+        for idx, item in enumerate(raw_disabled):
+            token = _clean_token(
+                item, field_name=f"{context_label}.disabled_harnesses[{idx}]"
+            ).lower()
+            if token not in seen_disabled:
+                seen_disabled.add(token)
+                cleaned_disabled.append(token)
+        parsed["disabled_harnesses"] = tuple(cleaned_disabled)
     return parsed
 
 
@@ -184,6 +225,23 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
                 context_label=f"defaults.tiers.{tier_name}",
             )
 
+    if base_parsed.get("fallback_harness") is None and (
+        base_parsed.get("fallback_model") is not None
+        or base_parsed.get("fallback_effort") is not None
+    ):
+        raise ValueError(
+            "defaults.fallback_model and defaults.fallback_effort require defaults.fallback_harness to be set."
+        )
+    for tier_name, tier_cfg in tier_overrides.items():
+        eff_fb_harness = tier_cfg.get("fallback_harness", base_parsed.get("fallback_harness"))
+        if eff_fb_harness is None and (
+            tier_cfg.get("fallback_model") is not None
+            or tier_cfg.get("fallback_effort") is not None
+        ):
+            raise ValueError(
+                f"defaults.tiers.{tier_name}.fallback_model and fallback_effort require fallback_harness to be set."
+            )
+
     return UserReviewDefaults(
         harness=base_parsed.get("harness"),
         model=base_parsed.get("model"),
@@ -192,9 +250,13 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
         adjudicator_harness=base_parsed.get("adjudicator_harness"),
         adjudicator_model=base_parsed.get("adjudicator_model"),
         adjudicator_effort=base_parsed.get("adjudicator_effort"),
+        fallback_harness=base_parsed.get("fallback_harness"),
+        fallback_model=base_parsed.get("fallback_model"),
+        fallback_effort=base_parsed.get("fallback_effort"),
         timeout=base_parsed.get("timeout"),
         tier=base_parsed.get("tier"),
         sandbox_backend=base_parsed.get("sandbox_backend"),
+        disabled_harnesses=base_parsed.get("disabled_harnesses", ()),
         tier_overrides=tier_overrides,
     )
 
@@ -209,5 +271,51 @@ def resolve_defaults_for_tier(
         if val is not None:
             resolved[key] = val
     if tier in _TIER_OVERRIDE_NAMES and tier in cfg.tier_overrides:
-        resolved.update(cfg.tier_overrides[tier])
+        tier_ov = cfg.tier_overrides[tier]
+        if (
+            "fallback_harness" in tier_ov
+            and tier_ov["fallback_harness"] != cfg.fallback_harness
+        ):
+            resolved.pop("fallback_model", None)
+            resolved.pop("fallback_effort", None)
+        resolved.update(tier_ov)
     return resolved
+
+
+def reject_disabled_harnesses(
+    disabled_harnesses: Sequence[str],
+    *harness_names: str | None,
+    stage_harnesses: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
+    exc_type: type[Exception] = ValueError,
+) -> None:
+    """Raise ``exc_type`` if any selected harness is listed in ``disabled_harnesses``."""
+    disabled_set = {
+        name.strip().lower()
+        for name in disabled_harnesses
+        if isinstance(name, str) and name.strip()
+    }
+    if not disabled_set:
+        return
+    blocked: list[str] = []
+    seen: set[str] = set()
+    candidates: list[str] = [
+        name for name in harness_names if isinstance(name, str) and name.strip()
+    ]
+    if stage_harnesses:
+        candidates.extend(
+            name for name in stage_harnesses.values() if isinstance(name, str) and name.strip()
+        )
+    for raw in candidates:
+        norm = raw.strip().lower()
+        if norm in disabled_set and norm not in seen:
+            seen.add(norm)
+            blocked.append(raw.strip())
+    if blocked:
+        joined = ", ".join(blocked)
+        source = f" ({config_path})" if config_path is not None else ""
+        raise exc_type(
+            f"Harness {joined!r} is disabled by operator config{source}. "
+            "Choose another harness or pass --no-user-config "
+            "(or set ANVIL_REVIEW_NO_USER_CONFIG=1) to bypass operator defaults."
+        )

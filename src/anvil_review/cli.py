@@ -65,6 +65,7 @@ from .github_publisher import GitHubReviewPublisher
 from .git_context import collect_diff_context
 from .harnesses import (
     HarnessError,
+    get_harness,
     probe_harnesses,
     reject_host_harness,
     validate_effort_name,
@@ -100,7 +101,12 @@ from .queue_store import QueueStore
 from .redact import redact_data, redact_text
 from .render import render_case_bundle
 from .sandbox import SandboxConfig, SandboxError
-from .user_config import load_user_review_defaults, resolve_defaults_for_tier
+from .user_config import (
+    load_user_review_defaults,
+    reject_disabled_harnesses,
+    resolve_defaults_for_tier,
+    resolve_user_config_path,
+)
 from .validate import (
     combine_validation_reports,
     validate_case_dir,
@@ -444,6 +450,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_h = sub.add_parser("harnesses", help="Inspect available local CLI harnesses")
+    p_h.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
     p_h.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_init = sub.add_parser(
@@ -576,6 +588,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--model", default=None, action=_TrackExplicitAction, help="Explicit model for default harness")
     p_run.add_argument("--effort", default=None, action=_TrackExplicitAction, help="Optional reasoning/effort override")
+    p_run.add_argument(
+        "--fallback-harness",
+        default=None,
+        action=_TrackExplicitAction,
+        help="Fallback CLI harness used when the primary default harness fails",
+    )
+    p_run.add_argument(
+        "--fallback-model",
+        default=None,
+        action=_TrackExplicitAction,
+        help="Explicit model for --fallback-harness",
+    )
+    p_run.add_argument(
+        "--fallback-effort",
+        default=None,
+        action=_TrackExplicitAction,
+        help="Optional reasoning/effort override for --fallback-harness",
+    )
     _add_model_selection_flags(p_run)
     p_run.add_argument("--title", default="", help="Optional Case File title")
     p_run.add_argument("--timeout", type=int, default=300, action=_TrackExplicitAction, help="Per-stage timeout seconds")
@@ -748,6 +778,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--model", default=None, help="Explicit model for default harness")
     p_srv.add_argument("--effort", default=None, help="Optional reasoning/effort override")
     p_srv.add_argument(
+        "--fallback-harness",
+        default=None,
+        help="Fallback CLI harness used when the primary default harness fails",
+    )
+    p_srv.add_argument(
+        "--fallback-model",
+        default=None,
+        help="Explicit model for --fallback-harness",
+    )
+    p_srv.add_argument(
+        "--fallback-effort",
+        default=None,
+        help="Optional reasoning/effort override for --fallback-harness",
+    )
+    p_srv.add_argument(
         "--escalation-stage-model",
         default=None,
         help="Optional escalated model for Stage 3 verifier_judge on medium_high risk rounds",
@@ -819,6 +864,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--check-config",
         action="store_true",
         help="Validate configuration and exit without binding ports",
+    )
+    p_srv.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
     )
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -895,6 +946,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
     )
     p_eval.add_argument("--out-dir", default=None, help="Optional evaluation Case Files output dir")
+    p_eval.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
     p_eval.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_cmp = sub.add_parser(
@@ -943,6 +1000,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--max-failed-cases", type=int, default=None, help="Corpus gate: max failed cases (default 0)")
     p_cmp.add_argument("--allow-degraded", action="store_true", help="Do not fail comparison gate on degraded runs")
     p_cmp.add_argument("--strict", action="store_true", help="Exit non-zero if comparison gate does not pass")
+    p_cmp.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
     p_cmp.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_val = sub.add_parser(
@@ -1006,6 +1069,7 @@ def _format_harness_summary_line(name: str, info: dict[str, Any]) -> str:
         "supports_effort",
         "supports_model",
         "auth_status",
+        "disabled",
     ):
         if key in info and info[key] is not None:
             parts.append(f"{key}={info[key]}")
@@ -1022,8 +1086,17 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
     )
     reject_host_harness(
         args.harness,
+        getattr(args, "fallback_harness", None),
         stage_harnesses=overrides,
         harness_models=cli_harness_models,
+    )
+    disabled_harnesses, cfg_path = _load_disabled_harnesses(args)
+    reject_disabled_harnesses(
+        disabled_harnesses,
+        args.harness,
+        getattr(args, "fallback_harness", None),
+        stage_harnesses=overrides,
+        config_path=cfg_path,
     )
 
     webhook_secret = os.environ.get(args.webhook_secret_env, "")
@@ -1097,6 +1170,9 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         stage_harnesses=overrides or None,
         model=model,
         effort=effort,
+        fallback_harness=getattr(args, "fallback_harness", None),
+        fallback_model=getattr(args, "fallback_model", None),
+        fallback_effort=getattr(args, "fallback_effort", None),
         harness_models=harness_models or None,
         stage_models=stage_models or None,
         stage_efforts=stage_efforts or None,
@@ -1177,6 +1253,9 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "harness": runtime.coordinator_config.harness_name,
         "model": runtime.coordinator_config.model,
         "effort": runtime.coordinator_config.effort,
+        "fallback_harness": runtime.coordinator_config.fallback_harness,
+        "fallback_model": runtime.coordinator_config.fallback_model,
+        "fallback_effort": runtime.coordinator_config.fallback_effort,
         "harness_models": runtime.coordinator_config.harness_models or {},
         "stage_harnesses": runtime.coordinator_config.stage_harnesses or {},
         "stage_models": runtime.coordinator_config.stage_models or {},
@@ -1319,8 +1398,33 @@ def run_serve_loop(
                     signal.signal(signal.SIGTERM, prev_sigterm)
 
 
+def _load_disabled_harnesses(
+    args: argparse.Namespace | None = None,
+) -> tuple[tuple[str, ...], Path | None]:
+    if args is not None and getattr(args, "no_user_config", False):
+        return (), None
+    cfg_path = resolve_user_config_path()
+    if cfg_path is None or not cfg_path.exists():
+        return (), None
+    user_cfg = load_user_review_defaults(cfg_path)
+    return user_cfg.disabled_harnesses, cfg_path
+
+
 def _handle_harnesses(args: argparse.Namespace) -> int:
-    data = probe_harnesses()
+    raw_data = probe_harnesses()
+    disabled_harnesses, _ = _load_disabled_harnesses(args)
+    disabled_set = {name.lower() for name in disabled_harnesses}
+    if disabled_set:
+        data = {
+            name: (
+                {**info, "disabled": True}
+                if name.lower() in disabled_set
+                else dict(info)
+            )
+            for name, info in raw_data.items()
+        }
+    else:
+        data = raw_data
     if args.json:
         print(json.dumps(data, indent=2))
     else:
@@ -1525,6 +1629,11 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
     if not getattr(args, "_sandbox_backend_explicit", False) and "sandbox_backend" in eff:
         args.sandbox_backend = eff["sandbox_backend"]
 
+    cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
+    has_cli_host_stage = any(
+        v.strip().lower() == "host" for v in cli_stage_harnesses.values()
+    ) or str(getattr(args, "adjudicator_harness", "") or "").strip().lower() == "host"
+
     harness_explicit = bool(getattr(args, "_harness_explicit", False))
     cfg_harness = eff.get("harness")
     if not harness_explicit and cfg_harness:
@@ -1540,8 +1649,37 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             args.model = eff["model"]
         if not getattr(args, "_effort_explicit", False) and "effort" in eff:
             args.effort = eff["effort"]
+        if not has_cli_host_stage:
+            if (
+                not getattr(args, "_fallback_harness_explicit", False)
+                and "fallback_harness" in eff
+            ):
+                args.fallback_harness = eff["fallback_harness"]
+            cfg_fb_harness = eff.get("fallback_harness")
+            if cfg_fb_harness and getattr(args, "fallback_harness", None) == cfg_fb_harness:
+                cli_hm = _parse_kv_overrides(
+                    getattr(args, "harness_model", ()),
+                    flag_name="--harness-model",
+                    spec_label="HARNESS=MODEL",
+                )
+                env_var_map = dict(_HARNESS_MODEL_ENV_VARS)
+                fb_env_key = env_var_map.get(cfg_fb_harness)
+                has_explicit_fb_harness_model = bool(
+                    cfg_fb_harness in cli_hm
+                    or (fb_env_key and os.environ.get(fb_env_key))
+                )
+                if (
+                    not getattr(args, "_fallback_model_explicit", False)
+                    and not has_explicit_fb_harness_model
+                    and "fallback_model" in eff
+                ):
+                    args.fallback_model = eff["fallback_model"]
+                if (
+                    not getattr(args, "_fallback_effort_explicit", False)
+                    and "fallback_effort" in eff
+                ):
+                    args.fallback_effort = eff["fallback_effort"]
 
-    cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
     cli_stage_models = _parse_kv_overrides(
         getattr(args, "stage_model", ()),
         flag_name="--stage-model",
@@ -1592,6 +1730,14 @@ def _handle_run(args: argparse.Namespace) -> int:
         specialists = parsed_stages
 
     overrides = _parse_stage_overrides_for_args(args)
+    disabled_harnesses, cfg_path = _load_disabled_harnesses(args)
+    reject_disabled_harnesses(
+        disabled_harnesses,
+        args.harness,
+        getattr(args, "fallback_harness", None),
+        stage_harnesses=overrides,
+        config_path=cfg_path,
+    )
     (
         model,
         effort,
@@ -1600,6 +1746,43 @@ def _handle_run(args: argparse.Namespace) -> int:
         stage_efforts,
         allow_default_model,
     ) = _resolve_cli_model_config(args)
+    raw_fb_h = getattr(args, "fallback_harness", None)
+    norm_fb_h: str | None = None
+    if raw_fb_h is not None:
+        stripped_fb_h = str(raw_fb_h).strip()
+        if not stripped_fb_h:
+            raise ValueError("fallback_harness must be a non-empty string.")
+        if stripped_fb_h.lower() == "host":
+            raise ValueError("fallback_harness cannot be 'host'.")
+        norm_fb_h = stripped_fb_h
+    fb_model = validate_model_name(
+        getattr(args, "fallback_model", None), field_name="fallback_model"
+    )
+    fb_effort = validate_effort_name(
+        getattr(args, "fallback_effort", None), field_name="fallback_effort"
+    )
+    if norm_fb_h is None and (fb_model is not None or fb_effort is not None):
+        raise ValueError(
+            "fallback_model and fallback_effort require fallback_harness to be set."
+        )
+    if norm_fb_h is not None:
+        if str(args.harness).strip().lower() == "host" or any(
+            v.strip().lower() == "host" for v in overrides.values()
+        ):
+            raise ValueError(
+                "Host-delegated reviews cannot be combined with --fallback-harness"
+            )
+        effective_fb_model = fb_model or harness_models.get(norm_fb_h)
+        if (
+            norm_fb_h != "mock"
+            and not allow_default_model
+            and effective_fb_model is None
+        ):
+            raise ValueError(
+                f"Explicit model selection is required for fallback_harness={norm_fb_h!r}; "
+                f"pass --fallback-model, --harness-model {norm_fb_h}=MODEL, or --allow-default-model."
+            )
+        get_harness(norm_fb_h)
     resolved_out_dir = (
         Path(args.out).resolve()
         if args.out is not None
@@ -1683,6 +1866,9 @@ def _handle_run(args: argparse.Namespace) -> int:
             stage_harnesses=overrides,
             model=model,
             effort=effort,
+            fallback_harness=norm_fb_h,
+            fallback_model=fb_model,
+            fallback_effort=fb_effort,
             harness_models=harness_models or None,
             stage_models=stage_models or None,
             stage_efforts=stage_efforts or None,
@@ -1823,6 +2009,14 @@ def _handle_eval(args: argparse.Namespace) -> int:
         args.judge_harness,
         stage_harnesses=overrides,
         harness_models=cli_harness_models,
+    )
+    disabled_harnesses, cfg_path = _load_disabled_harnesses(args)
+    reject_disabled_harnesses(
+        disabled_harnesses,
+        args.harness,
+        args.judge_harness,
+        stage_harnesses=overrides,
+        config_path=cfg_path,
     )
     (
         model,
@@ -1983,6 +2177,22 @@ def _handle_compare(args: argparse.Namespace) -> int:
     judge_model = args.judge_model or judge_cfg.get("model")
     judge_effort = args.judge_effort or judge_cfg.get("effort")
     adjudicate = bool(args.adjudicate or judge_cfg.get("adjudicate"))
+    disabled_harnesses, cfg_path = _load_disabled_harnesses(args)
+    if disabled_harnesses:
+        reject_disabled_harnesses(
+            disabled_harnesses,
+            judge_harness if adjudicate else None,
+            config_path=cfg_path,
+            exc_type=CompareConfigError,
+        )
+        for cand in candidates:
+            reject_disabled_harnesses(
+                disabled_harnesses,
+                cand.harness,
+                stage_harnesses=cand.stage_harnesses,
+                config_path=cfg_path,
+                exc_type=CompareConfigError,
+            )
 
     if has_repo:
         tol = 5 if args.line_tolerance is None else int(args.line_tolerance)

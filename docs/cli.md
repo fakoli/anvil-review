@@ -49,11 +49,12 @@ Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for ex
 
 ### `anvil-review harnesses`
 
-Inspect available local CLI harnesses.
+Inspect available local CLI harnesses. Any harness listed in `[defaults].disabled_harnesses` in `~/.config/anvil-review/config.toml` is marked `"disabled": true` (and `disabled=True` in text output).
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--json` | `False` | Emit JSON output (`probe_harnesses()` dictionary). |
+| `--json` | `False` | Emit JSON output (`probe_harnesses()` dictionary, annotated with `"disabled": true` for operator-disabled harnesses). |
+| `--no-user-config` | `False` | Ignore operator config (`~/.config/anvil-review/config.toml`). |
 
 ### `anvil-review init`
 
@@ -98,6 +99,9 @@ Run adversarial review and render Case File.
 | `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--fallback-harness HARNESS` | `None` | Fallback CLI harness used when the primary default harness fails (`host` rejected). |
+| `--fallback-model MODEL` | `None` | Explicit model for `--fallback-harness` (required for non-`mock` unless `--allow-default-model`). |
+| `--fallback-effort EFFORT` | `None` | Optional reasoning/effort override for `--fallback-harness`. |
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
 | `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
 | `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
@@ -178,6 +182,9 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--tier {auto,skip,light,standard,deep}` | `"auto"` | Default review depth tier. |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
+| `--fallback-harness HARNESS` | `None` | Fallback CLI harness used when the primary default harness fails (`host` rejected). |
+| `--fallback-model MODEL` | `None` | Explicit model for `--fallback-harness` (required for non-`mock` unless `--allow-default-model`). |
+| `--fallback-effort EFFORT` | `None` | Optional reasoning/effort override for `--fallback-harness`. |
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
 | `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable; `serve` also supports `thread_reply=MODEL`, falling back to `verifier_judge`). |
 | `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable; `serve` also supports `thread_reply=EFFORT`, falling back to `verifier_judge`). |
@@ -211,6 +218,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--no-repo-activity` | `False` | Disable bounded Stage 0 repo activity / overlap surfacing in explorer prompts. |
 | `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds when using the default `--harness`. |
 | `--check-config` | `False` | Validate configuration (OpenShell enforcement, `host` harness rejection, model pinning, and GitHub App credentials) and exit without binding ports (`2` on invalid config). |
+| `--no-user-config` | `False` | Ignore operator config (`~/.config/anvil-review/config.toml`). |
 | `--json` | `False` | Emit JSON output. |
 
 ### `anvil-review eval`
@@ -244,6 +252,7 @@ Run empirical corpus evaluation or stage ablation. See the [Evaluation guide](ev
 | `--max-workers MAX_WORKERS` | `4` | Max parallel specialists. |
 | `--concurrency-preset {auto,local-serialized,parallel}` | `"auto"` | Stage 2 concurrency preset (`local-serialized` forces `max_workers=1`; targeting local endpoints with `max_workers > 2` emits a warning). |
 | `--out-dir OUT_DIR` | `None` | Optional directory to retain per-profile/per-case Case Files. |
+| `--no-user-config` | `False` | Ignore operator config (`~/.config/anvil-review/config.toml`). |
 | `--json` | `False` | Emit full receipt JSON to stdout. |
 
 ### `anvil-review compare`
@@ -281,6 +290,7 @@ Run a side-by-side bakeoff on either a single PR diff (`--repo` + `--base`) or a
 | `--max-failed-cases N` | `0` | Corpus gate: maximum failed cases. |
 | `--allow-degraded` | `False` | Do not fail the comparison gate on degraded runs. |
 | `--strict` | `False` | Exit `1` if the comparison gate does not pass. |
+| `--no-user-config` | `False` | Ignore operator config (`~/.config/anvil-review/config.toml`). |
 | `--json` | `False` | Emit JSON output. |
 
 ### `anvil-review validate`

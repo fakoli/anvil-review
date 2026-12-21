@@ -51,6 +51,9 @@ summary: dict[str, object] = run_review_pipeline(
     harness_name: str = "claude",
     model: str | None = None,
     effort: str | None = None,
+    fallback_harness: str | None = None,
+    fallback_model: str | None = None,
+    fallback_effort: str | None = None,
     harness_models: dict[str, str] | None = None,
     stage_harnesses: dict[str, str] | None = None,
     stage_models: dict[str, str] | None = None,
@@ -72,7 +75,7 @@ summary: dict[str, object] = run_review_pipeline(
 )
 ```
 
-The returned dictionary includes `summary` (`recommendation`, `blockers`, `should_fix`, `subtract`, `nits`, `dropped`), `verification_report` (`verified_findings`, `inline_findings`, `dropped_deterministic`, `dropped_judge`, and optional `verification_plan`), `status`, `status_reason`, `execution_mode` (`"cli"`, `"host"`, or `"mixed"`), `diff_summary` (`risk_level`, `risk_reasons`, `labels`, `security_audit`), `prefilter_report`, `clean_pr_fast_path`, and `timings`.
+The returned dictionary includes `summary` (`recommendation`, `blockers`, `should_fix`, `subtract`, `nits`, `dropped`), `verification_report` (`verified_findings`, `inline_findings`, `dropped_deterministic`, `dropped_judge`, and optional `verification_plan`), `status`, `status_reason`, `execution_mode` (`"cli"`, `"host"`, or `"mixed"`), `fallback_activated`, `diff_summary` (`risk_level`, `risk_reasons`, `labels`, `security_audit`, `fallback_activated`), `prefilter_report`, `clean_pr_fast_path`, and `timings`.
 
 ---
 
