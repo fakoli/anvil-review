@@ -202,8 +202,8 @@ anvil-review run \
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
-| `ANVIL_REVIEW_CONFIG` | `run` | Override operator config TOML path (default `~/.config/anvil-review/config.toml`). |
-| `ANVIL_REVIEW_NO_USER_CONFIG` | `run` | Disable operator config loading when set to `1`/`true`/`yes` (`--no-user-config`). |
+| `ANVIL_REVIEW_CONFIG` | `run`, `serve`, `eval`, `compare`, `harnesses` | Override operator config TOML path (default `~/.config/anvil-review/config.toml`). |
+| `ANVIL_REVIEW_NO_USER_CONFIG` | `run`, `serve`, `eval`, `compare`, `harnesses` | Disable operator config loading when set to `1`/`true`/`yes` (`--no-user-config`). |
 | `ANVIL_REVIEW_MODEL` | `run`, `serve`, `eval` | Default model for `--harness` (overridden by `--model`). |
 | `ANVIL_REVIEW_MODEL_<HARNESS>` | `run`, `serve`, `eval` | Per-harness model pin (overridden by `--harness-model`). |
 | `ANVIL_REVIEW_WEBHOOK_SECRET` | `serve`, `webhook-check` | GitHub webhook HMAC secret (name configurable with `--webhook-secret-env` / `--secret-env`). |

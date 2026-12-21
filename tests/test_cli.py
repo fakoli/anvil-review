@@ -4005,3 +4005,56 @@ def test_cli_disabled_harnesses_from_user_config_enforced(
     )
     assert rc_bypass == 0
     _ = capsys.readouterr()
+
+    # --no-user-config works on harnesses/serve/eval/compare as well.
+    rc_h_bypass = main(["harnesses", "--no-user-config", "--json"])
+    assert rc_h_bypass == 0
+    h_bypass = json.loads(capsys.readouterr().out)
+    assert "claude" in h_bypass and "disabled" not in h_bypass["claude"]
+
+    rc_srv_bypass = main(
+        [
+            "serve",
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--sandbox-backend",
+            "openshell",
+            "--cases-dir",
+            str(tmp_path / "cases"),
+            "--db-path",
+            str(tmp_path / "q.sqlite3"),
+            "--no-user-config",
+            "--check-config",
+        ]
+    )
+    assert rc_srv_bypass == 0
+    _ = capsys.readouterr()
+
+    # Invalid fallback flags must fail before --fresh clears an existing Case File.
+    keep_case = tmp_path / "keep-case"
+    keep_case.mkdir()
+    (keep_case / "case.json").write_text('{"schema_version":"1.0"}', encoding="utf-8")
+    rc_bad_fb = main(
+        [
+            "run",
+            "--repo",
+            str(repo),
+            "--base",
+            base_sha,
+            "--out",
+            str(keep_case),
+            "--harness",
+            "claude",
+            "--model",
+            "m1",
+            "--fallback-model",
+            "gpt-6.3-astra",
+            "--fresh",
+            "--no-user-config",
+        ]
+    )
+    assert rc_bad_fb == 2
+    assert "fallback_harness" in json.loads(capsys.readouterr().err)["error"]
+    assert (keep_case / "case.json").is_file()

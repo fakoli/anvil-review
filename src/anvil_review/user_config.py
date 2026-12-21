@@ -225,6 +225,23 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
                 context_label=f"defaults.tiers.{tier_name}",
             )
 
+    if base_parsed.get("fallback_harness") is None and (
+        base_parsed.get("fallback_model") is not None
+        or base_parsed.get("fallback_effort") is not None
+    ):
+        raise ValueError(
+            "defaults.fallback_model and defaults.fallback_effort require defaults.fallback_harness to be set."
+        )
+    for tier_name, tier_cfg in tier_overrides.items():
+        eff_fb_harness = tier_cfg.get("fallback_harness", base_parsed.get("fallback_harness"))
+        if eff_fb_harness is None and (
+            tier_cfg.get("fallback_model") is not None
+            or tier_cfg.get("fallback_effort") is not None
+        ):
+            raise ValueError(
+                f"defaults.tiers.{tier_name}.fallback_model and fallback_effort require fallback_harness to be set."
+            )
+
     return UserReviewDefaults(
         harness=base_parsed.get("harness"),
         model=base_parsed.get("model"),

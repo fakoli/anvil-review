@@ -449,6 +449,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_h = sub.add_parser("harnesses", help="Inspect available local CLI harnesses")
+    p_h.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
     p_h.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_init = sub.add_parser(
@@ -858,6 +864,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate configuration and exit without binding ports",
     )
+    p_srv.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_eval = sub.add_parser("eval", help="Run empirical corpus evaluation or stage ablation")
@@ -933,6 +945,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stage 2 concurrency preset (auto, local-serialized, parallel)",
     )
     p_eval.add_argument("--out-dir", default=None, help="Optional evaluation Case Files output dir")
+    p_eval.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
     p_eval.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_cmp = sub.add_parser(
@@ -981,6 +999,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--max-failed-cases", type=int, default=None, help="Corpus gate: max failed cases (default 0)")
     p_cmp.add_argument("--allow-degraded", action="store_true", help="Do not fail comparison gate on degraded runs")
     p_cmp.add_argument("--strict", action="store_true", help="Exit non-zero if comparison gate does not pass")
+    p_cmp.add_argument(
+        "--no-user-config",
+        action="store_true",
+        default=False,
+        help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
     p_cmp.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_val = sub.add_parser(
@@ -1704,6 +1728,25 @@ def _handle_run(args: argparse.Namespace) -> int:
         stage_efforts,
         allow_default_model,
     ) = _resolve_cli_model_config(args)
+    raw_fb_h = getattr(args, "fallback_harness", None)
+    norm_fb_h: str | None = None
+    if raw_fb_h is not None:
+        stripped_fb_h = str(raw_fb_h).strip()
+        if not stripped_fb_h:
+            raise ValueError("fallback_harness must be a non-empty string.")
+        if stripped_fb_h.lower() == "host":
+            raise ValueError("fallback_harness cannot be 'host'.")
+        norm_fb_h = stripped_fb_h
+    fb_model = validate_model_name(
+        getattr(args, "fallback_model", None), field_name="fallback_model"
+    )
+    fb_effort = validate_effort_name(
+        getattr(args, "fallback_effort", None), field_name="fallback_effort"
+    )
+    if norm_fb_h is None and (fb_model is not None or fb_effort is not None):
+        raise ValueError(
+            "fallback_model and fallback_effort require fallback_harness to be set."
+        )
     resolved_out_dir = (
         Path(args.out).resolve()
         if args.out is not None
@@ -1787,9 +1830,9 @@ def _handle_run(args: argparse.Namespace) -> int:
             stage_harnesses=overrides,
             model=model,
             effort=effort,
-            fallback_harness=getattr(args, "fallback_harness", None),
-            fallback_model=getattr(args, "fallback_model", None),
-            fallback_effort=getattr(args, "fallback_effort", None),
+            fallback_harness=norm_fb_h,
+            fallback_model=fb_model,
+            fallback_effort=fb_effort,
             harness_models=harness_models or None,
             stage_models=stage_models or None,
             stage_efforts=stage_efforts or None,

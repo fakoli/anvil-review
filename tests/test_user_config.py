@@ -313,6 +313,20 @@ def test_user_config_fallback_fields_validation_tier_and_no_leak(
     with pytest.raises(ValueError, match="host"):
         load_user_review_defaults(bad_cfg)
 
+    # Reject fallback_model/fallback_effort without fallback_harness.
+    bad_fb_model = tmp_path / "bad_fb_model.toml"
+    bad_fb_model.write_text('[defaults]\nfallback_model = "gpt-6.3-astra"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="fallback_harness"):
+        load_user_review_defaults(bad_fb_model)
+
+    bad_tier_fb = tmp_path / "bad_tier_fb.toml"
+    bad_tier_fb.write_text(
+        '[defaults]\nharness = "pi"\n[defaults.tiers.deep]\nfallback_effort = "high"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="fallback_harness"):
+        load_user_review_defaults(bad_tier_fb)
+
 
 def test_user_config_disabled_harnesses_validation_and_rejection(tmp_path: Path) -> None:
     from anvil_review.user_config import reject_disabled_harnesses
