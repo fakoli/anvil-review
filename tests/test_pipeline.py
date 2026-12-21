@@ -5095,3 +5095,252 @@ def test_pipeline_local_executor_auto_stages_worktree_for_non_head_ref(
         text=True,
     ).stdout
     assert "anvil-review-local-" not in wt_list
+
+
+def test_pipeline_primary_harness_fallback_sticky_and_preserves_adjudicator(
+    tmp_path: Path,
+) -> None:
+    """When primary pi fails, retry on codex/gpt-6.3-astra/medium, stick per round, keep agy judge."""
+    import threading
+    from anvil_review.harnesses import ReviewHarness
+    from anvil_review.models import HarnessResult
+    from anvil_review.sandbox import SandboxError
+
+    repo, base_sha = _setup_charter_repo(
+        tmp_path,
+        toml_text="",
+        base_docs={"a.py": "x = 1\n", "b.py": "y = 1\n"},
+        head_docs={"a.py": "x = 2\n", "b.py": "y = 2\n"},
+    )
+    calls: list[tuple[str, str | None, str | None]] = []
+
+    class _FakeHarness(ReviewHarness):
+        binary = ""
+        confinement_mode = "in-memory"
+
+        def __init__(self, name: str, fn) -> None:
+            self.name = name
+            self._fn = fn
+
+        def available_path(self) -> str:
+            return "(builtin)"
+
+        def build_command(self, **kwargs):
+            del kwargs
+            return [self.name]
+
+        def run(
+            self,
+            *,
+            prompt: str,
+            system_prompt: str,
+            cwd: str | Path,
+            timeout_s: int = 300,
+            model: str | None = None,
+            effort: str | None = None,
+            json_schema=None,
+            executor=None,
+        ):
+            del prompt, cwd, timeout_s, json_schema, executor
+            calls.append((self.name, model, effort))
+            return self._fn(self.name, system_prompt, model, effort)
+
+    def _approve_json() -> str:
+        return json.dumps(
+            {
+                "schema_version": "1.0",
+                "recommendation": "Approve",
+                "summary_markdown": "Clean.",
+                "findings": [],
+                "dropped_findings": [],
+            }
+        )
+
+    def _spec_ok() -> str:
+        return "No issues.\n\nCANDIDATE_CLAIMS_JSON\n```json\n[]\n```\n"
+
+    # 1. Nonzero exit on pi -> falls back to codex, sticky for subsequent primary stages; agy judge stays on agy.
+    calls.clear()
+    pi_fail = _FakeHarness(
+        "pi",
+        lambda n, sp, m, e: HarnessResult(
+            harness=n, model=m, command=[n], exit_code=1, stdout="", stderr="connection refused", duration_s=0.01
+        ),
+    )
+    codex_ok = _FakeHarness(
+        "codex",
+        lambda n, sp, m, e: HarnessResult(
+            harness=n,
+            model=m,
+            command=[n],
+            exit_code=0,
+            stdout=_spec_ok(),
+            stderr="",
+            duration_s=0.01,
+            resolved_model=m,
+        ),
+    )
+    agy_ok = _FakeHarness(
+        "agy",
+        lambda n, sp, m, e: HarnessResult(
+            harness=n,
+            model=m,
+            command=[n],
+            exit_code=0,
+            stdout=_approve_json(),
+            stderr="",
+            duration_s=0.01,
+            resolved_model=m,
+        ),
+    )
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-fb-nonzero",
+        harness_name="pi",
+        model="pi-test-model",
+        effort="low",
+        stage_harnesses={"verifier_judge": "agy"},
+        harness_models={"agy": "gemini-4-neon-high"},
+        stage_efforts={"verifier_judge": "high"},
+        fallback_harness="codex",
+        fallback_model="gpt-6.3-astra",
+        fallback_effort="medium",
+        tier="standard",
+        max_workers=1,
+        harness_instances={"pi": pi_fail, "codex": codex_ok, "agy": agy_ok},
+    )
+    assert res["status"] == "completed"
+    assert res["fallback_activated"] is True
+    assert res["diff_summary"]["fallback_activated"] is True
+    assert res["diff_summary"]["fallback_harness"] == "codex"
+    assert res["diff_summary"]["fallback_model"] == "gpt-6.3-astra"
+    assert res["adjudicator_independent"] is True
+    assert res["stage_harnesses"]["verifier_judge"] == "agy"
+    assert res["stage_models"]["verifier_judge"] == "gemini-4-neon-high"
+    # pi called only once (sticky fallback after first failure), agy called once for judge.
+    assert sum(1 for h, _, _ in calls if h == "pi") == 1
+    assert sum(1 for h, _, _ in calls if h == "agy") == 1
+    assert sum(1 for h, m, e in calls if h == "codex" and m == "gpt-6.3-astra" and e == "medium") == 3
+    for st_name, h_name in res["stage_harnesses"].items():
+        if st_name != "verifier_judge":
+            assert h_name == "codex"
+            assert res["stage_models"][st_name] == "gpt-6.3-astra"
+            assert res["stage_efforts"][st_name] == "medium"
+
+    # 2. Exit 0 with empty stdout also triggers fallback.
+    calls.clear()
+    pi_empty = _FakeHarness(
+        "pi",
+        lambda n, sp, m, e: HarnessResult(
+            harness=n, model=m, command=[n], exit_code=0, stdout="   \n", stderr="", duration_s=0.01
+        ),
+    )
+    res_empty = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-fb-empty",
+        harness_name="pi",
+        model="pi-test-model",
+        fallback_harness="codex",
+        fallback_model="gpt-6.3-astra",
+        fallback_effort="medium",
+        tier="light",
+        max_workers=1,
+        stage_harnesses={"verifier_judge": "agy"},
+        harness_models={"agy": "gemini-4-neon-high"},
+        harness_instances={"pi": pi_empty, "codex": codex_ok, "agy": agy_ok},
+    )
+    assert res_empty["status"] == "completed"
+    assert res_empty["fallback_activated"] is True
+
+    # 3. SandboxError must NEVER trigger fallback.
+    calls.clear()
+
+    def _raise_sandbox(*args):
+        raise SandboxError("openshell down")
+
+    pi_sb = _FakeHarness("pi", _raise_sandbox)
+    res_sb = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-fb-sb",
+        harness_name="pi",
+        model="pi-test-model",
+        fallback_harness="codex",
+        fallback_model="gpt-6.3-astra",
+        tier="light",
+        harness_instances={"pi": pi_sb, "codex": codex_ok},
+    )
+    assert res_sb["status"] == "failed"
+    assert res_sb["fallback_activated"] is False
+    assert "openshell down" in res_sb["status_reason"]
+    assert all(h != "codex" for h, _, _ in calls)
+
+    # 4. Cancellation must NEVER trigger fallback.
+    calls.clear()
+    cancel = threading.Event()
+
+    def _cancel_and_fail(n, sp, m, e):
+        cancel.set()
+        return HarnessResult(
+            harness=n, model=m, command=[n], exit_code=130, stdout="", stderr="cancelled", duration_s=0.01
+        )
+
+    pi_cancel = _FakeHarness("pi", _cancel_and_fail)
+    res_cancel = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-fb-cancel",
+        harness_name="pi",
+        model="pi-test-model",
+        fallback_harness="codex",
+        fallback_model="gpt-6.3-astra",
+        tier="light",
+        cancel_event=cancel,
+        harness_instances={"pi": pi_cancel, "codex": codex_ok},
+    )
+    assert res_cancel["status"] == "failed"
+    assert res_cancel["fallback_activated"] is False
+    assert all(h != "codex" for h, _, _ in calls)
+
+    # 5. Validation errors: unpinned non-mock fallback, 'host', model without harness.
+    with pytest.raises(ValueError, match="Explicit model selection"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref="HEAD",
+            out_dir=tmp_path / "case-fb-unpinned",
+            harness_name="pi",
+            model="pi-test-model",
+            fallback_harness="codex",
+            tier="light",
+            harness_instances={"pi": codex_ok, "codex": codex_ok},
+        )
+    with pytest.raises(ValueError, match="host"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref="HEAD",
+            out_dir=tmp_path / "case-fb-host",
+            harness_name="pi",
+            model="pi-test-model",
+            fallback_harness="host",
+            fallback_model="m1",
+            tier="light",
+        )
+    with pytest.raises(ValueError, match="fallback_harness"):
+        run_review_pipeline(
+            repo=repo,
+            base_ref=base_sha,
+            head_ref="HEAD",
+            out_dir=tmp_path / "case-fb-no-h",
+            harness_name="pi",
+            model="pi-test-model",
+            fallback_model="gpt-6.3-astra",
+            tier="light",
+        )

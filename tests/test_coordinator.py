@@ -2713,3 +2713,44 @@ def test_coordinator_preserves_verification_plan_when_superseded(
         assert seen_vp_flags == [True]
     finally:
         store.close()
+
+
+def test_coordinator_non_mock_fallback_disables_all_mock_openshell_exemption() -> None:
+    from anvil_review.coordinator import (
+        all_stage_harnesses_mock,
+        validate_coordinator_models,
+        validate_coordinator_sandbox,
+    )
+
+    cfg = CoordinatorConfig(
+        harness_name="mock",
+        fallback_harness="codex",
+        fallback_model="gpt-6.3-astra",
+        fallback_effort="medium",
+        sandbox_backend="local",
+        allow_unsandboxed_reviews=False,
+    )
+    assert all_stage_harnesses_mock(cfg) is False
+    with pytest.raises(ValueError, match="external_review_requires_openshell"):
+        validate_coordinator_sandbox(cfg)
+
+    cfg_unpinned = CoordinatorConfig(
+        harness_name="mock",
+        fallback_harness="codex",
+        sandbox_backend="openshell",
+    )
+    with pytest.raises(ValueError, match="fallback \\(harness=codex\\)"):
+        validate_coordinator_models(cfg_unpinned)
+
+    with pytest.raises(ValueError, match="host"):
+        CoordinatorConfig(
+            harness_name="mock",
+            fallback_harness="host",
+            fallback_model="m1",
+        )
+
+    with pytest.raises(ValueError, match="fallback_harness"):
+        CoordinatorConfig(
+            harness_name="mock",
+            fallback_model="gpt-6.3-astra",
+        )

@@ -246,3 +246,113 @@ def test_cli_host_max_workers_and_wildcard_guards(
     _apply_user_defaults_to_run_args(args_claude)
     assert args_claude.model == "claude-sonnet-4-6"
     assert args_claude.adjudicator_model == "claude-opus-4-6"
+
+
+def test_user_config_fallback_fields_validation_tier_and_no_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anvil_review.user_config import resolve_defaults_for_tier
+
+    monkeypatch.delenv("ANVIL_REVIEW_NO_USER_CONFIG", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_MODEL", raising=False)
+
+    cfg_path = tmp_path / "fallback.toml"
+    cfg_path.write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "anvil/llm.primary"\n'
+        'effort = "low"\n'
+        'fallback_harness = "codex"\n'
+        'fallback_model = "gpt-6.3-astra"\n'
+        'fallback_effort = "medium"\n'
+        '\n'
+        '[defaults.tiers.deep]\n'
+        'fallback_effort = "high"\n',
+        encoding="utf-8",
+    )
+    loaded = load_user_review_defaults(cfg_path)
+    assert loaded.fallback_harness == "codex"
+    assert loaded.fallback_model == "gpt-6.3-astra"
+    assert loaded.fallback_effort == "medium"
+
+    deep = resolve_defaults_for_tier(loaded, "deep")
+    assert deep["fallback_harness"] == "codex"
+    assert deep["fallback_model"] == "gpt-6.3-astra"
+    assert deep["fallback_effort"] == "high"
+
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
+    parser = build_parser()
+
+    args_default = parser.parse_args(["run", "--repo", str(tmp_path), "--base", "main"])
+    _apply_user_defaults_to_run_args(args_default)
+    assert args_default.fallback_harness == "codex"
+    assert args_default.fallback_model == "gpt-6.3-astra"
+    assert args_default.fallback_effort == "medium"
+
+    # Switching primary harness to codex must NOT inherit pi's codex fallback.
+    args_codex = parser.parse_args(
+        ["run", "--repo", str(tmp_path), "--base", "main", "--harness", "codex"]
+    )
+    _apply_user_defaults_to_run_args(args_codex)
+    assert args_codex.fallback_harness is None
+    assert args_codex.fallback_model is None
+    assert args_codex.fallback_effort is None
+
+    # Explicitly overriding --fallback-harness to another harness must not inherit codex's model/effort.
+    args_other_fb = parser.parse_args(
+        ["run", "--repo", str(tmp_path), "--base", "main", "--fallback-harness", "agy"]
+    )
+    _apply_user_defaults_to_run_args(args_other_fb)
+    assert args_other_fb.fallback_harness == "agy"
+    assert args_other_fb.fallback_model is None
+    assert args_other_fb.fallback_effort is None
+
+    # Reject fallback_harness = "host".
+    bad_cfg = tmp_path / "bad_host.toml"
+    bad_cfg.write_text('[defaults]\nfallback_harness = "host"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="host"):
+        load_user_review_defaults(bad_cfg)
+
+
+def test_user_config_disabled_harnesses_validation_and_rejection(tmp_path: Path) -> None:
+    from anvil_review.user_config import reject_disabled_harnesses
+
+    cfg_path = tmp_path / "disabled.toml"
+    cfg_path.write_text(
+        '[defaults]\ndisabled_harnesses = ["Claude", "claude", "  AGY  "]\n',
+        encoding="utf-8",
+    )
+    loaded = load_user_review_defaults(cfg_path)
+    assert loaded.disabled_harnesses == ("claude", "agy")
+
+    # Non-list rejected.
+    bad_type = tmp_path / "bad_type.toml"
+    bad_type.write_text('[defaults]\ndisabled_harnesses = "claude"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a list"):
+        load_user_review_defaults(bad_type)
+
+    # Non-string element rejected.
+    bad_elem = tmp_path / "bad_elem.toml"
+    bad_elem.write_text('[defaults]\ndisabled_harnesses = [123]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty string"):
+        load_user_review_defaults(bad_elem)
+
+    # Per-tier override rejected (disabled_harnesses is global only).
+    bad_tier = tmp_path / "bad_tier.toml"
+    bad_tier.write_text(
+        '[defaults.tiers.light]\ndisabled_harnesses = ["claude"]\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Unknown key"):
+        load_user_review_defaults(bad_tier)
+
+    # Rejection helper checks positional and stage_harnesses case-insensitively.
+    reject_disabled_harnesses(loaded.disabled_harnesses, "pi", stage_harnesses={"verifier_judge": "codex"})
+    with pytest.raises(ValueError, match="disabled by operator config"):
+        reject_disabled_harnesses(loaded.disabled_harnesses, "Claude", config_path=cfg_path)
+    with pytest.raises(ValueError, match="disabled by operator config"):
+        reject_disabled_harnesses(
+            loaded.disabled_harnesses,
+            "pi",
+            stage_harnesses={"verifier_judge": "AGY"},
+            config_path=cfg_path,
+        )

@@ -133,6 +133,10 @@ sandbox_backend = "local"
 adjudicator_harness = "agy"
 adjudicator_model = "gemini-4-neon-high"
 adjudicator_effort = "high"
+fallback_harness = "codex"
+fallback_model = "gpt-6.3-astra"
+fallback_effort = "medium"
+disabled_harnesses = ["claude"]
 timeout = 300
 tier = "auto"
 
@@ -147,7 +151,7 @@ effort = "medium"
 timeout = 420
 ```
 
-Explicit CLI flags override operator config defaults (for example, `--max-workers` keeps `concurrency_preset` untouched unless explicitly overridden, and `--harness mock` or `--harness host` bypasses config defaults completely). `ANVIL_REVIEW_MODEL` overrides `[defaults].model`. Specifying `--harness <other>` never inherits a `[defaults].model` meant for a different harness, and setting `[defaults].model` without `[defaults].harness` only binds to the default `claude` harness.
+Explicit CLI flags override operator config defaults (for example, `--max-workers` keeps `concurrency_preset` untouched unless explicitly overridden, and `--harness mock` or `--harness host` bypasses config defaults completely). `ANVIL_REVIEW_MODEL` overrides `[defaults].model`. Specifying `--harness <other>` never inherits a `[defaults].model` or `[defaults].fallback_harness` meant for a different harness, and setting `[defaults].model` without `[defaults].harness` only binds to the default `claude` harness. Likewise, `[defaults].fallback_model` and `[defaults].fallback_effort` only apply when the effective `--fallback-harness` matches `[defaults].fallback_harness`. `[defaults].disabled_harnesses` is global (not allowed inside `[defaults.tiers.*]`) and blocks listed harnesses across `run`, `serve`, `eval`, and `compare` (and marks them `"disabled": true` in `anvil-review harnesses --json`) unless `--no-user-config` or `ANVIL_REVIEW_NO_USER_CONFIG=1` is set.
 
 ---
 
@@ -165,6 +169,7 @@ Model, harness, and reasoning-effort bindings come exclusively from operator CLI
   3. `--model MODEL` (or `ANVIL_REVIEW_MODEL`) **only** when `resolved_harness == --harness` (the default model never leaks across mixed harnesses selected via `--stage-harness`).
 - **Effort precedence:** `--stage-effort STAGE=EFFORT` -> `--effort EFFORT` -> harness default.
 - **Fail-closed default:** Non-`mock` stages (`explorer`, Stage 2 specialists, opt-in `evidence_provenance`, Stage 3 `verifier_judge`, Stage 3.5 `verification_plan`, plus `serve`'s `thread_reply` stage which falls back to `verifier_judge` when unset) reject execution with exit code `2` if no explicit model resolves, unless `--allow-default-model` is explicitly set (`skip` tiers require zero LLM calls and do not trigger the check). Explicit `--escalation-stage-model` validates model-name hygiene and overrides Stage 3 `verifier_judge` only on deterministic `medium_high` risk rounds when `verifier_judge` uses the default `--harness` (and neither `--stage-model verifier_judge=...` nor `host` is set).
+- **Operator-declared primary-harness fallback:** Set `--fallback-harness`, `--fallback-model`, and optional `--fallback-effort` (or `[defaults].fallback_*` in operator config) to fail over stages assigned to the default primary harness when that harness fails (nonzero exit, empty output, or harness error). Fallback requires an explicit model pin for non-`mock` harnesses unless `--allow-default-model` is set, rejects `host`, leaves overridden stages (such as Stage 3 `verifier_judge` on `agy`) untouched, never masks `SandboxError`, `HostProtocolError`, or cancellation, and becomes sticky for the remainder of the round. `round.json` records actual executed `stage_harnesses`, `stage_models`, `stage_efforts`, and `diff_summary.fallback_activated`.
 - **Asymmetric allocation & verification independence:** Consistent with two-stage verification systems (ByteDance BitsAI-CR, Anthropic Code Review, SWR-Bench), operators can run fast/medium models on Stage 2 specialists and route Stage 3 `verifier_judge` to an independent frontier adjudicator via `--adjudicator-harness`, `--adjudicator-model`, and `--adjudicator-effort` (shorthand for `--stage-harness verifier_judge=...`, `--stage-model verifier_judge=...`, `--stage-effort verifier_judge=...`; see [`benchmarks/asymmetric-speed-matrix.example.toml`](../benchmarks/asymmetric-speed-matrix.example.toml)), while capturing runtime-reported `resolved_model` and `adjudicator_independent` telemetry in `round.json`, `diff_summary`, and Case File HTML/Markdown tables.
 - **Persistent Round 2+ case directory:** Omitting `--out` on `anvil-review run` uses a deterministic per-branch directory under the OS temp dir so successive commits preserve prior Case File history and activate Round 2+ delta review and the Convergence Guard (pass `--fresh` to restart cleanly at Round 1).
 - **Local-endpoint concurrency presets:** Pass `--concurrency-preset local-serialized` (or set `concurrency_preset = "local-serialized"` in a comparison matrix / `--candidate`) when targeting single-GPU local inference endpoints (`anvil/`, `local/`, `ollama/`, `vllm/`, `sglang/`, `llamacpp/`, `llama.cpp/`, `lmstudio/`, `mlx/`, `127.0.0.1`, `::1`) to serialize Stage 2 (`max_workers = 1`); omitted `max_workers` in matrix candidates auto-serializes when Stage 2 targets a local endpoint, and running local endpoints with `max_workers > 2` emits a concurrency warning.

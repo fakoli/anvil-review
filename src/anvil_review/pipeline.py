@@ -1061,6 +1061,9 @@ class StageSpec:
     effort: str | None
     json_schema: dict[str, Any] | str | None = None
     cmd_executor: CommandExecutor | None = None
+    fallback_harness: ReviewHarness | None = None
+    fallback_model: str | None = None
+    fallback_effort: str | None = None
 
 
 @dataclass(slots=True)
@@ -1092,6 +1095,7 @@ def run_stage_group(
     notes: list[str],
     save_outputs: bool = True,
     stage_label_prefix: str = "Stage",
+    fallback_state: dict[str, Any] | None = None,
 ) -> StageGroupResult:
     """Execute one or more stages behind a barrier with cooperative cancellation."""
     result = StageGroupResult()
@@ -1107,13 +1111,117 @@ def run_stage_group(
         result.cancelled = True
         return result
 
+    def _format_harness_label(harness_name: str, model_name: str | None) -> str:
+        return f"{harness_name} ({model_name})" if model_name else harness_name
+
+    def _run_fallback(
+        spec: StageSpec,
+    ) -> tuple[str, StageArtifact, str, str, str | None]:
+        assert spec.fallback_harness is not None
+        fb_user_prompt = spec.user_prompt
+        fb_schema = spec.json_schema
+        # CodexHarness writes --output-schema to a host /tmp file unreachable inside OpenShell.
+        if (
+            isinstance(fb_schema, dict)
+            and spec.fallback_harness.name == "codex"
+            and sandbox_backend == "openshell"
+        ):
+            fb_schema = None
+            fb_user_prompt = _append_schema_instructions(fb_user_prompt, spec.json_schema)
+        return _run_stage(
+            spec.stage,
+            spec.fallback_harness,
+            spec.system_prompt,
+            fb_user_prompt,
+            repo_path,
+            timeout_s,
+            spec.fallback_model,
+            spec.fallback_effort,
+            json_schema=fb_schema,
+            cmd_executor=spec.cmd_executor,
+            cancel_event=cancel_event,
+            sandbox_backend=sandbox_backend,
+            sandbox_workspace_dir=sandbox_workspace_dir,
+        )
+
+    def _mark_fallback_stage(stage_name: str, reason: str | None = None) -> None:
+        if fallback_state is None:
+            return
+        with fallback_state["lock"]:
+            fallback_state["activated"] = True
+            if reason and not fallback_state["reason"]:
+                fallback_state["reason"] = reason
+            if stage_name not in fallback_state["stages"]:
+                fallback_state["stages"].append(stage_name)
+
+    def _execute_spec(
+        spec: StageSpec,
+    ) -> tuple[str, StageArtifact, str, str, str | None, str | None]:
+        already_activated = False
+        if spec.fallback_harness is not None and fallback_state is not None:
+            with fallback_state["lock"]:
+                already_activated = bool(fallback_state["activated"])
+
+        if already_activated and spec.fallback_harness is not None:
+            st_name, art, raw, body, err = _run_fallback(spec)
+            fb_note: str | None = None
+            if not _is_cancelled(cancel_event):
+                _mark_fallback_stage(spec.stage)
+                fb_label = _format_harness_label(
+                    spec.fallback_harness.name, spec.fallback_model
+                )
+                fb_note = (
+                    f"{stage_label_prefix} {spec.stage!r} routed directly to fallback "
+                    f"{fb_label} (fallback active for round)."
+                )
+            return st_name, art, raw, body, err, fb_note
+
+        st_name, art, raw, body, err = _run_stage(
+            spec.stage,
+            spec.harness,
+            spec.system_prompt,
+            spec.user_prompt,
+            repo_path,
+            timeout_s,
+            spec.model,
+            spec.effort,
+            json_schema=spec.json_schema,
+            cmd_executor=spec.cmd_executor,
+            cancel_event=cancel_event,
+            sandbox_backend=sandbox_backend,
+            sandbox_workspace_dir=sandbox_workspace_dir,
+        )
+        if (
+            spec.fallback_harness is not None
+            and not _is_cancelled(cancel_event)
+            and (err is not None or art.exit_code != 0 or not raw.strip())
+        ):
+            primary_reason = _stage_failure_reason(
+                f"{stage_label_prefix} {spec.stage!r}", art, err
+            )
+            _mark_fallback_stage(spec.stage, reason=primary_reason)
+            fb_name, fb_art, fb_raw, fb_body, fb_err = _run_fallback(spec)
+            src_label = _format_harness_label(spec.harness.name, spec.model)
+            fb_label = _format_harness_label(
+                spec.fallback_harness.name, spec.fallback_model
+            )
+            fb_note = (
+                f"{stage_label_prefix} {spec.stage!r} fell back from {src_label} "
+                f"to {fb_label} after failure: {primary_reason}"
+            )
+            return fb_name, fb_art, fb_raw, fb_body, fb_err, fb_note
+        return st_name, art, raw, body, err, None
+
     def _record_outcome(
         stage_name: str,
         art: StageArtifact,
         raw: str,
         body: str,
         err: str | None,
+        fb_note: str | None = None,
     ) -> None:
+        if fb_note:
+            notes.append(fb_note)
         result.artifacts[stage_name] = art
         result.raw_outputs[stage_name] = raw
         result.bodies[stage_name] = body
@@ -1137,52 +1245,25 @@ def run_stage_group(
 
     if len(stages) == 1:
         spec = stages[0]
-        _, art, raw, body, err = _run_stage(
-            spec.stage,
-            spec.harness,
-            spec.system_prompt,
-            spec.user_prompt,
-            repo_path,
-            timeout_s,
-            spec.model,
-            spec.effort,
-            json_schema=spec.json_schema,
-            cmd_executor=spec.cmd_executor,
-            cancel_event=cancel_event,
-            sandbox_backend=sandbox_backend,
-            sandbox_workspace_dir=sandbox_workspace_dir,
-        )
+        _, art, raw, body, err, fb_note = _execute_spec(spec)
         if _is_cancelled(cancel_event):
             _notify_cancel()
             result.cancelled = True
-        _record_outcome(spec.stage, art, raw, body, err)
+        _record_outcome(spec.stage, art, raw, body, err, fb_note)
         return result
 
     workers = max(1, min(max_workers, len(stages)))
     pool = ThreadPoolExecutor(max_workers=workers)
-    pending: dict[Future[tuple[str, StageArtifact, str, str, str | None]], str] = {}
+    pending: dict[
+        Future[tuple[str, StageArtifact, str, str, str | None, str | None]], str
+    ] = {}
     try:
         for spec in stages:
             if _is_cancelled(cancel_event):
                 _notify_cancel()
                 result.cancelled = True
                 break
-            fut = pool.submit(
-                _run_stage,
-                spec.stage,
-                spec.harness,
-                spec.system_prompt,
-                spec.user_prompt,
-                repo_path,
-                timeout_s,
-                spec.model,
-                spec.effort,
-                json_schema=spec.json_schema,
-                cmd_executor=spec.cmd_executor,
-                cancel_event=cancel_event,
-                sandbox_backend=sandbox_backend,
-                sandbox_workspace_dir=sandbox_workspace_dir,
-            )
+            fut = pool.submit(_execute_spec, spec)
             pending[fut] = spec.stage
 
         while pending:
@@ -1207,8 +1288,8 @@ def run_stage_group(
                     if save_outputs:
                         notes.append(msg)
                     continue
-                st_name, st_art, st_raw, st_body, st_err = fut.result()
-                _record_outcome(st_name, st_art, st_raw, st_body, st_err)
+                st_name, st_art, st_raw, st_body, st_err, st_fb_note = fut.result()
+                _record_outcome(st_name, st_art, st_raw, st_body, st_err, st_fb_note)
     except BaseException:
         _notify_cancel()
         for rem_fut in list(pending):
@@ -2073,6 +2154,7 @@ def _execute_stage_group_with_host(
     notes: list[str],
     save_outputs: bool,
     stage_label_prefix: str,
+    fallback_state: dict[str, Any] | None = None,
 ) -> tuple[StageGroupResult, list[HostPendingTask], list[str], bool]:
     """Execute a stage group, checking host cache/answers and pausing if host tasks are pending."""
     if host_session is None:
@@ -2091,6 +2173,7 @@ def _execute_stage_group_with_host(
             notes=notes,
             save_outputs=save_outputs,
             stage_label_prefix=stage_label_prefix,
+            fallback_state=fallback_state,
         )
         return group, [], [], False
 
@@ -2152,6 +2235,7 @@ def _execute_stage_group_with_host(
             notes=notes,
             save_outputs=False,
             stage_label_prefix=stage_label_prefix,
+            fallback_state=fallback_state,
         )
         combined.cancelled = cli_group.cancelled
         combined.artifacts.update(cli_group.artifacts)
@@ -2236,6 +2320,9 @@ def run_review_pipeline(
     pr_state: str = "open",
     escalation_stage_model: str | None = None,
     generate_verification_plan: bool = False,
+    fallback_harness: str | None = None,
+    fallback_model: str | None = None,
+    fallback_effort: str | None = None,
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
     normalized_tier = tier.strip().lower()
@@ -2272,6 +2359,34 @@ def run_review_pipeline(
     )
     clean_stage_efforts = validate_stage_value_map(
         stage_efforts, field_name="stage_efforts", validator=validate_effort_name
+    )
+    norm_fallback_harness: str | None = None
+    if fallback_harness is not None:
+        raw_fb_harness = fallback_harness.strip()
+        if not raw_fb_harness:
+            raise ValueError("fallback_harness must be a non-empty string.")
+        if raw_fb_harness.lower() == "host":
+            raise ValueError("fallback_harness cannot be 'host'.")
+        norm_fallback_harness = raw_fb_harness
+    validated_fallback_model = validate_model_name(
+        fallback_model, field_name="fallback_model"
+    )
+    validated_fallback_effort = validate_effort_name(
+        fallback_effort, field_name="fallback_effort"
+    )
+    if norm_fallback_harness is None and (
+        validated_fallback_model is not None or validated_fallback_effort is not None
+    ):
+        raise ValueError(
+            "fallback_model and fallback_effort require fallback_harness to be set."
+        )
+    effective_fallback_model = (
+        validated_fallback_model
+        or (
+            clean_harness_models.get(norm_fallback_harness)
+            if norm_fallback_harness is not None
+            else None
+        )
     )
     resolved_preset = normalize_concurrency_preset(concurrency_preset)
 
@@ -2485,6 +2600,13 @@ def run_review_pipeline(
     used_harnesses: dict[str, str] = {}
     stage_receipts: dict[str, dict[str, Any]] = {}
     receipts_lock = threading.Lock()
+    fallback_state: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "activated": False,
+        "reason": None,
+        "stages": [],
+    }
+    fallback_harness_inst: ReviewHarness | None = None
     verification_report: VerificationReport | None = None
     verification_report_dict: dict[str, Any] | None = None
     prefilter_report: PreFilterResult | None = None
@@ -2544,6 +2666,19 @@ def run_review_pipeline(
             allow_default_model=allow_default_model,
             instances=instances,
         )
+        if norm_fallback_harness is not None:
+            if (
+                norm_fallback_harness != "mock"
+                and not allow_default_model
+                and effective_fallback_model is None
+            ):
+                raise ValueError(
+                    f"Explicit model selection is required for fallback_harness={norm_fallback_harness!r}; "
+                    f"pass fallback_model, harness_models[{norm_fallback_harness!r}], or allow_default_model=True."
+                )
+            fallback_harness_inst = instances.get(norm_fallback_harness) or get_harness(
+                norm_fallback_harness
+            )
         effective_max_workers, _, concurrency_warning = resolve_concurrency_settings(
             max_workers=max_workers,
             concurrency_preset=resolved_preset,
@@ -2766,6 +2901,13 @@ def run_review_pipeline(
                 effort=validated_effort,
                 stage_efforts=clean_stage_efforts,
             )
+            attach_fb = (
+                fallback_harness_inst is not None
+                and norm_harness != "host"
+                and h.name == norm_harness
+                and (fallback_harness_inst.name, effective_fallback_model)
+                != (h.name, st_model)
+            )
             return StageSpec(
                 stage=stage,
                 harness=h,
@@ -2775,6 +2917,9 @@ def run_review_pipeline(
                 effort=st_effort,
                 json_schema=eff_schema,
                 cmd_executor=cmd_exec,
+                fallback_harness=fallback_harness_inst if attach_fb else None,
+                fallback_model=effective_fallback_model if attach_fb else None,
+                fallback_effort=validated_fallback_effort if attach_fb else None,
             )
 
         executor_prepared = False
@@ -2883,6 +3028,7 @@ def run_review_pipeline(
                         notes=notes,
                         save_outputs=False,
                         stage_label_prefix="Stage 0.5",
+                        fallback_state=fallback_state,
                     )
                 )
                 if cg_tree_changed:
@@ -3036,6 +3182,7 @@ def run_review_pipeline(
                         notes=notes,
                         save_outputs=False,
                         stage_label_prefix="Stage 1",
+                        fallback_state=fallback_state,
                     )
                 )
                 if exp_tree_changed:
@@ -3117,6 +3264,7 @@ def run_review_pipeline(
                             notes=notes,
                             save_outputs=(host_session is None),
                             stage_label_prefix="Stage 2 specialist",
+                            fallback_state=fallback_state,
                         )
                     )
                     failed_specialists = list(spec_group.failed_stages)
@@ -3222,6 +3370,7 @@ def run_review_pipeline(
                             notes=notes,
                             save_outputs=False,
                             stage_label_prefix="Stage 2 provenance",
+                            fallback_state=fallback_state,
                         )
                     )
                     if prov_tree_changed:
@@ -3440,6 +3589,7 @@ def run_review_pipeline(
                             notes=notes,
                             save_outputs=False,
                             stage_label_prefix="Stage 3",
+                            fallback_state=fallback_state,
                         )
                     )
                     if judge_tree_changed:
@@ -3591,6 +3741,7 @@ def run_review_pipeline(
                                             notes=notes,
                                             save_outputs=False,
                                             stage_label_prefix="Stage 3.5",
+                                            fallback_state=fallback_state,
                                         )
                                         if vp_tree_changed:
                                             status = "failed"
@@ -3832,6 +3983,7 @@ def run_review_pipeline(
     used_models: dict[str, str] = {}
     used_efforts: dict[str, str] = {}
     for st_name, art in stage_artifacts.items():
+        used_harnesses[st_name] = art.harness
         eff_model = art.resolved_model or art.model
         if eff_model:
             used_models[st_name] = eff_model
@@ -3890,6 +4042,12 @@ def run_review_pipeline(
     diff_summary["adjudicator_independent"] = adjudicator_independent
     diff_summary["convergence_guard_active"] = convergence_guard_active
     diff_summary["local_worktree_staged"] = local_worktree_staged
+    fallback_activated = bool(fallback_state["activated"])
+    diff_summary["fallback_activated"] = fallback_activated
+    if fallback_activated:
+        diff_summary["fallback_harness"] = norm_fallback_harness
+        diff_summary["fallback_model"] = effective_fallback_model
+        diff_summary["fallback_stages"] = list(fallback_state["stages"])
 
     round_record = RoundRecord(
         round_number=round_number,
@@ -3984,6 +4142,7 @@ def run_review_pipeline(
         "notes": notes,
         "adjudicator_independent": adjudicator_independent,
         "convergence_guard_active": convergence_guard_active,
+        "fallback_activated": fallback_activated,
         "stage_harnesses": used_harnesses,
         "stage_models": used_models,
         "stage_efforts": used_efforts,

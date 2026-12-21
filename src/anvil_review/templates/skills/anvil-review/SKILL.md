@@ -31,11 +31,12 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
      --adjudicator-effort high \
      --json
    ```
-   When `~/.config/anvil-review/config.toml` sets `[defaults]` (including `harness`, `model`, `effort`, `concurrency_preset`, and `adjudicator_*`), you can run `anvil-review run --repo . --base origin/main --head HEAD --json` directly (pass `--no-user-config` to ignore user defaults, or swap `--harness` / `--adjudicator-harness` to `claude`, `codex`, `agy`, or `pi` — e.g. `--adjudicator-harness codex --adjudicator-model gpt-6-astra`).
+   When `~/.config/anvil-review/config.toml` sets `[defaults]` (including `harness`, `model`, `effort`, `concurrency_preset`, `adjudicator_*`, `fallback_*`, and `disabled_harnesses`), you can run `anvil-review run --repo . --base origin/main --head HEAD --json` directly (pass `--no-user-config` to ignore user defaults, or swap `--harness` / `--adjudicator-harness` to any enabled harness — e.g. `--adjudicator-harness codex --adjudicator-model gpt-6.3-astra`).
    **Always reuse the same `--out` directory (or omit `--out`) across follow-up rounds of a PR** so Round 2+ delta review and the Convergence Guard engage; do not delete or wipe `--out` between rounds unless `--fresh` is intentionally requested.
 3. Useful flags:
    - `--tier auto|skip|light|standard|deep`: control specialist breadth.
    - `--adjudicator-harness <harness>` / `--adjudicator-model <model>` / `--adjudicator-effort <effort>`: route Stage 3 `verifier_judge` to an independent frontier adjudicator.
+   - `--fallback-harness <harness>` / `--fallback-model <model>` / `--fallback-effort <effort>`: fail over primary-harness stages when the default harness fails or is unavailable (for example `codex` / `gpt-6.3-astra` / `medium`).
    - `--fresh`: reset an existing Case File directory and restart at Round 1.
    - `--evidence-provenance`: add isolated PR-description claim-vs-diff checking (never waives code defects).
    - `--escalation-stage-model <model>`: escalate Stage 3 `verifier_judge` on medium/high-risk diffs.
