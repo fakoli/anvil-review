@@ -104,6 +104,8 @@ class StageTelemetry:
     output_tokens: int | None = None
     sandbox_setup_s: float | None = None
     sandbox_teardown_s: float | None = None
+    cost_usd: float | None = None
+    cost_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize stage telemetry to a JSON-friendly dictionary."""
@@ -116,6 +118,13 @@ class StageTelemetry:
             return None
         prompt_chars = _opt_int_or_none(data.get("prompt_chars"))
         output_chars = _opt_int_or_none(data.get("output_chars"))
+        raw_cost_source = data.get("cost_source")
+        cost_source = (
+            str(raw_cost_source).strip()
+            if isinstance(raw_cost_source, str)
+            and raw_cost_source.strip() in {"reported", "estimated", "local"}
+            else None
+        )
         return cls(
             prompt_chars=max(0, prompt_chars or 0),
             output_chars=max(0, output_chars or 0),
@@ -127,6 +136,8 @@ class StageTelemetry:
             output_tokens=_nonneg_int_or_none(data.get("output_tokens")),
             sandbox_setup_s=_nonneg_float_or_none(data.get("sandbox_setup_s")),
             sandbox_teardown_s=_nonneg_float_or_none(data.get("sandbox_teardown_s")),
+            cost_usd=_nonneg_float_or_none(data.get("cost_usd")),
+            cost_source=cost_source,
         )
 
 
@@ -277,6 +288,8 @@ class RoundRecord:
     verify_s: float | None = None
     render_s: float | None = None
     execution_mode: str = "cli"
+    cost_usd: float | None = None
+    cost_summary: dict[str, Any] | None = None
 
     @property
     def round_status(self) -> str:
@@ -315,6 +328,7 @@ class RoundRecord:
         raw_receipt = data.get("sandbox_receipt")
         raw_vreport = data.get("verification_report")
         raw_diff_summary = data.get("diff_summary")
+        raw_cost_summary = data.get("cost_summary")
         return cls(
             round_number=int(data["round_number"]),
             created_at=str(data["created_at"]),
@@ -370,6 +384,10 @@ class RoundRecord:
                 str(data["execution_mode"])
                 if data.get("execution_mode")
                 else "cli"
+            ),
+            cost_usd=_nonneg_float_or_none(data.get("cost_usd")),
+            cost_summary=(
+                dict(raw_cost_summary) if isinstance(raw_cost_summary, Mapping) else None
             ),
         )
 

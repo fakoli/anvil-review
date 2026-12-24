@@ -99,9 +99,13 @@ Run adversarial review and render Case File.
 | `--stage-harness STAGE=HARNESS` | `[]` | Override harness for one stage (repeatable). |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
-| `--fallback-harness HARNESS` | `None` | Fallback CLI harness used when the primary default harness fails (`host` rejected). |
+| `--fallback-harness HARNESS` | `None` | Fallback CLI harness used when the primary reviewer harness fails (`host` rejected). |
 | `--fallback-model MODEL` | `None` | Explicit model for `--fallback-harness` (required for non-`mock` unless `--allow-default-model`). |
 | `--fallback-effort EFFORT` | `None` | Optional reasoning/effort override for `--fallback-harness`. |
+| `--adjudicator-fallback-harness HARNESS` | `None` | Dedicated fallback CLI harness used when Stage 3 `verifier_judge` fails (`host` rejected). |
+| `--adjudicator-fallback-model MODEL` | `None` | Explicit model for `--adjudicator-fallback-harness` (required for non-`mock` unless `--allow-default-model`). |
+| `--adjudicator-fallback-effort EFFORT` | `None` | Optional reasoning/effort override for `--adjudicator-fallback-harness`. |
+| `--max-cost-usd USD` | `None` | Optional per-round USD spend cap (`>= 0`). Stops launching new stages or fallback retries once exceeded. |
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
 | `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable). |
 | `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable). |
@@ -184,9 +188,13 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--tier {auto,skip,light,standard,deep}` | `"auto"` | Default review depth tier. |
 | `--model MODEL` | `None` | Explicit model for default harness (or `ANVIL_REVIEW_MODEL`). |
 | `--effort EFFORT` | `None` | Optional reasoning/effort override. |
-| `--fallback-harness HARNESS` | `None` | Fallback CLI harness used when the primary default harness fails (`host` rejected). |
+| `--fallback-harness HARNESS` | `None` | Fallback CLI harness used when the primary reviewer harness fails (`host` rejected). |
 | `--fallback-model MODEL` | `None` | Explicit model for `--fallback-harness` (required for non-`mock` unless `--allow-default-model`). |
 | `--fallback-effort EFFORT` | `None` | Optional reasoning/effort override for `--fallback-harness`. |
+| `--adjudicator-fallback-harness HARNESS` | `None` | Dedicated fallback CLI harness used when Stage 3 `verifier_judge` fails (`host` rejected). |
+| `--adjudicator-fallback-model MODEL` | `None` | Explicit model for `--adjudicator-fallback-harness` (required for non-`mock` unless `--allow-default-model`). |
+| `--adjudicator-fallback-effort EFFORT` | `None` | Optional reasoning/effort override for `--adjudicator-fallback-harness`. |
+| `--max-cost-usd USD` | `None` | Optional per-round USD spend cap (`>= 0`). Stops launching new stages or fallback retries once exceeded. |
 | `--harness-model HARNESS=MODEL` | `[]` | Pin model for a specific harness (repeatable; or `ANVIL_REVIEW_MODEL_<HARNESS>`). |
 | `--stage-model STAGE=MODEL` | `[]` | Pin model for a specific pipeline stage (repeatable; `serve` also supports `thread_reply=MODEL`, falling back to `verifier_judge`). |
 | `--stage-effort STAGE=EFFORT` | `[]` | Override reasoning/effort for a specific stage (repeatable; `serve` also supports `thread_reply=EFFORT`, falling back to `verifier_judge`). |

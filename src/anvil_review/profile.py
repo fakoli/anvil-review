@@ -11,6 +11,7 @@ from typing import Any
 from .case_store import read_case
 from .eval_harness import compute_latency_percentiles
 from .models import RoundRecord, SCHEMA_VERSION, STAGE_ORDER
+from .pricing import format_cost_usd, summarize_round_cost
 
 
 _STAGE_ORDER_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(STAGE_ORDER)}
@@ -255,6 +256,12 @@ def profile_case_dir(
             }
         )
 
+    cost_summary = (
+        dict(rnd.cost_summary)
+        if isinstance(rnd.cost_summary, Mapping)
+        else summarize_round_cost(rnd.stages)
+    )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
@@ -265,6 +272,16 @@ def profile_case_dir(
         "tier": rnd.tier,
         "status": rnd.status,
         "sandbox_backend": rnd.sandbox_backend,
+        "cost": {
+            "total_cost_usd": cost_summary.get("total_cost_usd"),
+            "extra_attempt_cost_usd": cost_summary.get("extra_attempt_cost_usd", 0.0),
+            "known_stage_count": cost_summary.get("known_stage_count", 0),
+            "unknown_stage_count": cost_summary.get("unknown_stage_count", 0),
+            "by_source": cost_summary.get("by_source", {}),
+            "max_cost_usd": cost_summary.get("max_cost_usd"),
+            "cap_exceeded": bool(cost_summary.get("cap_exceeded", False)),
+            "cap_skipped_stages": list(cost_summary.get("cap_skipped_stages") or ()),
+        },
         "waterfall": {
             "diff_collect_s": rnd.diff_collect_s,
             "policy_load_s": rnd.policy_load_s,
@@ -693,6 +710,21 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
             f"in={tok.get('total_input_tokens')}, cached={tok.get('total_cached_input_tokens')}, "
             f"out={tok.get('total_output_tokens')}, cache_hit_rate={tok.get('cache_hit_rate_pct')}%"
         )
+        cost_info = report.get("cost") or {}
+        cost_total = cost_info.get("total_cost_usd")
+        cost_cap = cost_info.get("max_cost_usd")
+        if cost_total is not None or cost_cap is not None:
+            cap_str = (
+                f", cap={format_cost_usd(cost_cap)}"
+                f"{' [EXCEEDED]' if cost_info.get('cap_exceeded') else ''}"
+                if cost_cap is not None
+                else ""
+            )
+            lines.append(
+                f"  Cost: total={format_cost_usd(cost_total)}{cap_str} "
+                f"(known_stages={cost_info.get('known_stage_count', 0)}, "
+                f"unknown_stages={cost_info.get('unknown_stage_count', 0)})"
+            )
         lines.append(
             f"  Judge efficiency: verified={je.get('verified')}, "
             f"dropped_judge={je.get('dropped_judge')} ({je.get('judge_drop_pct')}%)"

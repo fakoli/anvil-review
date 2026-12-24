@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -95,6 +96,7 @@ from .pipeline import (
     run_review_pipeline,
 )
 from .policy import RepoPolicy, load_repo_policy
+from .pricing import format_cost_usd
 from .profile import format_profile_text, profile_case_dir, profile_eval_receipt
 from .prompts import TIER_SPECIALISTS
 from .queue_store import QueueStore
@@ -609,6 +611,31 @@ def build_parser() -> argparse.ArgumentParser:
         action=_TrackExplicitAction,
         help="Optional reasoning/effort override for --fallback-harness",
     )
+    p_run.add_argument(
+        "--adjudicator-fallback-harness",
+        default=None,
+        action=_TrackExplicitAction,
+        help="Fallback CLI harness used specifically when the adjudicator (verifier_judge) fails",
+    )
+    p_run.add_argument(
+        "--adjudicator-fallback-model",
+        default=None,
+        action=_TrackExplicitAction,
+        help="Explicit model for --adjudicator-fallback-harness",
+    )
+    p_run.add_argument(
+        "--adjudicator-fallback-effort",
+        default=None,
+        action=_TrackExplicitAction,
+        help="Optional reasoning/effort override for --adjudicator-fallback-harness",
+    )
+    p_run.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        action=_TrackExplicitAction,
+        help="Optional per-round USD spend cap (stops launching new stages when exceeded)",
+    )
     _add_model_selection_flags(p_run)
     p_run.add_argument("--title", default="", help="Optional Case File title")
     p_run.add_argument("--timeout", type=int, default=300, action=_TrackExplicitAction, help="Per-stage timeout seconds")
@@ -807,6 +834,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--fallback-effort",
         default=None,
         help="Optional reasoning/effort override for --fallback-harness",
+    )
+    p_srv.add_argument(
+        "--adjudicator-fallback-harness",
+        default=None,
+        help="Fallback CLI harness used specifically when the adjudicator (verifier_judge) fails",
+    )
+    p_srv.add_argument(
+        "--adjudicator-fallback-model",
+        default=None,
+        help="Explicit model for --adjudicator-fallback-harness",
+    )
+    p_srv.add_argument(
+        "--adjudicator-fallback-effort",
+        default=None,
+        help="Optional reasoning/effort override for --adjudicator-fallback-harness",
+    )
+    p_srv.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Optional per-round USD spend cap (stops launching new stages when exceeded)",
     )
     p_srv.add_argument(
         "--escalation-stage-model",
@@ -1115,6 +1163,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
     reject_host_harness(
         args.harness,
         getattr(args, "fallback_harness", None),
+        getattr(args, "adjudicator_fallback_harness", None),
         stage_harnesses=overrides,
         harness_models=cli_harness_models,
     )
@@ -1123,6 +1172,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         disabled_harnesses,
         args.harness,
         getattr(args, "fallback_harness", None),
+        getattr(args, "adjudicator_fallback_harness", None),
         stage_harnesses=overrides,
         config_path=cfg_path,
     )
@@ -1201,6 +1251,10 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         fallback_harness=getattr(args, "fallback_harness", None),
         fallback_model=getattr(args, "fallback_model", None),
         fallback_effort=getattr(args, "fallback_effort", None),
+        adjudicator_fallback_harness=getattr(args, "adjudicator_fallback_harness", None),
+        adjudicator_fallback_model=getattr(args, "adjudicator_fallback_model", None),
+        adjudicator_fallback_effort=getattr(args, "adjudicator_fallback_effort", None),
+        max_cost_usd=getattr(args, "max_cost_usd", None),
         harness_models=harness_models or None,
         stage_models=stage_models or None,
         stage_efforts=stage_efforts or None,
@@ -1289,6 +1343,10 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "fallback_harness": runtime.coordinator_config.fallback_harness,
         "fallback_model": runtime.coordinator_config.fallback_model,
         "fallback_effort": runtime.coordinator_config.fallback_effort,
+        "adjudicator_fallback_harness": runtime.coordinator_config.adjudicator_fallback_harness,
+        "adjudicator_fallback_model": runtime.coordinator_config.adjudicator_fallback_model,
+        "adjudicator_fallback_effort": runtime.coordinator_config.adjudicator_fallback_effort,
+        "max_cost_usd": runtime.coordinator_config.max_cost_usd,
         "harness_models": runtime.coordinator_config.harness_models or {},
         "stage_harnesses": runtime.coordinator_config.stage_harnesses or {},
         "stage_models": runtime.coordinator_config.stage_models or {},
@@ -1702,12 +1760,10 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         args.no_language_hints = True
     if not getattr(args, "no_tools", False) and eff.get("no_tools") is True:
         args.no_tools = True
+    if not getattr(args, "_max_cost_usd_explicit", False) and "max_cost_usd" in eff:
+        args.max_cost_usd = eff["max_cost_usd"]
 
     cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
-    has_cli_host_stage = any(
-        v.strip().lower() == "host" for v in cli_stage_harnesses.values()
-    ) or str(getattr(args, "adjudicator_harness", "") or "").strip().lower() == "host"
-
     cli_hm = _parse_kv_overrides(
         getattr(args, "harness_model", ()),
         flag_name="--harness-model",
@@ -1721,6 +1777,26 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         args.harness = cfg_harness
     expected_cfg_harness = cfg_harness or "claude"
     harness_matches_cfg = args.harness == expected_cfg_harness
+
+    adj_harness_explicit = bool(
+        getattr(args, "_adjudicator_harness_explicit", False)
+        or "verifier_judge" in cli_stage_harnesses
+    )
+    cfg_adj_harness = eff.get("adjudicator_harness")
+    if not adj_harness_explicit and cfg_adj_harness:
+        args.adjudicator_harness = cfg_adj_harness
+    expected_cfg_adj_harness = cfg_adj_harness or expected_cfg_harness
+    actual_adj_harness = (
+        cli_stage_harnesses.get("verifier_judge")
+        or args.adjudicator_harness
+        or args.harness
+    )
+    has_host_stage = (
+        str(getattr(args, "harness", "") or "").strip().lower() == "host"
+        or any(v.strip().lower() == "host" for v in cli_stage_harnesses.values())
+        or str(actual_adj_harness or "").strip().lower() == "host"
+    )
+
     if harness_matches_cfg:
         if (
             not getattr(args, "_model_explicit", False)
@@ -1735,7 +1811,7 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             and "escalation_stage_model" in eff
         ):
             args.escalation_stage_model = eff["escalation_stage_model"]
-        if not has_cli_host_stage:
+        if not has_host_stage:
             if (
                 not getattr(args, "_fallback_harness_explicit", False)
                 and "fallback_harness" in eff
@@ -1771,19 +1847,6 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         spec_label="STAGE=EFFORT",
     )
 
-    adj_harness_explicit = bool(
-        getattr(args, "_adjudicator_harness_explicit", False)
-        or "verifier_judge" in cli_stage_harnesses
-    )
-    cfg_adj_harness = eff.get("adjudicator_harness")
-    if not adj_harness_explicit and cfg_adj_harness:
-        args.adjudicator_harness = cfg_adj_harness
-    expected_cfg_adj_harness = cfg_adj_harness or expected_cfg_harness
-    actual_adj_harness = (
-        cli_stage_harnesses.get("verifier_judge")
-        or args.adjudicator_harness
-        or args.harness
-    )
     adj_harness_matches_cfg = actual_adj_harness == expected_cfg_adj_harness
     if adj_harness_matches_cfg:
         adj_env_key = env_var_map.get(actual_adj_harness)
@@ -1804,6 +1867,33 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             and "adjudicator_effort" in eff
         ):
             args.adjudicator_effort = eff["adjudicator_effort"]
+        if not has_host_stage:
+            if (
+                not getattr(args, "_adjudicator_fallback_harness_explicit", False)
+                and "adjudicator_fallback_harness" in eff
+            ):
+                args.adjudicator_fallback_harness = eff["adjudicator_fallback_harness"]
+            cfg_adj_fb_harness = eff.get("adjudicator_fallback_harness")
+            if (
+                cfg_adj_fb_harness
+                and getattr(args, "adjudicator_fallback_harness", None) == cfg_adj_fb_harness
+            ):
+                adj_fb_env_key = env_var_map.get(cfg_adj_fb_harness)
+                has_explicit_adj_fb_harness_model = bool(
+                    cfg_adj_fb_harness in cli_hm
+                    or (adj_fb_env_key and os.environ.get(adj_fb_env_key))
+                )
+                if (
+                    not getattr(args, "_adjudicator_fallback_model_explicit", False)
+                    and not has_explicit_adj_fb_harness_model
+                    and "adjudicator_fallback_model" in eff
+                ):
+                    args.adjudicator_fallback_model = eff["adjudicator_fallback_model"]
+                if (
+                    not getattr(args, "_adjudicator_fallback_effort_explicit", False)
+                    and "adjudicator_fallback_effort" in eff
+                ):
+                    args.adjudicator_fallback_effort = eff["adjudicator_fallback_effort"]
 
 
 def _handle_run(args: argparse.Namespace) -> int:
@@ -1821,6 +1911,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         disabled_harnesses,
         args.harness,
         getattr(args, "fallback_harness", None),
+        getattr(args, "adjudicator_fallback_harness", None),
         stage_harnesses=overrides,
         config_path=cfg_path,
     )
@@ -1869,6 +1960,57 @@ def _handle_run(args: argparse.Namespace) -> int:
                 f"pass --fallback-model, --harness-model {norm_fb_h}=MODEL, or --allow-default-model."
             )
         get_harness(norm_fb_h)
+    raw_adj_fb_h = getattr(args, "adjudicator_fallback_harness", None)
+    norm_adj_fb_h: str | None = None
+    if raw_adj_fb_h is not None:
+        stripped_adj_fb_h = str(raw_adj_fb_h).strip()
+        if not stripped_adj_fb_h:
+            raise ValueError("adjudicator_fallback_harness must be a non-empty string.")
+        if stripped_adj_fb_h.lower() == "host":
+            raise ValueError("adjudicator_fallback_harness cannot be 'host'.")
+        norm_adj_fb_h = stripped_adj_fb_h
+    adj_fb_model = validate_model_name(
+        getattr(args, "adjudicator_fallback_model", None),
+        field_name="adjudicator_fallback_model",
+    )
+    adj_fb_effort = validate_effort_name(
+        getattr(args, "adjudicator_fallback_effort", None),
+        field_name="adjudicator_fallback_effort",
+    )
+    if norm_adj_fb_h is None and (adj_fb_model is not None or adj_fb_effort is not None):
+        raise ValueError(
+            "adjudicator_fallback_model and adjudicator_fallback_effort require "
+            "adjudicator_fallback_harness to be set."
+        )
+    if norm_adj_fb_h is not None:
+        if str(args.harness).strip().lower() == "host" or any(
+            v.strip().lower() == "host" for v in overrides.values()
+        ):
+            raise ValueError(
+                "Host-delegated reviews cannot be combined with --adjudicator-fallback-harness"
+            )
+        effective_adj_fb_model = adj_fb_model or harness_models.get(norm_adj_fb_h)
+        if (
+            norm_adj_fb_h != "mock"
+            and not allow_default_model
+            and effective_adj_fb_model is None
+        ):
+            raise ValueError(
+                f"Explicit model selection is required for adjudicator_fallback_harness={norm_adj_fb_h!r}; "
+                f"pass --adjudicator-fallback-model, --harness-model {norm_adj_fb_h}=MODEL, or --allow-default-model."
+            )
+        get_harness(norm_adj_fb_h)
+    raw_max_cost = getattr(args, "max_cost_usd", None)
+    validated_max_cost: float | None = None
+    if raw_max_cost is not None:
+        if (
+            isinstance(raw_max_cost, bool)
+            or not isinstance(raw_max_cost, (int, float))
+            or not math.isfinite(float(raw_max_cost))
+            or float(raw_max_cost) < 0.0
+        ):
+            raise ValueError("--max-cost-usd must be a finite number >= 0.")
+        validated_max_cost = round(float(raw_max_cost), 6)
     resolved_out_dir = (
         Path(args.out).resolve()
         if args.out is not None
@@ -1955,6 +2097,10 @@ def _handle_run(args: argparse.Namespace) -> int:
             fallback_harness=norm_fb_h,
             fallback_model=fb_model,
             fallback_effort=fb_effort,
+            adjudicator_fallback_harness=norm_adj_fb_h,
+            adjudicator_fallback_model=adj_fb_model,
+            adjudicator_fallback_effort=adj_fb_effort,
+            max_cost_usd=validated_max_cost,
             harness_models=harness_models or None,
             stage_models=stage_models or None,
             stage_efforts=stage_efforts or None,
@@ -2025,10 +2171,22 @@ def _handle_run(args: argparse.Namespace) -> int:
         outs: Any = result["outputs"]
         adj_label = "independent" if result.get("adjudicator_independent") else "same-model"
         cg_label = "active" if result.get("convergence_guard_active") else "inactive"
+        cost_summary: Any = result.get("cost_summary") or {}
+        cost_val = result.get("cost_usd")
+        cost_cap = cost_summary.get("max_cost_usd") if isinstance(cost_summary, Mapping) else None
+        cost_part = ""
+        if cost_val is not None or cost_cap is not None:
+            cap_suffix = (
+                f"/{format_cost_usd(cost_cap)}"
+                f"{' EXCEEDED' if cost_summary.get('cap_exceeded') else ''}"
+                if cost_cap is not None
+                else ""
+            )
+            cost_part = f", cost={format_cost_usd(cost_val)}{cap_suffix}"
         print(
             f"Round {result['round_number']} {result.get('status', 'completed')} "
             f"({str(result['head_sha'])[:12]}, tier={result.get('tier', 'auto')}, "
-            f"adjudicator={adj_label}, convergence_guard={cg_label}): "
+            f"adjudicator={adj_label}, convergence_guard={cg_label}{cost_part}): "
             f"{s['recommendation']} "
             f"[blockers={s['blockers']} should_fix={s['should_fix']} "
             f"subtract={s['subtract']} nits={s['nits']} dropped={s['dropped']}]"

@@ -257,6 +257,10 @@ class CoordinatorConfig:
     fallback_harness: str | None = None
     fallback_model: str | None = None
     fallback_effort: str | None = None
+    adjudicator_fallback_harness: str | None = None
+    adjudicator_fallback_model: str | None = None
+    adjudicator_fallback_effort: str | None = None
+    max_cost_usd: float | None = None
     harness_models: dict[str, str] | None = None
     stage_models: dict[str, str] | None = None
     stage_efforts: dict[str, str] | None = None
@@ -288,6 +292,7 @@ class CoordinatorConfig:
         reject_host_harness(
             self.harness_name,
             self.fallback_harness,
+            self.adjudicator_fallback_harness,
             stage_harnesses=self.stage_harnesses,
             harness_models=self.harness_models,
         )
@@ -363,6 +368,38 @@ class CoordinatorConfig:
             raise ValueError(
                 "fallback_model and fallback_effort require fallback_harness to be set."
             )
+        if self.adjudicator_fallback_harness is not None:
+            adj_fb_harness = self.adjudicator_fallback_harness.strip()
+            if not adj_fb_harness:
+                raise ValueError("adjudicator_fallback_harness must be a non-empty string.")
+            if adj_fb_harness.lower() == "host":
+                raise ValueError("adjudicator_fallback_harness cannot be 'host'.")
+            self.adjudicator_fallback_harness = adj_fb_harness
+        self.adjudicator_fallback_model = validate_model_name(
+            self.adjudicator_fallback_model,
+            field_name="adjudicator_fallback_model",
+        )
+        self.adjudicator_fallback_effort = validate_effort_name(
+            self.adjudicator_fallback_effort,
+            field_name="adjudicator_fallback_effort",
+        )
+        if self.adjudicator_fallback_harness is None and (
+            self.adjudicator_fallback_model is not None
+            or self.adjudicator_fallback_effort is not None
+        ):
+            raise ValueError(
+                "adjudicator_fallback_model and adjudicator_fallback_effort require "
+                "adjudicator_fallback_harness to be set."
+            )
+        if self.max_cost_usd is not None:
+            if (
+                isinstance(self.max_cost_usd, bool)
+                or not isinstance(self.max_cost_usd, (int, float))
+                or not math.isfinite(float(self.max_cost_usd))
+                or float(self.max_cost_usd) < 0.0
+            ):
+                raise ValueError("max_cost_usd must be a finite number >= 0.")
+            self.max_cost_usd = round(float(self.max_cost_usd), 6)
         self.escalation_stage_model = validate_model_name(
             self.escalation_stage_model,
             field_name="escalation_stage_model",
@@ -392,6 +429,11 @@ def validate_coordinator_models(config: CoordinatorConfig) -> None:
     if config.fallback_harness is not None:
         try:
             get_harness(config.fallback_harness)
+        except HarnessError as exc:
+            raise ValueError(str(exc)) from exc
+    if config.adjudicator_fallback_harness is not None:
+        try:
+            get_harness(config.adjudicator_fallback_harness)
         except HarnessError as exc:
             raise ValueError(str(exc)) from exc
     if config.allow_default_model:
@@ -427,6 +469,17 @@ def validate_coordinator_models(config: CoordinatorConfig) -> None:
         )
         if fb_model is None:
             missing.append(f"fallback (harness={config.fallback_harness})")
+    if (
+        config.adjudicator_fallback_harness is not None
+        and config.adjudicator_fallback_harness != "mock"
+    ):
+        adj_fb_model = config.adjudicator_fallback_model or (config.harness_models or {}).get(
+            config.adjudicator_fallback_harness
+        )
+        if adj_fb_model is None:
+            missing.append(
+                f"adjudicator_fallback (harness={config.adjudicator_fallback_harness})"
+            )
     if missing:
         detail = ", ".join(missing)
         raise ValueError(
@@ -440,20 +493,24 @@ def _all_harnesses_mock(
     harness_name: str,
     fallback_harness: str | None = None,
     stage_harnesses: Mapping[str, str] | None = None,
+    adjudicator_fallback_harness: str | None = None,
 ) -> bool:
     if harness_name != "mock":
         return False
     if fallback_harness is not None and fallback_harness != "mock":
         return False
+    if adjudicator_fallback_harness is not None and adjudicator_fallback_harness != "mock":
+        return False
     return all(h_name == "mock" for h_name in (stage_harnesses or {}).values())
 
 
 def all_stage_harnesses_mock(config: CoordinatorConfig) -> bool:
-    """Return True only when the default harness, fallback harness, and every stage override are 'mock'."""
+    """Return True only when the default harness, fallback harnesses, and every stage override are 'mock'."""
     return _all_harnesses_mock(
         config.harness_name,
         config.fallback_harness,
         config.stage_harnesses,
+        config.adjudicator_fallback_harness,
     )
 
 
@@ -1821,6 +1878,10 @@ class ReviewCoordinator:
             fallback_harness=self.config.fallback_harness,
             fallback_model=self.config.fallback_model,
             fallback_effort=self.config.fallback_effort,
+            adjudicator_fallback_harness=self.config.adjudicator_fallback_harness,
+            adjudicator_fallback_model=self.config.adjudicator_fallback_model,
+            adjudicator_fallback_effort=self.config.adjudicator_fallback_effort,
+            max_cost_usd=self.config.max_cost_usd,
             escalation_stage_model=self.config.escalation_stage_model,
             evidence_provenance=self.config.run_evidence_provenance,
             verification_plan=self.config.generate_verification_plan,
@@ -1845,6 +1906,10 @@ class ReviewCoordinator:
         eff_fallback_harness = self.config.fallback_harness
         eff_fallback_model = self.config.fallback_model
         eff_fallback_effort = self.config.fallback_effort
+        eff_adj_fallback_harness = self.config.adjudicator_fallback_harness
+        eff_adj_fallback_model = self.config.adjudicator_fallback_model
+        eff_adj_fallback_effort = self.config.adjudicator_fallback_effort
+        eff_max_cost_usd = self.config.max_cost_usd
         eff_stage_harnesses: dict[str, str] | None = (
             dict(self.config.stage_harnesses) if self.config.stage_harnesses else None
         )
@@ -1899,6 +1964,10 @@ class ReviewCoordinator:
                 eff_fallback_harness = merged.get("fallback_harness")
                 eff_fallback_model = merged.get("fallback_model")
                 eff_fallback_effort = merged.get("fallback_effort")
+                eff_adj_fallback_harness = merged.get("adjudicator_fallback_harness")
+                eff_adj_fallback_model = merged.get("adjudicator_fallback_model")
+                eff_adj_fallback_effort = merged.get("adjudicator_fallback_effort")
+                eff_max_cost_usd = merged.get("max_cost_usd", self.config.max_cost_usd)
                 eff_escalation_model = merged.get("escalation_stage_model")
                 eff_timeout_s = int(merged.get("timeout", self.config.timeout_s))
                 eff_tier = job.tier_override or str(merged.get("tier") or self.config.tier)
@@ -1979,6 +2048,7 @@ class ReviewCoordinator:
         reject_host_harness(
             eff_harness,
             eff_fallback_harness,
+            eff_adj_fallback_harness,
             stage_harnesses=eff_stage_harnesses,
             harness_models=self.config.harness_models,
         )
@@ -1986,6 +2056,7 @@ class ReviewCoordinator:
             self.config.disabled_harnesses,
             eff_harness,
             eff_fallback_harness,
+            eff_adj_fallback_harness,
             stage_harnesses=eff_stage_harnesses,
         )
 
@@ -1993,7 +2064,10 @@ class ReviewCoordinator:
             self.config.sandbox_backend != "openshell"
             and not self.config.allow_unsandboxed_reviews
             and not _all_harnesses_mock(
-                eff_harness, eff_fallback_harness, eff_stage_harnesses
+                eff_harness,
+                eff_fallback_harness,
+                eff_stage_harnesses,
+                eff_adj_fallback_harness,
             )
         )
 
@@ -2010,6 +2084,21 @@ class ReviewCoordinator:
                     raise CoordinatorError(
                         f"Explicit model selection is required for fallback_harness={eff_fallback_harness!r}; "
                         "set fallback_model in .anvil-review.toml or configure --harness-model/--allow-default-model."
+                    )
+
+        if not requires_openshell_reject and eff_adj_fallback_harness is not None:
+            try:
+                get_harness(eff_adj_fallback_harness)
+            except HarnessError as exc:
+                raise CoordinatorError(str(exc)) from exc
+            if eff_adj_fallback_harness != "mock" and not self.config.allow_default_model:
+                eff_adj_fb_model_resolved = eff_adj_fallback_model or (
+                    self.config.harness_models or {}
+                ).get(eff_adj_fallback_harness)
+                if eff_adj_fb_model_resolved is None:
+                    raise CoordinatorError(
+                        f"Explicit model selection is required for adjudicator_fallback_harness={eff_adj_fallback_harness!r}; "
+                        "set adjudicator_fallback_model in .anvil-review.toml or configure --harness-model/--allow-default-model."
                     )
 
         concurrency_stages = (
@@ -2036,6 +2125,10 @@ class ReviewCoordinator:
             "fallback_harness": eff_fallback_harness,
             "fallback_model": eff_fallback_model,
             "fallback_effort": eff_fallback_effort,
+            "adjudicator_fallback_harness": eff_adj_fallback_harness,
+            "adjudicator_fallback_model": eff_adj_fallback_model,
+            "adjudicator_fallback_effort": eff_adj_fallback_effort,
+            "max_cost_usd": eff_max_cost_usd,
             "stage_harnesses": eff_stage_harnesses,
             "stage_models": eff_stage_models,
             "stage_efforts": eff_stage_efforts,
@@ -2459,6 +2552,10 @@ class ReviewCoordinator:
                     fallback_harness=job_cfg["fallback_harness"],
                     fallback_model=job_cfg["fallback_model"],
                     fallback_effort=job_cfg["fallback_effort"],
+                    adjudicator_fallback_harness=job_cfg["adjudicator_fallback_harness"],
+                    adjudicator_fallback_model=job_cfg["adjudicator_fallback_model"],
+                    adjudicator_fallback_effort=job_cfg["adjudicator_fallback_effort"],
+                    max_cost_usd=job_cfg["max_cost_usd"],
                     harness_models=self.config.harness_models,
                     stage_models=job_cfg["stage_models"],
                     stage_efforts=job_cfg["stage_efforts"],
