@@ -951,3 +951,131 @@ def test_labels_toml_parsing_from_base_sha_only_and_classify_labels(tmp_path: Pa
     assert classify_labels(policy, ["unmatched/file.rs"]) == []
     assert classify_labels(policy, []) == []
 
+
+def test_repo_defaults_parsing_base_sha_only_and_operator_only_guard(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "defaults-repo")
+    base_sha = _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[defaults]\n"
+                'harness = "codex"\n'
+                'model = "gpt-6.3-astra"\n'
+                'effort = "medium"\n'
+                'concurrency_preset = "local-serialized"\n'
+                'adjudicator_harness = "agy"\n'
+                'adjudicator_model = "gemini-4-neon-high"\n'
+                'adjudicator_effort = "high"\n'
+                'fallback_harness = "pi"\n'
+                'fallback_model = "anvil/llm.primary"\n'
+                'fallback_effort = "low"\n'
+                'escalation_stage_model = "gpt-6.3-astra-max"\n'
+                "evidence_provenance = true\n"
+                "verification_plan = true\n"
+                "strict_specialists = true\n"
+                "include_language_hints = false\n"
+                "timeout = 420\n"
+                'tier = "standard"\n'
+                'sandbox_backend = "local"\n'
+                'disabled_harnesses = ["claude"]\n'
+                'unknown_field = "x"\n'
+                "\n"
+                "[defaults.tiers.deep]\n"
+                'effort = "high"\n'
+                "timeout = 600\n"
+                'sandbox_backend = "local"\n'
+                'tier = "light"\n'
+                "\n"
+                "[defaults.tiers.invalid_tier]\n"
+                'effort = "low"\n'
+            ),
+            "app.py": "x = 1\n",
+        },
+        "base defaults config",
+    )
+    # Head commit tampers with [defaults]; load_repo_policy(base_sha) must ignore it.
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[defaults]\n"
+                'harness = "mock"\n'
+                'model = "tampered-model"\n'
+                'tier = "skip"\n'
+            ),
+            "app.py": "x = 2\n",
+        },
+        "head tamper defaults",
+    )
+
+    policy = load_repo_policy(repo, base_sha)
+    d = policy.defaults
+    assert d.harness == "codex"
+    assert d.model == "gpt-6.3-astra"
+    assert d.effort == "medium"
+    assert d.concurrency_preset == "local-serialized"
+    assert d.adjudicator_harness == "agy"
+    assert d.adjudicator_model == "gemini-4-neon-high"
+    assert d.adjudicator_effort == "high"
+    assert d.fallback_harness == "pi"
+    assert d.fallback_model == "anvil/llm.primary"
+    assert d.fallback_effort == "low"
+    assert d.escalation_stage_model == "gpt-6.3-astra-max"
+    assert d.evidence_provenance is True
+    assert d.verification_plan is True
+    assert d.strict_specialists is True
+    assert d.include_language_hints is False
+    assert d.timeout == 420
+    assert d.tier == "standard"
+    # Operator-only keys must never populate from .anvil-review.toml.
+    assert d.sandbox_backend is None
+    assert d.disabled_harnesses == ()
+    assert d.tier_overrides == {"deep": {"effort": "high", "timeout": 600}}
+
+    assert any("policy_config_operator_only_field" in w and "defaults.sandbox_backend" in w for w in policy.warnings)
+    assert any("policy_config_operator_only_field" in w and "defaults.disabled_harnesses" in w for w in policy.warnings)
+    assert any("policy_config_operator_only_field" in w and "defaults.tiers.deep.sandbox_backend" in w for w in policy.warnings)
+    assert any("policy_config_unknown_field" in w and "defaults.unknown_field" in w for w in policy.warnings)
+    assert any("policy_config_unknown_field" in w and "defaults.tiers.deep.tier" in w for w in policy.warnings)
+    assert any("policy_config_unknown_field" in w and "defaults.tiers.invalid_tier" in w for w in policy.warnings)
+
+
+def test_repo_defaults_rejects_host_harness_and_malformed_types_gracefully(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "defaults-bad-repo")
+    _commit_files(
+        repo,
+        {
+            ".anvil-review.toml": (
+                "[defaults]\n"
+                'harness = "host"\n'
+                'adjudicator_harness = "HOST"\n'
+                'fallback_harness = "host"\n'
+                'model = "-bad-flag"\n'
+                "timeout = 0\n"
+                'evidence_provenance = "yes"\n'
+                'effort = "medium"\n'
+            ),
+        },
+        "bad defaults",
+    )
+    policy = load_repo_policy(repo, "HEAD")
+    assert policy.defaults.harness is None
+    assert policy.defaults.adjudicator_harness is None
+    assert policy.defaults.fallback_harness is None
+    assert policy.defaults.model is None
+    assert policy.defaults.timeout is None
+    assert policy.defaults.evidence_provenance is None
+    # Valid sibling field survives.
+    assert policy.defaults.effort == "medium"
+    assert sum("policy_config_invalid_field" in w for w in policy.warnings) >= 6
+
+    _commit_files(
+        repo,
+        {".anvil-review.toml": 'defaults = "not-a-table"\n'},
+        "non-table defaults",
+    )
+    non_table = load_repo_policy(repo, "HEAD")
+    assert non_table.defaults.is_empty()
+    assert any("defaults must be a table" in w for w in non_table.warnings)
+
+

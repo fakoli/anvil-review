@@ -389,3 +389,218 @@ def test_user_config_disabled_harnesses_validation_and_rejection(tmp_path: Path)
             stage_harnesses={"verifier_judge": "AGY"},
             config_path=cfg_path,
         )
+
+
+def test_resolve_merged_defaults_precedence_no_leak_and_operator_guard() -> None:
+    from anvil_review.user_config import UserReviewDefaults, resolve_merged_defaults_for_tier
+
+    global_cfg = UserReviewDefaults(
+        harness="pi",
+        model="anvil/llm.primary",
+        effort="low",
+        concurrency_preset="local-serialized",
+        adjudicator_harness="agy",
+        adjudicator_model="gemini-4-neon-high",
+        adjudicator_effort="high",
+        fallback_harness="codex",
+        fallback_model="gpt-6.3-astra",
+        fallback_effort="medium",
+        escalation_stage_model="anvil/llm.heavy",
+        timeout=300,
+        tier="auto",
+        sandbox_backend="openshell",
+        disabled_harnesses=("claude",),
+        tier_overrides={"deep": {"effort": "medium", "timeout": 420}},
+    )
+
+    # 1. Partial repo override refines model/effort while keeping global harness, fallback, adjudicator, and sandbox.
+    repo_refine = UserReviewDefaults(
+        model="anvil/llm.custom",
+        effort="high",
+        verification_plan=True,
+        sandbox_backend="local",  # defense-in-depth: must be stripped even if constructed in Python
+        tier_overrides={"deep": {"timeout": 600}},
+    )
+    merged_deep = resolve_merged_defaults_for_tier(global_cfg, repo_refine, "deep")
+    assert merged_deep["harness"] == "pi"
+    assert merged_deep["model"] == "anvil/llm.custom"
+    assert merged_deep["effort"] == "high"
+    assert merged_deep["timeout"] == 600
+    assert merged_deep["fallback_harness"] == "codex"
+    assert merged_deep["fallback_model"] == "gpt-6.3-astra"
+    assert merged_deep["adjudicator_harness"] == "agy"
+    assert merged_deep["adjudicator_model"] == "gemini-4-neon-high"
+    assert merged_deep["verification_plan"] is True
+    assert merged_deep["sandbox_backend"] == "openshell"
+
+    # 2. Switching primary harness in repo clears global primary model/effort/escalation/fallback,
+    #    while preserving explicit independent adjudicator.
+    repo_switch = UserReviewDefaults(
+        harness="codex",
+        model="gpt-6.3-astra",
+    )
+    merged_switch = resolve_merged_defaults_for_tier(global_cfg, repo_switch, "deep")
+    assert merged_switch["harness"] == "codex"
+    assert merged_switch["model"] == "gpt-6.3-astra"
+    assert "effort" not in merged_switch
+    assert "escalation_stage_model" not in merged_switch
+    assert "fallback_harness" not in merged_switch
+    assert "fallback_model" not in merged_switch
+    assert "fallback_effort" not in merged_switch
+    assert merged_switch["adjudicator_harness"] == "agy"
+    assert merged_switch["adjudicator_model"] == "gemini-4-neon-high"
+    assert merged_switch["timeout"] == 420
+    assert merged_switch["sandbox_backend"] == "openshell"
+
+    # 3. Switching adjudicator_harness in repo clears global adjudicator_model/effort.
+    repo_adj_switch = UserReviewDefaults(
+        adjudicator_harness="codex",
+        adjudicator_model="gpt-6.3-astra",
+    )
+    merged_adj = resolve_merged_defaults_for_tier(global_cfg, repo_adj_switch, "standard")
+    assert merged_adj["adjudicator_harness"] == "codex"
+    assert merged_adj["adjudicator_model"] == "gpt-6.3-astra"
+    assert "adjudicator_effort" not in merged_adj
+
+
+def test_cli_run_repo_defaults_precedence_base_sha_and_disabled_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from anvil_review.cli import main
+
+    monkeypatch.delenv("ANVIL_REVIEW_NO_USER_CONFIG", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_NO_REPO_CONFIG", raising=False)
+    monkeypatch.delenv("ANVIL_REVIEW_MODEL", raising=False)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+    (repo / ".anvil-review.toml").write_text(
+        "[tier_thresholds]\n"
+        "light_max_lines = 10\n"
+        "light_max_files = 1\n"
+        "deep_min_lines = 50\n"
+        "deep_min_files = 5\n"
+        "\n"
+        "[defaults]\n"
+        'harness = "codex"\n'
+        'model = "gpt-6.3-astra"\n'
+        'effort = "medium"\n'
+        'adjudicator_harness = "agy"\n'
+        'adjudicator_model = "gemini-4-neon-medium"\n'
+        'escalation_stage_model = "gpt-6.3-astra-max"\n'
+        "evidence_provenance = true\n"
+        "verification_plan = true\n"
+        "strict_specialists = true\n"
+        "include_language_hints = false\n"
+        'sandbox_backend = "local"\n'
+        "timeout = 360\n"
+        "\n"
+        "[defaults.tiers.deep]\n"
+        'effort = "high"\n'
+        "timeout = 540\n",
+        encoding="utf-8",
+    )
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, stdout=subprocess.DEVNULL)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # PR head tampers with .anvil-review.toml and changes 60 lines (triggers deep under base tier_thresholds).
+    (repo / ".anvil-review.toml").write_text(
+        '[defaults]\nharness = "mock"\nmodel = "evil"\ntier = "skip"\n',
+        encoding="utf-8",
+    )
+    (repo / "app.py").write_text("\n".join(f"v_{i} = {i}" for i in range(60)) + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, stdout=subprocess.DEVNULL)
+
+    cfg_path = tmp_path / "global.toml"
+    cfg_path.write_text(
+        "[defaults]\n"
+        'harness = "pi"\n'
+        'model = "anvil/llm.primary"\n'
+        'effort = "low"\n'
+        'sandbox_backend = "openshell"\n'
+        'disabled_harnesses = ["claude"]\n'
+        "timeout = 300\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_path))
+    parser = build_parser()
+
+    # 1. Repo base_sha [defaults] overrides global [defaults], auto-resolves deep tier via base tier_thresholds,
+    #    ignores head tampering, and preserves global operator-only sandbox_backend="openshell".
+    args = parser.parse_args(["run", "--repo", str(repo), "--base", base_sha])
+    _apply_user_defaults_to_run_args(args)
+    assert args.harness == "codex"
+    assert args.model == "gpt-6.3-astra"
+    assert args.effort == "high"
+    assert args.timeout == 540
+    assert args.adjudicator_harness == "agy"
+    assert args.adjudicator_model == "gemini-4-neon-medium"
+    assert args.escalation_stage_model == "gpt-6.3-astra-max"
+    assert args.evidence_provenance is True
+    assert args.verification_plan is True
+    assert args.strict_specialists is True
+    assert args.no_language_hints is True
+    assert args.sandbox_backend == "openshell"
+
+    # 2. Explicit CLI flags override repo defaults.
+    args_cli = parser.parse_args(
+        ["run", "--repo", str(repo), "--base", base_sha, "--model", "gpt-6-astra", "--effort", "low", "--timeout", "180"]
+    )
+    _apply_user_defaults_to_run_args(args_cli)
+    assert args_cli.harness == "codex"
+    assert args_cli.model == "gpt-6-astra"
+    assert args_cli.effort == "low"
+    assert args_cli.timeout == 180
+
+    # 2b. Explicit --harness-model and ANVIL_REVIEW_MODEL_<HARNESS> override repo adjudicator_model.
+    args_hm = parser.parse_args(
+        ["run", "--repo", str(repo), "--base", base_sha, "--harness-model", "agy=gemini-4-neon-override"]
+    )
+    _apply_user_defaults_to_run_args(args_hm)
+    assert args_hm.adjudicator_harness == "agy"
+    assert args_hm.adjudicator_model is None
+
+    monkeypatch.setenv("ANVIL_REVIEW_MODEL_AGY", "gemini-4-neon-env")
+    try:
+        args_env_hm = parser.parse_args(["run", "--repo", str(repo), "--base", base_sha])
+        _apply_user_defaults_to_run_args(args_env_hm)
+        assert args_env_hm.adjudicator_harness == "agy"
+        assert args_env_hm.adjudicator_model is None
+    finally:
+        monkeypatch.delenv("ANVIL_REVIEW_MODEL_AGY", raising=False)
+
+    # 3. --no-repo-config ignores repo [defaults] while preserving global config.
+    args_norepo = parser.parse_args(["run", "--repo", str(repo), "--base", base_sha, "--no-repo-config"])
+    _apply_user_defaults_to_run_args(args_norepo)
+    assert args_norepo.harness == "pi"
+    assert args_norepo.model == "anvil/llm.primary"
+    assert args_norepo.effort == "low"
+    assert args_norepo.timeout == 300
+    assert args_norepo.sandbox_backend == "openshell"
+
+    # 4. --no-user-config ignores global config while still applying repo [defaults].
+    args_nouser = parser.parse_args(["run", "--repo", str(repo), "--base", base_sha, "--no-user-config"])
+    _apply_user_defaults_to_run_args(args_nouser)
+    assert args_nouser.harness == "codex"
+    assert args_nouser.model == "gpt-6.3-astra"
+    assert args_nouser.sandbox_backend == "local"  # built-in CLI default since global skipped
+
+    # 5. Global disabled_harnesses still blocks a repo-requested harness (exit 2).
+    cfg_block = tmp_path / "global-block.toml"
+    cfg_block.write_text('[defaults]\ndisabled_harnesses = ["codex"]\n', encoding="utf-8")
+    monkeypatch.setenv("ANVIL_REVIEW_CONFIG", str(cfg_block))
+    rc = main(["run", "--repo", str(repo), "--base", base_sha, "--json"])
+    assert rc == 2
+

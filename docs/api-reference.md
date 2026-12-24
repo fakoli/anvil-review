@@ -111,7 +111,8 @@ The returned dictionary includes `summary` (`recommendation`, `blockers`, `shoul
 | `collect_function_context_diff(repo, base_ref, head_ref="HEAD", ...)` | `anvil_review.git_context` | Collects bounded `git diff -W` function context (`max_bytes=16_384`). |
 | `is_safe_repo_relpath(path)` | `anvil_review.git_context` | Rejects unsafe paths (`/`, `\`, `..`, NUL, control chars, `.git` segments). |
 | `build_context_pack(repo, diff_ctx, ...)` | `anvil_review.context_pack` | Pre-stages file snapshots (`<= 400` lines), Diff-Rooted Impact Map, symbol `git grep` callers, and sibling tests. |
-| `load_repo_policy(repo, base_ref, *, active_files=None)` | `anvil_review.policy` | Loads `.anvil-review.toml`, `[policy_docs]`, and workflow names strictly from `base_sha`. |
+| `load_repo_policy(repo, base_ref, *, active_files=None)` | `anvil_review.policy` | Loads `.anvil-review.toml` (including `[defaults]` / `[defaults.tiers.*]`), `[policy_docs]`, and workflow names strictly from `base_sha`. |
+| `parse_repo_review_defaults(raw, warnings)` / `resolve_merged_defaults_for_tier(user_cfg, repo_cfg, tier)` | `anvil_review.user_config` | Parses repository `[defaults]` with operator-only guardrails and merges global + repo + tier overrides without cross-harness leakage. |
 | `resolve_contract_docs(repo, policy, active_files, ...)` | `anvil_review.policy` | Resolves `always_include` and matching `[[contract_docs]]` blobs at `base_sha`. |
 | `classify_labels(policy, active_files)` | `anvil_review.policy` | Matches `active_files` against `[labels]` glob rules. |
 | `RepoIndex(store)` / `build_repo_activity_summary(...)` | `anvil_review.repo_index` | Builds bounded (`4 KB`, `MAX_REPO_ACTIVITY_BYTES`) SQLite + optional FTS5 `<untrusted_repo_activity>` summaries. |

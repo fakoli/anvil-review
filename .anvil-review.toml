@@ -60,3 +60,28 @@ github-app = ["src/anvil_review/github_*.py", "src/anvil_review/coordinator.py",
 benchmarks = ["benchmarks/**", "src/anvil_review/eval_harness.py", "src/anvil_review/compare.py", "src/anvil_review/validate.py"]
 docs = ["docs/*.md", "README.md", "AGENTS.md", "CONTRIBUTING.md"]
 website = ["mkdocs.yml", "overrides/**", "docs/stylesheets/**", "docs/javascripts/**", "scripts/mkdocs_hooks.py"]
+
+[defaults]
+harness = "pi"
+model = "anvil/llm.primary"
+effort = "low"
+concurrency_preset = "local-serialized"
+adjudicator_harness = "agy"
+adjudicator_model = "gemini-4-neon-high"
+adjudicator_effort = "high"
+fallback_harness = "codex"
+fallback_model = "gpt-6.3-astra"
+fallback_effort = "medium"
+timeout = 300
+tier = "auto"
+
+[defaults.tiers.light]
+effort = "low"
+
+[defaults.tiers.standard]
+effort = "low"
+
+[defaults.tiers.deep]
+effort = "medium"
+timeout = 420
+

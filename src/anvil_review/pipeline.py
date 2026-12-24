@@ -49,6 +49,7 @@ from .host_harness import (
     resolve_host_dir,
 )
 from .models import (
+    CONCURRENCY_PRESETS,
     CaseRecord,
     HarnessResult,
     REVIEW_TIERS,
@@ -555,8 +556,6 @@ def resolve_stage_effort(
             return explicit
     return validate_effort_name(effort)
 
-
-CONCURRENCY_PRESETS: tuple[str, ...] = ("auto", "local-serialized", "parallel")
 
 _LOCAL_MODEL_PREFIXES: tuple[str, ...] = (
     "anvil/",

@@ -2772,3 +2772,441 @@ def test_coordinator_non_mock_fallback_disables_all_mock_openshell_exemption() -
     )
     with pytest.raises(ValueError, match="Unknown harness"):
         validate_coordinator_models(cfg_unknown_fb_default)
+
+
+def test_coordinator_applies_repo_base_sha_defaults_and_enforces_operator_guardrails(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "work"
+    _init_sample_git_repo(repo)
+    (repo / ".anvil-review.toml").write_text(
+        "[tier_thresholds]\n"
+        "light_max_lines = 10\n"
+        "light_max_files = 1\n"
+        "deep_min_lines = 40\n"
+        "deep_min_files = 5\n"
+        "\n"
+        "[defaults]\n"
+        'harness = "codex"\n'
+        'model = "gpt-6.3-astra"\n'
+        'effort = "medium"\n'
+        'concurrency_preset = "local-serialized"\n'
+        'adjudicator_harness = "agy"\n'
+        'adjudicator_model = "gemini-4-neon-high"\n'
+        'adjudicator_effort = "high"\n'
+        'fallback_harness = "pi"\n'
+        'fallback_model = "anvil/llm.primary"\n'
+        'fallback_effort = "low"\n'
+        'escalation_stage_model = "gpt-6.3-astra-max"\n'
+        "evidence_provenance = true\n"
+        "verification_plan = true\n"
+        "strict_specialists = true\n"
+        "include_language_hints = false\n"
+        'sandbox_backend = "local"\n'
+        "timeout = 420\n"
+        "\n"
+        "[defaults.tiers.deep]\n"
+        'effort = "high"\n'
+        "timeout = 540\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".anvil-review.toml")
+    _git(repo, "commit", "-m", "add base defaults")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Head commit tampers with .anvil-review.toml and changes 50 lines (deep tier under base thresholds).
+    (repo / ".anvil-review.toml").write_text(
+        '[defaults]\nharness = "mock"\nmodel = "tampered"\ntier = "skip"\n',
+        encoding="utf-8",
+    )
+    (repo / "feature.py").write_text(
+        "\n".join(f"row_{i} = {i}" for i in range(50)) + "\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "pr head with tamper")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _capture_runner(**kwargs: Any) -> dict[str, Any]:
+        seen_calls.append(dict(kwargs))
+        return {"ok": True, "status": "completed"}
+
+    # 1. Serve applies base_sha [defaults] + [defaults.tiers.deep], ignores head tamper,
+    #    and preserves operator sandbox_backend="openshell".
+    store = QueueStore(tmp_path / "q1.db")
+    try:
+        coord = ReviewCoordinator(
+            store,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases1",
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+                effort="low",
+                stage_models={"thread_reply": "anvil/llm.reply"},
+                timeout_s=300,
+                stage_max_workers=4,
+            ),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_sha, head_ref=head_sha
+            ),
+            review_runner=_capture_runner,
+        )
+        coord.enqueue_pr_event("org/repo", 1, head_sha, base_ref=base_sha)
+        outcome = coord.run_once(now_ts=time.time() + 10.0)
+        assert outcome is not None and outcome["status"] == "completed"
+        assert len(seen_calls) == 1
+        call = seen_calls[0]
+        assert call["harness_name"] == "codex"
+        assert call["model"] == "gpt-6.3-astra"
+        assert call["effort"] == "high"
+        assert call["stage_harnesses"] == {"verifier_judge": "agy"}
+        assert call["stage_models"] == {"verifier_judge": "gemini-4-neon-high"}
+        assert call["stage_efforts"] == {"verifier_judge": "high"}
+        assert call["fallback_harness"] == "pi"
+        assert call["fallback_model"] == "anvil/llm.primary"
+        assert call["fallback_effort"] == "low"
+        assert call["escalation_stage_model"] == "gpt-6.3-astra-max"
+        assert call["timeout_s"] == 540
+        assert call["max_workers"] == 1  # local-serialized
+        assert call["concurrency_preset"] == "local-serialized"
+        assert call["run_evidence_provenance"] is True
+        assert call["generate_verification_plan"] is True
+        assert call["strict_specialists"] is True
+        assert call["include_language_hints"] is False
+        assert call["sandbox_backend"] == "openshell"
+    finally:
+        store.close()
+
+    # 2. Operator disabled_harnesses blocks repo-requested harness cleanly.
+    store2 = QueueStore(tmp_path / "q2.db")
+    try:
+        seen_blocked: list[dict[str, Any]] = []
+        coord2 = ReviewCoordinator(
+            store2,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases2",
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+                disabled_harnesses=("codex",),
+            ),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_sha, head_ref=head_sha
+            ),
+            review_runner=lambda **kw: seen_blocked.append(kw) or {"ok": True, "status": "completed"},
+        )
+        coord2.enqueue_pr_event("org/repo", 2, head_sha, base_ref=base_sha)
+        outcome2 = coord2.run_once(now_ts=time.time() + 10.0)
+        assert outcome2 is not None and outcome2["status"] == "failed"
+        assert "disabled by operator config" in (outcome2["error"] or "")
+        assert seen_blocked == []
+    finally:
+        store2.close()
+
+    # 3. Mock-configured unsandboxed server FAILS CLOSED if repo [defaults] switches to non-mock harness.
+    store3 = QueueStore(tmp_path / "q3.db")
+    try:
+        seen_unsandboxed: list[dict[str, Any]] = []
+        coord3 = ReviewCoordinator(
+            store3,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases3",
+                sandbox_backend="local",
+                allow_unsandboxed_reviews=False,
+                harness_name="mock",
+            ),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_sha, head_ref=head_sha
+            ),
+            review_runner=lambda **kw: seen_unsandboxed.append(kw) or {"ok": True, "status": "completed"},
+        )
+        coord3.enqueue_pr_event("org/repo", 3, head_sha, base_ref=base_sha)
+        outcome3 = coord3.run_once(now_ts=time.time() + 10.0)
+        assert outcome3 is not None and outcome3["status"] == "failed"
+        assert "external_review_requires_openshell" in (outcome3["error"] or "")
+        assert coord3.stats().rejected_unsandboxed == 1
+        assert seen_unsandboxed == []
+    finally:
+        store3.close()
+
+    # 4. use_repo_defaults=False (--no-repo-config) keeps server baseline untouched.
+    store4 = QueueStore(tmp_path / "q4.db")
+    try:
+        seen_norepo: list[dict[str, Any]] = []
+        coord4 = ReviewCoordinator(
+            store4,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases4",
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+                effort="low",
+                use_repo_defaults=False,
+            ),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_sha, head_ref=head_sha
+            ),
+            review_runner=lambda **kw: seen_norepo.append(kw) or {"ok": True, "status": "completed"},
+        )
+        coord4.enqueue_pr_event("org/repo", 4, head_sha, base_ref=base_sha)
+        outcome4 = coord4.run_once(now_ts=time.time() + 10.0)
+        assert outcome4 is not None and outcome4["status"] == "completed"
+        assert seen_norepo[0]["harness_name"] == "pi"
+        assert seen_norepo[0]["model"] == "anvil/llm.primary"
+        assert seen_norepo[0]["effort"] == "low"
+        assert seen_norepo[0]["timeout_s"] == 300
+    finally:
+        store4.close()
+
+    # 5. Per-PR @anvil-review tier_override beats repo [defaults].tier.
+    (repo / ".anvil-review.toml").write_text(
+        '[defaults]\nharness = "codex"\nmodel = "gpt-6.3-astra"\ntier = "light"\n'
+        '[defaults.tiers.deep]\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".anvil-review.toml")
+    _git(repo, "commit", "-m", "base light default")
+    base_light = _git(repo, "rev-parse", "HEAD")
+
+    store5 = QueueStore(tmp_path / "q5.db")
+    try:
+        seen_override: list[dict[str, Any]] = []
+        coord5 = ReviewCoordinator(
+            store5,
+            CoordinatorConfig(
+                cases_dir=tmp_path / "cases5",
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+            ),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_light, head_ref=base_light
+            ),
+            review_runner=lambda **kw: seen_override.append(kw) or {"ok": True, "status": "completed"},
+        )
+        coord5.enqueue_pr_event(
+            "org/repo", 5, base_light, base_ref=base_light, tier_override="deep"
+        )
+        outcome5 = coord5.run_once(now_ts=time.time() + 10.0)
+        assert outcome5 is not None and outcome5["status"] == "completed"
+        assert seen_override[0]["tier"] == "deep"
+        assert seen_override[0]["effort"] == "high"
+    finally:
+        store5.close()
+
+    # 6. reply_finding fails closed if repo overrides adjudicator_harness without a model pin.
+    from anvil_review.case_store import load_or_create_case, save_case, save_round_record
+    from anvil_review.models import ReviewSummary, RoundRecord
+    from anvil_review.verify import Finding, VerificationReport, compute_finding_fingerprint
+
+    (repo / ".anvil-review.toml").write_text(
+        '[defaults]\nadjudicator_harness = "codex"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".anvil-review.toml")
+    _git(repo, "commit", "-m", "unpinned adjudicator override")
+    base_unpinned = _git(repo, "rev-parse", "HEAD")
+
+    store6 = QueueStore(tmp_path / "q6.db")
+    try:
+        cases6 = tmp_path / "cases6"
+        case_id, _ = store6.get_or_create_pr_case("org/repo", 6)
+        case_dir6 = cases6 / case_id
+        case_dir6.mkdir(parents=True, exist_ok=True)
+        finding = Finding(
+            finding_id="F1",
+            path="feature.py",
+            side="RIGHT",
+            line_start=1,
+            line_end=1,
+            severity="should_fix",
+            category="correctness",
+            title="Sample defect",
+            evidence="row_0 = 0",
+            why_it_matters="Example impact",
+            suggested_fix="Fix line 1",
+            verification_proof="Confirmed on line 1",
+        )
+        fp = compute_finding_fingerprint(finding)
+        finding.fingerprint = fp
+        case6 = load_or_create_case(case_dir6, repo="org/repo", base_ref=base_unpinned, case_id=case_id, pr_number=6)
+        round_rec = RoundRecord(
+            round_number=1,
+            created_at="2026-12-24T00:00:00Z",
+            base_sha=base_unpinned,
+            head_sha=base_unpinned,
+            prior_head_sha=None,
+            harness="pi",
+            summary=ReviewSummary(recommendation="Comment", should_fix=1),
+            verification_report=VerificationReport(
+                recommendation="Comment",
+                summary_markdown="ok",
+                verified_findings=[finding],
+            ).to_dict(),
+        )
+        save_round_record(case_dir6, round_rec)
+        case6.rounds.append(round_rec)
+        save_case(case_dir6, case6)
+
+        class _ParentPublisher(RecordingPublisher):
+            def get_pull_request_review_comment(
+                self, job: ReviewJob, *, comment_id: int
+            ) -> dict[str, Any] | None:
+                del job
+                return {
+                    "id": comment_id,
+                    "user": {"login": "anvil-review[bot]", "type": "Bot"},
+                    "body": f"<!-- anvil-review:finding={fp} -->",
+                }
+
+        reply_called: list[dict[str, Any]] = []
+        coord6 = ReviewCoordinator(
+            store6,
+            CoordinatorConfig(
+                cases_dir=cases6,
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+                allow_default_model=False,
+            ),
+            publisher=_ParentPublisher(),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_unpinned, head_ref=base_unpinned
+            ),
+            thread_reply_runner=lambda **kw: reply_called.append(kw) or {"ok": True},
+        )
+        store6.enqueue_job(
+            "org/repo",
+            6,
+            base_unpinned,
+            base_ref=base_unpinned,
+            action_reason="pull_request_review_comment.reply_finding",
+            payload={
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {
+                    "number": 6,
+                    "head": {"sha": base_unpinned},
+                    "base": {"ref": base_unpinned},
+                },
+                "comment": {
+                    "id": 9001,
+                    "in_reply_to_id": 9000,
+                    "path": "feature.py",
+                    "line": 1,
+                    "user": {"login": "dev", "type": "User"},
+                    "body": f"<!-- anvil-review:finding={fp} -->\n@anvil-review is this fixed?",
+                },
+            },
+            allow_concurrent=True,
+        )
+        outcome6 = coord6.run_once(now_ts=time.time() + 10.0)
+        assert outcome6 is not None and outcome6["status"] == "failed"
+        assert "Explicit model selection is required for thread_reply" in (outcome6["error"] or "")
+        assert reply_called == []
+    finally:
+        store6.close()
+
+    # 7. Repo adjudicator_harness override (keeping primary harness unchanged) must not leak
+    #    server-level thread_reply model/effort from the previous adjudicator harness.
+    (repo / ".anvil-review.toml").write_text(
+        '[defaults]\nadjudicator_harness = "codex"\nadjudicator_model = "gpt-6.3-astra"\n'
+        'adjudicator_effort = "medium"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".anvil-review.toml")
+    _git(repo, "commit", "-m", "switch adjudicator harness only")
+    base_adj_switch = _git(repo, "rev-parse", "HEAD")
+
+    store7 = QueueStore(tmp_path / "q7.db")
+    try:
+        cases7 = tmp_path / "cases7"
+        case_id7, _ = store7.get_or_create_pr_case("org/repo", 7)
+        case_dir7 = cases7 / case_id7
+        case_dir7.mkdir(parents=True, exist_ok=True)
+        case7 = load_or_create_case(
+            case_dir7, repo="org/repo", base_ref=base_adj_switch, case_id=case_id7, pr_number=7
+        )
+        round_rec7 = RoundRecord(
+            round_number=1,
+            created_at="2026-12-24T00:00:00Z",
+            base_sha=base_adj_switch,
+            head_sha=base_adj_switch,
+            prior_head_sha=None,
+            harness="pi",
+            summary=ReviewSummary(recommendation="Comment", should_fix=1),
+            verification_report=VerificationReport(
+                recommendation="Comment",
+                summary_markdown="ok",
+                verified_findings=[finding],
+            ).to_dict(),
+        )
+        save_round_record(case_dir7, round_rec7)
+        case7.rounds.append(round_rec7)
+        save_case(case_dir7, case7)
+
+        seen_reply7: list[dict[str, Any]] = []
+        coord7 = ReviewCoordinator(
+            store7,
+            CoordinatorConfig(
+                cases_dir=cases7,
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+                stage_harnesses={"verifier_judge": "agy"},
+                stage_models={
+                    "verifier_judge": "gemini-4-neon-high",
+                    "thread_reply": "gemini-4-neon-medium",
+                },
+                stage_efforts={
+                    "verifier_judge": "high",
+                    "thread_reply": "low",
+                },
+            ),
+            publisher=_ParentPublisher(),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_adj_switch, head_ref=base_adj_switch
+            ),
+            thread_reply_runner=lambda **kw: seen_reply7.append(dict(kw)) or {
+                "ok": True,
+                "verdict": "maintained",
+                "downgraded": False,
+                "reply_markdown": "Maintained.",
+            },
+        )
+        store7.enqueue_job(
+            "org/repo",
+            7,
+            base_adj_switch,
+            base_ref=base_adj_switch,
+            action_reason="pull_request_review_comment.reply_finding",
+            payload={
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {
+                    "number": 7,
+                    "head": {"sha": base_adj_switch},
+                    "base": {"ref": base_adj_switch},
+                },
+                "comment": {
+                    "id": 9002,
+                    "in_reply_to_id": 9000,
+                    "path": "feature.py",
+                    "line": 1,
+                    "user": {"login": "dev", "type": "User"},
+                    "body": "@anvil-review is this fixed?",
+                },
+            },
+            allow_concurrent=True,
+        )
+        outcome7 = coord7.run_once(now_ts=time.time() + 10.0)
+        assert outcome7 is not None and outcome7["status"] == "completed"
+        assert len(seen_reply7) == 1
+        assert seen_reply7[0]["harness_name"] == "codex"
+        assert seen_reply7[0]["model"] == "gpt-6.3-astra"
+        assert seen_reply7[0]["effort"] == "medium"
+    finally:
+        store7.close()
+
+
+
