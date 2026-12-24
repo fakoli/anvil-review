@@ -15,9 +15,10 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
    ```bash
    anvil-review harnesses --json
    ```
+   Model ids are account- and client-dependent, and similar-looking ids can be different releases, not aliases (`gpt-6-astra` is GPT-6 Astra; `gpt-6.3-astra` is GPT-6.3 Astra). If Codex rejects `gpt-6.3-astra` with `model_not_found` / `model_not_in_accessible_catalog`, do not silently downgrade to `gpt-6-astra`: verify `codex --version` and upgrade `codex-cli` to `>= 0.180.0` (or route through an approved provider that accepts the exact id). Pin the verified id explicitly and record the actual model used.
 2. Run a deterministic zero-LLM smoke check or real review (omit `--out` to use the persistent per-branch Case File directory, or pass `--out` outside `--repo`):
    ```bash
-   # Single-vendor run, or pair fast base reviewers with an independent frontier adjudicator:
+   # Cost-optimized multi-vendor stack (local Pi primary + Helium backup + Neon medium judge + Astra 6.3 backup):
    anvil-review run \
      --repo . \
      --base origin/main \
@@ -26,23 +27,35 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
      --model anvil/llm.primary \
      --effort low \
      --concurrency-preset local-serialized \
+     --no-tools \
+     --fallback-harness agy \
+     --fallback-model gemini-helium-medium \
+     --fallback-effort medium \
      --adjudicator-harness agy \
-     --adjudicator-model gemini-4-neon-high \
-     --adjudicator-effort high \
+     --adjudicator-model gemini-4-neon-medium \
+     --adjudicator-effort medium \
+     --adjudicator-fallback-harness codex \
+     --adjudicator-fallback-model gpt-6.3-astra \
+     --adjudicator-fallback-effort medium \
+     --max-cost-usd 0.50 \
      --json
    ```
-   When `~/.config/anvil-review/config.toml` sets `[defaults]` (including `harness`, `model`, `effort`, `concurrency_preset`, `adjudicator_*`, `fallback_*`, and `disabled_harnesses`), you can run `anvil-review run --repo . --base origin/main --head HEAD --json` directly (pass `--no-user-config` to ignore user defaults, or swap `--harness` / `--adjudicator-harness` to any enabled harness — e.g. `--adjudicator-harness codex --adjudicator-model gpt-6.3-astra`).
+   When `~/.config/anvil-review/config.toml` and/or `base_sha:.anvil-review.toml` set `[defaults]` (`harness`, `model`, `effort`, `concurrency_preset`, `no_tools`, `fallback_*`, `adjudicator_*`, `adjudicator_fallback_*`, `max_cost_usd`, and operator-only `sandbox_backend` / `disabled_harnesses`), you can run `anvil-review run --repo . --base origin/main --head HEAD --json` directly without repeating flags (use `--no-user-config` or `--no-repo-config` only when explicitly needed). Recommended cost-optimized stack (`v0.2.5-beta.1+`): primary reviewer `pi` (`anvil/llm.primary`, `effort = "low"`, `no_tools = true`, `local-serialized`), reviewer fallback `agy` (`gemini-helium-medium`), adjudicator `agy` (`gemini-4-neon-medium`), adjudicator fallback `codex` (`gpt-6.3-astra`, `medium`), and cost cap `max_cost_usd = 0.50` (`1.00` on `deep`). After editing `config.toml`, verify it parses cleanly with `load_user_review_defaults()` and `anvil-review harnesses --json` (on Windows PowerShell, always write `config.toml` as UTF-8 **without BOM** via `[System.Text.UTF8Encoding]::new($false)` so `tomllib` does not fail).
    **Always reuse the same `--out` directory (or omit `--out`) across follow-up rounds of a PR** so Round 2+ delta review and the Convergence Guard engage; do not delete or wipe `--out` between rounds unless `--fresh` is intentionally requested.
 3. Useful flags:
    - `--tier auto|skip|light|standard|deep`: control specialist breadth.
    - `--adjudicator-harness <harness>` / `--adjudicator-model <model>` / `--adjudicator-effort <effort>`: route Stage 3 `verifier_judge` to an independent frontier adjudicator.
-   - `--fallback-harness <harness>` / `--fallback-model <model>` / `--fallback-effort <effort>`: fail over primary-harness stages when the default harness fails or is unavailable (for example `codex` / `gpt-6.3-astra` / `medium`).
+   - `--fallback-harness <harness>` / `--fallback-model <model>` / `--fallback-effort <effort>`: fail over primary reviewer stages when the default harness fails (for example `agy` / `gemini-helium-medium` / `medium`).
+   - `--adjudicator-fallback-harness <harness>` / `--adjudicator-fallback-model <model>` / `--adjudicator-fallback-effort <effort>`: dedicated backup when Stage 3 `verifier_judge` fails (for example `codex` / `gpt-6.3-astra` / `medium`).
+   - `--no-tools`: single-shot Pi mode (disables Pi interactive tools and appends a no-tools prompt guard to prevent raw XML/DSML tool markup).
+   - `--max-cost-usd <usd>`: per-round USD budget cap (repo `.anvil-review.toml` can only tighten an operator ceiling, never raise it).
+   - `--no-repo-config`: ignore `[defaults]` from `base_sha:.anvil-review.toml` (required on single-harness OpenShell `anvil-review serve` daemons whose container only ships `pi`, so repo defaults referencing `agy`/`codex` cannot break inside the sandbox).
    - `--fresh`: reset an existing Case File directory and restart at Round 1.
    - `--evidence-provenance`: add isolated PR-description claim-vs-diff checking (never waives code defects).
    - `--escalation-stage-model <model>`: escalate Stage 3 `verifier_judge` on medium/high-risk diffs.
    - `--verification-plan`: synthesize a post-`Approve` live verification checklist.
    - `--sandbox-backend openshell`: required when reviewing untrusted code/PRs.
-4. Profile stage timings/tokens or validate Case Files offline:
+4. Profile stage timings/tokens/cost or validate Case Files offline:
    ```bash
    anvil-review profile --case-dir ../anvil-review-case
    anvil-review validate --case-dir ../anvil-review-case --json
@@ -94,6 +107,16 @@ Pending stages in the same group (such as parallel Stage 2 specialists) may run 
 3. Write the subagent's **exact verbatim final output** to `answer_abs_path` (`answers/<stage>.md`). Never paraphrase or strip JSON/Markdown fences.
 4. Write `answer_meta_abs_path` (`answers/<stage>.json`) containing exact `prompt_sha256`, `model` matching `required_model` (plus `"effort"` whenever `effort` is non-null).
 5. Re-run the **exact same** `anvil-review run ...` command unchanged to advance until exit `0`.
+
+## Reading a Run Outcome
+
+Before acting on a review, check both the process exit code and the rendered Case File `Status`/`Verdict`. A run can exit `1` with `Status: failed` and `Verdict: Error` because a stage returned empty output (for example Stage 3 `verifier_judge`) or exceeded `--max-cost-usd`, while its counts still report 0 blockers / 0 should-fix. That is no verdict: rerun the review for the final head rather than landing or citing the partial output. Only exit `0` with completion status and a real `Approve` or `Changes Requested` verdict gates landing.
+
+## Head Fidelity
+
+A review verdict is bound to the exact head commit it examined. When findings are fixed, commit the fixes, re-run the task verification, then run `anvil-review` again against the new head (or steer hand-run reviewer subagents to the new SHA). Do not reuse a verdict from a superseded commit as approval, and if a run was cancelled mid-stage on an old head, discard it and review the final head.
+
+Set `--base` to the reviewed worktree branch's merge-base with the current mainline (`B=$(git merge-base main HEAD)`), not a fixed older commit. A stale base includes already-landed changes from other branches and floods the review with out-of-scope findings; compute the merge-base fresh before every round and confirm the clean worktree HEAD.
 
 ## Prohibitions
 
