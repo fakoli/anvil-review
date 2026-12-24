@@ -494,7 +494,7 @@ def _resolve_stage_harness(
     overrides: dict[str, str],
     instances: dict[str, ReviewHarness],
     *,
-    no_tools: bool = False,
+    no_tools: bool,
 ) -> ReviewHarness:
     name = overrides.get(stage, default_harness)
     if name not in instances:
@@ -2970,7 +2970,9 @@ def run_review_pipeline(
                 if isinstance(active_executor, OpenShellExecutor):
                     uses_active_executor = any(
                         _should_pass_sandbox_executor(
-                            _resolve_stage_harness(st, norm_harness, overrides, instances),
+                            _resolve_stage_harness(
+                                st, norm_harness, overrides, instances, no_tools=no_tools
+                            ),
                             explicit_executor_given=explicit_exec,
                             sandbox_backend=effective_sandbox_backend,
                         )
@@ -3011,7 +3013,9 @@ def run_review_pipeline(
                 elif isinstance(active_executor, LocalExecutor) and host_session is None:
                     uses_active_executor = any(
                         _should_pass_sandbox_executor(
-                            _resolve_stage_harness(st, norm_harness, overrides, instances),
+                            _resolve_stage_harness(
+                                st, norm_harness, overrides, instances, no_tools=no_tools
+                            ),
                             explicit_executor_given=explicit_exec,
                             sandbox_backend=effective_sandbox_backend,
                         )
@@ -3578,7 +3582,7 @@ def run_review_pipeline(
                     diff_summary["risk_reasons"] = risk_reasons
 
                     judge_harness_obj = _resolve_stage_harness(
-                        "verifier_judge", norm_harness, overrides, instances
+                        "verifier_judge", norm_harness, overrides, instances, no_tools=no_tools
                     )
                     has_explicit_judge_model = bool(
                         clean_stage_models and "verifier_judge" in clean_stage_models
