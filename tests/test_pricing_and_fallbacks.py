@@ -517,6 +517,41 @@ def test_pipeline_cost_cap_aborts_before_judge_and_skips_verification_plan(
     assert res_vp["cost_summary"]["cap_exceeded"] is True
     assert "verification_plan" in res_vp["cost_summary"]["cap_skipped_stages"]
 
+    # Cap exceeded on a failed primary attempt before fallback retry -> cost MUST NOT double-count.
+    out_fb_cap = tmp_path / "case-cap-before-fb"
+    expensive_fail = _FakeHarness("agy", fail=True, cost_usd=0.35)
+    fallback_sentinel = _FakeHarness("codex", cost_usd=0.10)
+    res_fb_cap = run_review_pipeline(
+        repo=str(repo),
+        base_ref=base_sha,
+        head_ref=head_sha,
+        out_dir=str(out_fb_cap),
+        harness_name="agy",
+        model="gemini-helium-medium",
+        fallback_harness="codex",
+        fallback_model="gpt-6.3-astra",
+        tier="light",
+        max_workers=1,
+        max_cost_usd=0.25,
+        harness_instances={"agy": expensive_fail, "codex": fallback_sentinel},
+    )
+    assert res_fb_cap["ok"] is False
+    assert fallback_sentinel.calls == []
+    assert res_fb_cap["cost_summary"]["cap_exceeded"] is True
+    assert res_fb_cap["cost_summary"]["extra_attempt_cost_usd"] == 0.0
+    assert res_fb_cap["cost_usd"] == pytest.approx(0.35, abs=1e-6)
+
+
+def test_pi_no_tools_stdin_payload_includes_no_tools_guard() -> None:
+    pi_nt = PiHarness(no_tools=True)
+    payload_nt = pi_nt._stdin_payload("diff body", "role prompt")
+    assert "interactive tools are disabled" in payload_nt
+    assert "DSML" in payload_nt
+
+    pi_default = PiHarness(no_tools=False)
+    payload_default = pi_default._stdin_payload("diff body", "role prompt")
+    assert "interactive tools are disabled" not in payload_default
+
 
 def test_coordinator_and_cli_wire_adjudicator_fallback_and_cost_cap(
     tmp_path: Path,

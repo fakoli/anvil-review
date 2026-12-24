@@ -163,8 +163,6 @@ def format_cost_usd(cost_usd: float | None) -> str:
         return "n/a"
     if cost_usd == 0.0:
         return "$0.00"
-    if cost_usd < 0.01:
-        return f"${cost_usd:.4f}"
     return f"${cost_usd:.4f}"
 
 

@@ -1185,9 +1185,11 @@ def run_stage_group(
             if stage_name not in fallback_state["stages"]:
                 fallback_state["stages"].append(stage_name)
 
-    def _record_cost(art: StageArtifact, *, discarded_primary: bool = False) -> None:
+    def _record_cost(
+        art: StageArtifact, *, discarded_primary: bool = False
+    ) -> tuple[float, str] | None:
         if cost_state is None:
-            return
+            return None
         tel = art.telemetry
         c_usd = tel.cost_usd if tel is not None else None
         c_src = tel.cost_source if tel is not None else None
@@ -1201,13 +1203,14 @@ def run_stage_group(
                 tel.cost_usd = c_usd
                 tel.cost_source = c_src
         if c_usd is None or not math.isfinite(c_usd) or c_usd < 0.0:
-            return
+            return None
+        rounded = round(float(c_usd), 6)
+        src_label = c_src or "estimated"
         with cost_state["lock"]:
-            cost_state["spent_usd"] = round(float(cost_state["spent_usd"]) + float(c_usd), 6)
+            cost_state["spent_usd"] = round(float(cost_state["spent_usd"]) + rounded, 6)
             if discarded_primary:
-                cost_state["extra_attempts"].append(
-                    (art.stage, round(float(c_usd), 6), c_src or "estimated")
-                )
+                cost_state["extra_attempts"].append((art.stage, rounded, src_label))
+        return rounded, src_label
 
     def _cost_cap_status() -> tuple[bool, float, float | None]:
         if cost_state is None:
@@ -1294,7 +1297,7 @@ def run_stage_group(
             and not _is_cancelled(cancel_event)
             and (err is not None or art.exit_code != 0 or not raw.strip())
         ):
-            _record_cost(art, discarded_primary=True)
+            primary_recorded = _record_cost(art, discarded_primary=False)
             cap_hit_after, spent_after, max_cap_after = _cost_cap_status()
             if cap_hit_after and max_cap_after is not None:
                 assert cost_state is not None
@@ -1305,6 +1308,11 @@ def run_stage_group(
                     f"{format_cost_usd(spent_after)} > {format_cost_usd(max_cap_after)} limit."
                 )
                 return st_name, art, raw, body, cap_note, cap_note
+            if primary_recorded is not None and cost_state is not None:
+                with cost_state["lock"]:
+                    cost_state["extra_attempts"].append(
+                        (art.stage, primary_recorded[0], primary_recorded[1])
+                    )
             primary_reason = _stage_failure_reason(
                 f"{stage_label_prefix} {spec.stage!r}", art, err
             )

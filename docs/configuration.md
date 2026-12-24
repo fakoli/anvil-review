@@ -86,16 +86,6 @@ verification_plan = false
 strict_specialists = false
 include_language_hints = true
 no_tools = true
-fallback_harness = "agy"
-fallback_model = "gemini-helium-medium"
-fallback_effort = "medium"
-adjudicator_harness = "agy"
-adjudicator_model = "gemini-4-neon-medium"
-adjudicator_effort = "medium"
-adjudicator_fallback_harness = "codex"
-adjudicator_fallback_model = "gpt-6.3-astra"
-adjudicator_fallback_effort = "medium"
-max_cost_usd = 0.50
 timeout = 420
 tier = "auto"
 

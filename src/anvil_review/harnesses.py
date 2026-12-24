@@ -1488,6 +1488,13 @@ def _extract_pi_message_text(msg: Mapping[str, Any]) -> str:
     return "\n".join(parts).strip()
 
 
+_PI_NO_TOOLS_GUARD = (
+    "Single-shot no-tools mode: interactive tools are disabled in this run. "
+    "Do NOT invoke tools or emit XML/DSML tool-call markup; produce your final "
+    "answer directly from the supplied diff, context pack, and stage inputs."
+)
+
+
 class PiHarness(ReviewHarness):
     """Direct Pi CLI adapter restricted to read-only built-in tools with untrusted repo isolation."""
 
@@ -1543,7 +1550,14 @@ class PiHarness(ReviewHarness):
         *,
         json_schema: dict[str, Any] | str | None = None,
     ) -> str:
-        combined = _format_role_and_prompt(prompt, system_prompt)
+        effective_system = system_prompt
+        if self.no_tools:
+            effective_system = (
+                f"{system_prompt}\n\n{_PI_NO_TOOLS_GUARD}"
+                if system_prompt.strip()
+                else _PI_NO_TOOLS_GUARD
+            )
+        combined = _format_role_and_prompt(prompt, effective_system)
         schema_str = _normalize_json_schema(json_schema)
         return _append_schema_instructions(combined, schema_str)
 
