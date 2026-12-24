@@ -2802,6 +2802,7 @@ def test_coordinator_applies_repo_base_sha_defaults_and_enforces_operator_guardr
         "verification_plan = true\n"
         "strict_specialists = true\n"
         "include_language_hints = false\n"
+        "no_tools = true\n"
         'sandbox_backend = "local"\n'
         "timeout = 420\n"
         "\n"
@@ -2875,6 +2876,7 @@ def test_coordinator_applies_repo_base_sha_defaults_and_enforces_operator_guardr
         assert call["generate_verification_plan"] is True
         assert call["strict_specialists"] is True
         assert call["include_language_hints"] is False
+        assert call["no_tools"] is True
         assert call["sandbox_backend"] == "openshell"
     finally:
         store.close()

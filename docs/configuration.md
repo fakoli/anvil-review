@@ -81,6 +81,7 @@ evidence_provenance = false
 verification_plan = false
 strict_specialists = false
 include_language_hints = true
+no_tools = false
 timeout = 300
 tier = "auto"
 
@@ -109,7 +110,7 @@ Invalid values never abort a review: the loader records a `policy_config_invalid
 | `charter_gate.tiers` | `list[str]` | `["light", "standard", "deep"]` | Subset of `{"light", "standard", "deep"}` on which `charter_gate` runs when enabled. |
 | `charter_gate.max_subsystems` | `int \| null` | `None` | Optional positive integer threshold surfaced to Stage 0.5 when assessing surface spread across subsystems. |
 | `labels` | `table[str, list[str]]` | `{}` | Optional `[labels]` map of PR label name (`<= 50` chars, no control chars) to non-empty path-glob lists matched against `active_files` (`classify_labels`). |
-| `defaults` | `table` | `{}` | Optional repository-level execution defaults (`harness`, `model`, `effort`, `concurrency_preset`, `adjudicator_harness`, `adjudicator_model`, `adjudicator_effort`, `fallback_harness`, `fallback_model`, `fallback_effort`, `escalation_stage_model`, `evidence_provenance`, `verification_plan`, `strict_specialists`, `include_language_hints`, `timeout`, `tier`) plus `[defaults.tiers.{light,standard,deep}]`. Operator-only keys (`sandbox_backend`, `disabled_harnesses`) and `host` harnesses are rejected with warnings (`policy_config_operator_only_field` / `policy_config_invalid_field`). |
+| `defaults` | `table` | `{}` | Optional repository-level execution defaults (`harness`, `model`, `effort`, `concurrency_preset`, `adjudicator_harness`, `adjudicator_model`, `adjudicator_effort`, `fallback_harness`, `fallback_model`, `fallback_effort`, `escalation_stage_model`, `evidence_provenance`, `verification_plan`, `strict_specialists`, `include_language_hints`, `no_tools`, `timeout`, `tier`) plus `[defaults.tiers.{light,standard,deep}]`. Operator-only keys (`sandbox_backend`, `disabled_harnesses`) and `host` harnesses are rejected with warnings (`policy_config_operator_only_field` / `policy_config_invalid_field`). |
 
 Threshold invariant: `light_max_lines <= deep_min_lines` and `light_max_files <= deep_min_files`; violations fall back to defaults with a `policy_config_invalid_field` warning.
 
@@ -167,6 +168,7 @@ evidence_provenance = false
 verification_plan = false
 strict_specialists = false
 include_language_hints = true
+no_tools = false
 disabled_harnesses = ["claude"]
 timeout = 300
 tier = "auto"

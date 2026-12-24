@@ -39,6 +39,7 @@ _DEFAULT_SCALAR_KEYS: frozenset[str] = frozenset(
         "verification_plan",
         "strict_specialists",
         "include_language_hints",
+        "no_tools",
         "timeout",
         "tier",
         "sandbox_backend",
@@ -103,6 +104,7 @@ class UserReviewDefaults:
     verification_plan: bool | None = None
     strict_specialists: bool | None = None
     include_language_hints: bool | None = None
+    no_tools: bool | None = None
     timeout: int | None = None
     tier: str | None = None
     sandbox_backend: str | None = None
@@ -174,6 +176,7 @@ def _validate_single_default_field(
         "verification_plan",
         "strict_specialists",
         "include_language_hints",
+        "no_tools",
     }:
         return _clean_bool(raw_value, field_name=field_name)
     if key == "timeout":
@@ -328,6 +331,7 @@ def parse_repo_review_defaults(
         verification_plan=base_parsed.get("verification_plan"),
         strict_specialists=base_parsed.get("strict_specialists"),
         include_language_hints=base_parsed.get("include_language_hints"),
+        no_tools=base_parsed.get("no_tools"),
         timeout=base_parsed.get("timeout"),
         tier=base_parsed.get("tier"),
         tier_overrides=tier_overrides,
@@ -417,6 +421,7 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
         verification_plan=base_parsed.get("verification_plan"),
         strict_specialists=base_parsed.get("strict_specialists"),
         include_language_hints=base_parsed.get("include_language_hints"),
+        no_tools=base_parsed.get("no_tools"),
         timeout=base_parsed.get("timeout"),
         tier=base_parsed.get("tier"),
         sandbox_backend=base_parsed.get("sandbox_backend"),

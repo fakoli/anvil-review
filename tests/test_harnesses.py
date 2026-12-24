@@ -1188,3 +1188,24 @@ def test_harness_telemetry_extraction_claude_codex_agy_pi(tmp_path: Path) -> Non
     assert a_outer.telemetry.turn_count == 2
     assert a_outer.telemetry.input_tokens == 300
     assert a_outer.telemetry.cached_input_tokens == 120
+
+
+def test_pi_harness_no_tools_flag_and_get_harness(tmp_path: Path) -> None:
+    from anvil_review.harnesses import get_harness
+
+    default_pi = get_harness("pi")
+    cmd_default = default_pi.build_command(
+        prompt="p", system_prompt="s", cwd=tmp_path, model="anvil/llm.primary", effort="low"
+    )
+    assert "--tools" in cmd_default
+    assert "read,grep,ls" in cmd_default
+    assert "--no-tools" not in cmd_default
+
+    notools_pi = get_harness("pi", no_tools=True)
+    cmd_notools = notools_pi.build_command(
+        prompt="p", system_prompt="s", cwd=tmp_path, model="anvil/llm.primary", effort="low"
+    )
+    assert "--no-tools" in cmd_notools
+    assert "--tools" not in cmd_notools
+    assert "read,grep,ls" not in cmd_notools
+

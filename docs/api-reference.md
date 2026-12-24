@@ -70,6 +70,7 @@ summary: dict[str, object] = run_review_pipeline(
     max_workers: int = 4,
     concurrency_preset: str = "auto",
     sandbox_backend: str = "local",
+    no_tools: bool = False,
     host_dir: str | Path | None = None,
     trust: str = "trusted",
 )

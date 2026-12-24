@@ -5392,3 +5392,65 @@ def test_pipeline_primary_harness_fallback_sticky_and_preserves_adjudicator(
             fallback_model="gpt-6.3-astra",
             tier="light",
         )
+
+
+def test_pipeline_no_tools_reaches_pi_harness_across_local_executor_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test: LocalExecutor pre-resolution must not cache PiHarness(no_tools=False)."""
+    from anvil_review.sandbox import LocalExecutor, SandboxConfig, SandboxReceipt
+
+    repo, base_sha = _init_sample_repo(tmp_path)
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "add func")
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_execute(
+        self: LocalExecutor,
+        cmd: list[str],
+        *,
+        cwd: Path,
+        stdin_text: str | None = None,
+        timeout_s: int = 300,
+        env: Any = None,
+        head_sha: str | None = None,
+        cancel_token: Any = None,
+    ) -> SandboxReceipt:
+        del self, cwd, timeout_s, env, head_sha, cancel_token
+        seen_cmds.append(list(cmd))
+        is_judge = stdin_text is not None and "Verification Judge" in stdin_text
+        out = _make_judge_payload(recommendation="Approve") if is_judge else "No issues."
+        return SandboxReceipt(
+            backend="local",
+            sandbox_name=None,
+            exit_code=0,
+            stdout=out,
+            stderr="",
+            duration_s=0.01,
+            custody_verified=True,
+            teardown_status="completed",
+        )
+
+    monkeypatch.setattr(LocalExecutor, "execute", _fake_execute)
+
+    res = run_review_pipeline(
+        repo=repo,
+        base_ref=base_sha,
+        head_ref="HEAD",
+        out_dir=tmp_path / "case-pi-notools",
+        harness_name="pi",
+        model="anvil/llm.primary",
+        effort="low",
+        tier="light",
+        no_tools=True,
+        sandbox_config=SandboxConfig(backend="local"),
+    )
+    assert res["ok"] is True
+    assert len(seen_cmds) >= 3
+    for cmd in seen_cmds:
+        assert cmd[0] == "pi"
+        assert "--no-tools" in cmd
+        assert "--tools" not in cmd
+

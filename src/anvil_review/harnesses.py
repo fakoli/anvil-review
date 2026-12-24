@@ -1422,6 +1422,15 @@ class PiHarness(ReviewHarness):
     binary = "pi"
     confinement_mode = "tools-allowlist"
 
+    def __init__(
+        self,
+        *,
+        executor: CommandExecutor | None = None,
+        no_tools: bool = False,
+    ) -> None:
+        super().__init__(executor=executor)
+        self.no_tools = bool(no_tools)
+
     def build_command(
         self,
         *,
@@ -1434,14 +1443,14 @@ class PiHarness(ReviewHarness):
         json_schema: dict[str, Any] | str | None = None,
     ) -> list[str]:
         del cwd, output_file
+        tool_flags = ["--no-tools"] if self.no_tools else ["--tools", "read,grep,ls"]
         cmd = [
             self.binary,
             "-p",
             "--no-session",
             "--mode",
             "json",
-            "--tools",
-            "read,grep,ls",
+            *tool_flags,
             "--no-extensions",
             "--no-skills",
             "--no-context-files",
@@ -1750,12 +1759,14 @@ _REGISTRY: dict[str, type[ReviewHarness]] = {
 }
 
 
-def get_harness(name: str) -> ReviewHarness:
+def get_harness(name: str, *, no_tools: bool = False) -> ReviewHarness:
     """Instantiate a harness adapter by name."""
     cls = _REGISTRY.get(name)
     if cls is None:
         valid = ", ".join(sorted(_REGISTRY))
         raise HarnessError(f"Unknown harness {name!r}; expected one of: {valid}")
+    if cls is PiHarness:
+        return PiHarness(no_tools=no_tools)
     return cls()
 
 
