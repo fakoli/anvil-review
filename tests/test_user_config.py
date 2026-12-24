@@ -496,6 +496,7 @@ def test_cli_run_repo_defaults_precedence_base_sha_and_disabled_harness(
         "verification_plan = true\n"
         "strict_specialists = true\n"
         "include_language_hints = false\n"
+        "no_tools = true\n"
         'sandbox_backend = "local"\n'
         "timeout = 360\n"
         "\n"
@@ -552,6 +553,7 @@ def test_cli_run_repo_defaults_precedence_base_sha_and_disabled_harness(
     assert args.verification_plan is True
     assert args.strict_specialists is True
     assert args.no_language_hints is True
+    assert args.no_tools is True
     assert args.sandbox_backend == "openshell"
 
     # 2. Explicit CLI flags override repo defaults.

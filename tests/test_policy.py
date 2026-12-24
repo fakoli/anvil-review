@@ -974,6 +974,7 @@ def test_repo_defaults_parsing_base_sha_only_and_operator_only_guard(tmp_path: P
                 "verification_plan = true\n"
                 "strict_specialists = true\n"
                 "include_language_hints = false\n"
+                "no_tools = true\n"
                 "timeout = 420\n"
                 'tier = "standard"\n'
                 'sandbox_backend = "local"\n'
@@ -1025,6 +1026,7 @@ def test_repo_defaults_parsing_base_sha_only_and_operator_only_guard(tmp_path: P
     assert d.verification_plan is True
     assert d.strict_specialists is True
     assert d.include_language_hints is False
+    assert d.no_tools is True
     assert d.timeout == 420
     assert d.tier == "standard"
     # Operator-only keys must never populate from .anvil-review.toml.

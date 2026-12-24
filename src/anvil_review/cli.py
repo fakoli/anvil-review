@@ -650,6 +650,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable language-specific review hint overlays",
     )
     p_run.add_argument(
+        "--no-tools",
+        action="store_true",
+        default=False,
+        help="Disable interactive harness tools for Pi (single-shot review from diff and Stage 0 Context Pack)",
+    )
+    p_run.add_argument(
         "--strict-specialists",
         action="store_true",
         help="Fail the review round if any Stage 2 specialist fails",
@@ -869,6 +875,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-repo-activity",
         action="store_true",
         help="Disable bounded Stage 0 repo activity / overlap surfacing in explorer prompts",
+    )
+    p_srv.add_argument(
+        "--no-tools",
+        action="store_true",
+        default=False,
+        help="Disable interactive harness tools for Pi (single-shot review from diff and Stage 0 Context Pack)",
     )
     p_srv.add_argument(
         "--check-config",
@@ -1202,6 +1214,7 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         include_repo_activity=not args.no_repo_activity,
         bot_mention=app_config.bot_mention,
         escalation_stage_model=getattr(args, "escalation_stage_model", None),
+        no_tools=bool(getattr(args, "no_tools", False)),
         disabled_harnesses=disabled_harnesses,
         use_repo_defaults=not (
             bool(getattr(args, "no_repo_config", False)) or resolve_no_repo_config()
@@ -1282,6 +1295,7 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "stage_efforts": runtime.coordinator_config.stage_efforts or {},
         "allow_default_model": runtime.coordinator_config.allow_default_model,
         "escalation_stage_model": runtime.coordinator_config.escalation_stage_model,
+        "no_tools": runtime.coordinator_config.no_tools,
         "use_repo_defaults": runtime.coordinator_config.use_repo_defaults,
         "github_configured": runtime.github_configured,
         "app_id": runtime.app_config.app_id or None,
@@ -1686,6 +1700,8 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         args.strict_specialists = True
     if not getattr(args, "no_language_hints", False) and eff.get("include_language_hints") is False:
         args.no_language_hints = True
+    if not getattr(args, "no_tools", False) and eff.get("no_tools") is True:
+        args.no_tools = True
 
     cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
     has_cli_host_stage = any(
@@ -1959,6 +1975,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             trust=args.trust,
             escalation_stage_model=getattr(args, "escalation_stage_model", None),
             generate_verification_plan=bool(getattr(args, "verification_plan", False)),
+            no_tools=bool(getattr(args, "no_tools", False)),
         )
     finally:
         try:

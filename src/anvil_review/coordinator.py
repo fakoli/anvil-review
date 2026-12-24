@@ -277,6 +277,7 @@ class CoordinatorConfig:
     bot_mention: str = "@anvil-review"
     escalation_stage_model: str | None = None
     generate_verification_plan: bool = False
+    no_tools: bool = False
     case_remote: str | None = None
     disabled_harnesses: tuple[str, ...] = ()
     use_repo_defaults: bool = True
@@ -1152,11 +1153,12 @@ def run_thread_reply_check(
     executor: SandboxExecutor | None = None,
     cancel_event: Any = None,
     harness_instance: ReviewHarness | None = None,
+    no_tools: bool = False,
 ) -> dict[str, Any]:
     """Run cold single-query verification for a PR review-comment reply at ``head_sha``."""
     reject_host_harness(harness_name)
     repo_path = Path(repo).resolve()
-    harness = harness_instance or get_harness(harness_name)
+    harness = harness_instance or get_harness(harness_name, no_tools=no_tools)
     reject_host_harness(getattr(harness, "name", None))
 
     effective_cfg = sandbox_config or SandboxConfig(backend=sandbox_backend)
@@ -1824,6 +1826,7 @@ class ReviewCoordinator:
             verification_plan=self.config.generate_verification_plan,
             strict_specialists=self.config.strict_specialists,
             include_language_hints=self.config.include_language_hints,
+            no_tools=self.config.no_tools,
             timeout=self.config.timeout_s,
             tier=self.config.tier,
         )
@@ -1860,6 +1863,7 @@ class ReviewCoordinator:
         eff_verification_plan = self.config.generate_verification_plan
         eff_strict_specialists = self.config.strict_specialists
         eff_include_language_hints = self.config.include_language_hints
+        eff_no_tools = self.config.no_tools
 
         if self.config.use_repo_defaults:
             repo_policy = None
@@ -1913,6 +1917,7 @@ class ReviewCoordinator:
                 eff_include_language_hints = bool(
                     merged.get("include_language_hints", self.config.include_language_hints)
                 )
+                eff_no_tools = bool(merged.get("no_tools", self.config.no_tools))
 
                 base_sh = self.config.stage_harnesses or {}
                 sh = dict(base_sh)
@@ -2043,6 +2048,7 @@ class ReviewCoordinator:
             "generate_verification_plan": eff_verification_plan,
             "strict_specialists": eff_strict_specialists,
             "include_language_hints": eff_include_language_hints,
+            "no_tools": eff_no_tools,
             "requires_openshell_reject": requires_openshell_reject,
         }
 
@@ -2223,6 +2229,7 @@ class ReviewCoordinator:
                 executor=sandbox_executor,
                 cancel_event=run.cancel_event,
                 harness_instance=harness_instance,
+                no_tools=job_cfg["no_tools"],
             )
             result = dict(raw_result)
         except Exception as exc:
@@ -2471,6 +2478,7 @@ class ReviewCoordinator:
                     pr_body=pr_body,
                     run_evidence_provenance=job_cfg["run_evidence_provenance"],
                     strict_specialists=job_cfg["strict_specialists"],
+                    no_tools=job_cfg["no_tools"],
                     include_repo_activity=self.config.include_repo_activity,
                     repo_index=self.repo_index,
                     repo_full_name=job.repo_full_name,

@@ -493,10 +493,12 @@ def _resolve_stage_harness(
     default_harness: str,
     overrides: dict[str, str],
     instances: dict[str, ReviewHarness],
+    *,
+    no_tools: bool = False,
 ) -> ReviewHarness:
     name = overrides.get(stage, default_harness)
     if name not in instances:
-        instances[name] = get_harness(name)
+        instances[name] = get_harness(name, no_tools=no_tools)
     return instances[name]
 
 
@@ -2332,6 +2334,7 @@ def run_review_pipeline(
     fallback_harness: str | None = None,
     fallback_model: str | None = None,
     fallback_effort: str | None = None,
+    no_tools: bool = False,
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
     normalized_tier = tier.strip().lower()
@@ -2690,7 +2693,7 @@ def run_review_pipeline(
                     f"pass fallback_model, harness_models[{norm_fallback_harness!r}], or allow_default_model=True."
                 )
             fallback_harness_inst = instances.get(norm_fallback_harness) or get_harness(
-                norm_fallback_harness
+                norm_fallback_harness, no_tools=no_tools
             )
         effective_max_workers, _, concurrency_warning = resolve_concurrency_settings(
             max_workers=max_workers,
@@ -2832,7 +2835,9 @@ def run_review_pipeline(
             clean_pr_fast_path: bool = False,
             model_override: str | None = None,
         ) -> StageSpec:
-            h = _resolve_stage_harness(stage, norm_harness, overrides, instances)
+            h = _resolve_stage_harness(
+                stage, norm_harness, overrides, instances, no_tools=no_tools
+            )
             used_harnesses[stage] = h.name
             prompt_kwargs: dict[str, Any] = {
                 "round_number": round_number,
