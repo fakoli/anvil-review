@@ -1764,10 +1764,6 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         args.max_cost_usd = eff["max_cost_usd"]
 
     cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
-    has_cli_host_stage = any(
-        v.strip().lower() == "host" for v in cli_stage_harnesses.values()
-    ) or str(getattr(args, "adjudicator_harness", "") or "").strip().lower() == "host"
-
     cli_hm = _parse_kv_overrides(
         getattr(args, "harness_model", ()),
         flag_name="--harness-model",
@@ -1781,6 +1777,26 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         args.harness = cfg_harness
     expected_cfg_harness = cfg_harness or "claude"
     harness_matches_cfg = args.harness == expected_cfg_harness
+
+    adj_harness_explicit = bool(
+        getattr(args, "_adjudicator_harness_explicit", False)
+        or "verifier_judge" in cli_stage_harnesses
+    )
+    cfg_adj_harness = eff.get("adjudicator_harness")
+    if not adj_harness_explicit and cfg_adj_harness:
+        args.adjudicator_harness = cfg_adj_harness
+    expected_cfg_adj_harness = cfg_adj_harness or expected_cfg_harness
+    actual_adj_harness = (
+        cli_stage_harnesses.get("verifier_judge")
+        or args.adjudicator_harness
+        or args.harness
+    )
+    has_host_stage = (
+        str(getattr(args, "harness", "") or "").strip().lower() == "host"
+        or any(v.strip().lower() == "host" for v in cli_stage_harnesses.values())
+        or str(actual_adj_harness or "").strip().lower() == "host"
+    )
+
     if harness_matches_cfg:
         if (
             not getattr(args, "_model_explicit", False)
@@ -1795,7 +1811,7 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             and "escalation_stage_model" in eff
         ):
             args.escalation_stage_model = eff["escalation_stage_model"]
-        if not has_cli_host_stage:
+        if not has_host_stage:
             if (
                 not getattr(args, "_fallback_harness_explicit", False)
                 and "fallback_harness" in eff
@@ -1831,19 +1847,6 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         spec_label="STAGE=EFFORT",
     )
 
-    adj_harness_explicit = bool(
-        getattr(args, "_adjudicator_harness_explicit", False)
-        or "verifier_judge" in cli_stage_harnesses
-    )
-    cfg_adj_harness = eff.get("adjudicator_harness")
-    if not adj_harness_explicit and cfg_adj_harness:
-        args.adjudicator_harness = cfg_adj_harness
-    expected_cfg_adj_harness = cfg_adj_harness or expected_cfg_harness
-    actual_adj_harness = (
-        cli_stage_harnesses.get("verifier_judge")
-        or args.adjudicator_harness
-        or args.harness
-    )
     adj_harness_matches_cfg = actual_adj_harness == expected_cfg_adj_harness
     if adj_harness_matches_cfg:
         adj_env_key = env_var_map.get(actual_adj_harness)
@@ -1864,7 +1867,7 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             and "adjudicator_effort" in eff
         ):
             args.adjudicator_effort = eff["adjudicator_effort"]
-        if not has_cli_host_stage:
+        if not has_host_stage:
             if (
                 not getattr(args, "_adjudicator_fallback_harness_explicit", False)
                 and "adjudicator_fallback_harness" in eff

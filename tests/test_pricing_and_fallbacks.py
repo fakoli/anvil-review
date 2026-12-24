@@ -553,6 +553,41 @@ def test_pi_no_tools_stdin_payload_includes_no_tools_guard() -> None:
     assert "interactive tools are disabled" not in payload_default
 
 
+def test_run_defaults_do_not_inject_fallbacks_when_primary_harness_is_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anvil_review.cli import _apply_user_defaults_to_run_args, build_parser
+
+    repo, base_sha, head_sha = _init_repo(
+        tmp_path,
+        repo_toml="""
+[defaults]
+harness = "pi"
+model = "anvil/llm.primary"
+fallback_harness = "agy"
+fallback_model = "gemini-helium-medium"
+adjudicator_harness = "agy"
+adjudicator_model = "gemini-4-neon-medium"
+adjudicator_fallback_harness = "codex"
+adjudicator_fallback_model = "gpt-6.3-astra"
+adjudicator_fallback_effort = "medium"
+""".strip()
+        + "\n",
+    )
+    monkeypatch.setenv("ANVIL_REVIEW_NO_USER_CONFIG", "1")
+    parser = build_parser()
+    args = parser.parse_args(
+        ["run", "--repo", str(repo), "--base", base_sha, "--head", head_sha, "--harness", "host"]
+    )
+    _apply_user_defaults_to_run_args(args)
+    assert args.harness == "host"
+    assert args.fallback_harness is None
+    assert args.adjudicator_fallback_harness is None
+    assert args.adjudicator_fallback_model is None
+    assert args.adjudicator_fallback_effort is None
+
+
 def test_coordinator_and_cli_wire_adjudicator_fallback_and_cost_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
