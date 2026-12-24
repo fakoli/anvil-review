@@ -1941,12 +1941,27 @@ class ReviewCoordinator:
                     sm["verifier_judge"] = merged["adjudicator_model"]
                 else:
                     sm.pop("verifier_judge", None)
-                eff_stage_models = sm or None
 
                 if "adjudicator_effort" in merged:
                     se["verifier_judge"] = merged["adjudicator_effort"]
                 else:
                     se.pop("verifier_judge", None)
+
+                base_reply_h = (
+                    base_sh.get("thread_reply")
+                    or base_sh.get("verifier_judge")
+                    or self.config.harness_name
+                )
+                new_reply_h = (
+                    sh.get("thread_reply")
+                    or sh.get("verifier_judge")
+                    or eff_harness
+                )
+                if "thread_reply" not in base_sh and new_reply_h != base_reply_h:
+                    sm.pop("thread_reply", None)
+                    se.pop("thread_reply", None)
+
+                eff_stage_models = sm or None
                 eff_stage_efforts = se or None
 
         eff_verification_plan = bool(

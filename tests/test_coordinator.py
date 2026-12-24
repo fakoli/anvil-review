@@ -3108,5 +3108,105 @@ def test_coordinator_applies_repo_base_sha_defaults_and_enforces_operator_guardr
     finally:
         store6.close()
 
+    # 7. Repo adjudicator_harness override (keeping primary harness unchanged) must not leak
+    #    server-level thread_reply model/effort from the previous adjudicator harness.
+    (repo / ".anvil-review.toml").write_text(
+        '[defaults]\nadjudicator_harness = "codex"\nadjudicator_model = "gpt-6.3-astra"\n'
+        'adjudicator_effort = "medium"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".anvil-review.toml")
+    _git(repo, "commit", "-m", "switch adjudicator harness only")
+    base_adj_switch = _git(repo, "rev-parse", "HEAD")
+
+    store7 = QueueStore(tmp_path / "q7.db")
+    try:
+        cases7 = tmp_path / "cases7"
+        case_id7, _ = store7.get_or_create_pr_case("org/repo", 7)
+        case_dir7 = cases7 / case_id7
+        case_dir7.mkdir(parents=True, exist_ok=True)
+        case7 = load_or_create_case(
+            case_dir7, repo="org/repo", base_ref=base_adj_switch, case_id=case_id7, pr_number=7
+        )
+        round_rec7 = RoundRecord(
+            round_number=1,
+            created_at="2026-12-24T00:00:00Z",
+            base_sha=base_adj_switch,
+            head_sha=base_adj_switch,
+            prior_head_sha=None,
+            harness="pi",
+            summary=ReviewSummary(recommendation="Comment", should_fix=1),
+            verification_report=VerificationReport(
+                recommendation="Comment",
+                summary_markdown="ok",
+                verified_findings=[finding],
+            ).to_dict(),
+        )
+        save_round_record(case_dir7, round_rec7)
+        case7.rounds.append(round_rec7)
+        save_case(case_dir7, case7)
+
+        seen_reply7: list[dict[str, Any]] = []
+        coord7 = ReviewCoordinator(
+            store7,
+            CoordinatorConfig(
+                cases_dir=cases7,
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+                stage_harnesses={"verifier_judge": "agy"},
+                stage_models={
+                    "verifier_judge": "gemini-4-neon-high",
+                    "thread_reply": "gemini-4-neon-medium",
+                },
+                stage_efforts={
+                    "verifier_judge": "high",
+                    "thread_reply": "low",
+                },
+            ),
+            publisher=_ParentPublisher(),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_adj_switch, head_ref=base_adj_switch
+            ),
+            thread_reply_runner=lambda **kw: seen_reply7.append(dict(kw)) or {
+                "ok": True,
+                "verdict": "maintained",
+                "downgraded": False,
+                "reply_markdown": "Maintained.",
+            },
+        )
+        store7.enqueue_job(
+            "org/repo",
+            7,
+            base_adj_switch,
+            base_ref=base_adj_switch,
+            action_reason="pull_request_review_comment.reply_finding",
+            payload={
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {
+                    "number": 7,
+                    "head": {"sha": base_adj_switch},
+                    "base": {"ref": base_adj_switch},
+                },
+                "comment": {
+                    "id": 9002,
+                    "in_reply_to_id": 9000,
+                    "path": "feature.py",
+                    "line": 1,
+                    "user": {"login": "dev", "type": "User"},
+                    "body": "@anvil-review is this fixed?",
+                },
+            },
+            allow_concurrent=True,
+        )
+        outcome7 = coord7.run_once(now_ts=time.time() + 10.0)
+        assert outcome7 is not None and outcome7["status"] == "completed"
+        assert len(seen_reply7) == 1
+        assert seen_reply7[0]["harness_name"] == "codex"
+        assert seen_reply7[0]["model"] == "gpt-6.3-astra"
+        assert seen_reply7[0]["effort"] == "medium"
+    finally:
+        store7.close()
+
 
 
