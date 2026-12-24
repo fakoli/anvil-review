@@ -67,12 +67,16 @@ model = "anvil/llm.primary"
 effort = "low"
 concurrency_preset = "local-serialized"
 no_tools = true
-adjudicator_harness = "agy"
-adjudicator_model = "gemini-4-neon-high"
-adjudicator_effort = "high"
-fallback_harness = "codex"
-fallback_model = "gpt-6.3-astra"
+fallback_harness = "agy"
+fallback_model = "gemini-helium-medium"
 fallback_effort = "medium"
+adjudicator_harness = "agy"
+adjudicator_model = "gemini-4-neon-medium"
+adjudicator_effort = "medium"
+adjudicator_fallback_harness = "codex"
+adjudicator_fallback_model = "gpt-6.3-astra"
+adjudicator_fallback_effort = "medium"
+max_cost_usd = 0.50
 timeout = 420
 tier = "auto"
 
@@ -84,5 +88,6 @@ effort = "low"
 
 [defaults.tiers.deep]
 effort = "medium"
+max_cost_usd = 1.00
 timeout = 900
 

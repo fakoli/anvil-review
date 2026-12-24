@@ -16,6 +16,7 @@ from .case_store import (
     case_lock,
 )
 from .models import CaseRecord, ReviewSummary, RoundRecord, STAGE_ORDER
+from .pricing import format_cost_usd
 from .redact import redact_data, redact_text
 from .verify import DroppedFinding, Finding, SEVERITY_RANK, VerificationReport
 
@@ -1498,6 +1499,22 @@ def format_pr_comment(
             f"- **Untrusted-Content Audit:** {_format_security_audit_text(security_audit)}"
         )
 
+    pr_cost_summary = (
+        target_round.cost_summary
+        if isinstance(target_round.cost_summary, Mapping)
+        else {}
+    )
+    pr_cost_val = target_round.cost_usd
+    pr_cost_cap = pr_cost_summary.get("max_cost_usd")
+    if pr_cost_val is not None or pr_cost_cap is not None:
+        cap_part = (
+            f" (cap `{format_cost_usd(pr_cost_cap)}`"
+            f"{' · EXCEEDED' if pr_cost_summary.get('cap_exceeded') else ''})"
+            if pr_cost_cap is not None
+            else ""
+        )
+        lines.append(f"- **Review Cost:** `{format_cost_usd(pr_cost_val)}`{cap_part}")
+
     charter_info = _extract_charter_gate_info(target_round)
     if charter_info is not None:
         lines.append(
@@ -1634,6 +1651,16 @@ def _render_round_md_lines(
         adj_val = "independent" if rnd.diff_summary.get("adjudicator_independent") else "same-model"
         cg_val = "active" if rnd.diff_summary.get("convergence_guard_active") else "inactive"
         out.append(f"- **Adjudication:** `{adj_val}` · **Convergence Guard:** `{cg_val}`")
+    md_cost_summary = rnd.cost_summary if isinstance(rnd.cost_summary, Mapping) else {}
+    md_cost_cap = md_cost_summary.get("max_cost_usd")
+    if rnd.cost_usd is not None or md_cost_cap is not None:
+        cap_part = (
+            f" / cap `{format_cost_usd(md_cost_cap)}`"
+            f"{' (EXCEEDED)' if md_cost_summary.get('cap_exceeded') else ''}"
+            if md_cost_cap is not None
+            else ""
+        )
+        out.append(f"- **Cost:** `{format_cost_usd(rnd.cost_usd)}`{cap_part}")
     out.append(
         f"- **Counts:** blockers={counts['blockers']}, should_fix={counts['should_fix']}, "
         f"subtract={counts['subtract']}, nits={counts['nits']}, verified={counts['verified']}, "
@@ -1887,7 +1914,22 @@ def render_case_bundle(
                     md_model_parts.append(f"`{eff_model}`")
                 if art.effort:
                     md_model_parts.append(f"effort=`{art.effort}`")
+                stage_cost_val = art.telemetry.cost_usd if art.telemetry is not None else None
+                stage_cost_src = art.telemetry.cost_source if art.telemetry is not None else None
+                stage_cost_html = (
+                    f'{html.escape(format_cost_usd(stage_cost_val), quote=True)}'
+                    + (
+                        f' <span class="meta">({html.escape(stage_cost_src, quote=True)})</span>'
+                        if stage_cost_src
+                        else ""
+                    )
+                    if stage_cost_val is not None
+                    else "—"
+                )
                 md_model_parts.append(f"{art.duration_s:.2f}s")
+                if stage_cost_val is not None:
+                    src_tag = f" {stage_cost_src}" if stage_cost_src else ""
+                    md_model_parts.append(f"{format_cost_usd(stage_cost_val)}{src_tag}")
 
                 rows_html.append(
                     f"<tr><td>{html.escape(stage_title, quote=True)}</td>"
@@ -1895,6 +1937,7 @@ def render_case_bundle(
                     f"<td>{model_cell_html}</td>"
                     f"<td>{html.escape(status_txt, quote=True)}</td>"
                     f"<td>{art.duration_s:.2f}s</td>"
+                    f"<td>{stage_cost_html}</td>"
                     f"<td>{' · '.join(link_parts)}</td></tr>"
                 )
                 stage_md_links.append(
@@ -2049,11 +2092,29 @@ def render_case_bundle(
             stages_table = (
                 '<div class="table-scroll" role="region" aria-label="Review stages" tabindex="0">'
                 "<table><thead><tr><th>Stage</th><th>Harness</th><th>Model</th><th>Status</th>"
-                "<th>Duration</th><th>Report</th></tr></thead>"
+                "<th>Duration</th><th>Cost</th><th>Report</th></tr></thead>"
                 f"<tbody>{''.join(rows_html)}</tbody></table></div>"
                 if rows_html
                 else '<p class="meta">No stages executed in this round.</p>'
             )
+
+            cost_badge_html = ""
+            rnd_cost_summary = rnd.cost_summary if isinstance(rnd.cost_summary, Mapping) else {}
+            rnd_cost_cap = rnd_cost_summary.get("max_cost_usd")
+            if rnd.cost_usd is not None or rnd_cost_cap is not None:
+                cap_exceeded = bool(rnd_cost_summary.get("cap_exceeded"))
+                cost_cls = "bad" if cap_exceeded else "muted"
+                cap_txt = (
+                    f" / {format_cost_usd(rnd_cost_cap)}"
+                    + (" EXCEEDED" if cap_exceeded else "")
+                    if rnd_cost_cap is not None
+                    else ""
+                )
+                cost_badge_html = (
+                    f'<span class="badge {cost_cls}">'
+                    f"cost: {html.escape(format_cost_usd(rnd.cost_usd) + cap_txt, quote=True)}"
+                    f"</span>"
+                )
 
             rounds_html.append(
                 f'<div class="card">'
@@ -2075,7 +2136,7 @@ def render_case_bundle(
                     and "adjudicator_independent" in rnd.diff_summary
                     else ""
                 )
-                + f"{audit_badge_html}"
+                + f"{audit_badge_html}{cost_badge_html}"
                 f"</div>"
                 f'<p class="meta">Head <code>{html.escape(rnd.head_sha[:12], quote=True)}</code> · '
                 f'Base <code>{html.escape(rnd.base_sha[:12], quote=True)}</code> · '

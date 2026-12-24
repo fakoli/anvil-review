@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 import json
+import math
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -67,6 +68,7 @@ from .policy import (
     load_repo_policy,
     resolve_contract_docs,
 )
+from .pricing import estimate_stage_cost, format_cost_usd, summarize_round_cost
 from .prompts import (
     CHARTER_GATE_SCHEMA,
     EVIDENCE_PROVENANCE_SCHEMA,
@@ -1081,6 +1083,9 @@ class StageGroupResult:
     cancelled: bool = False
 
 
+_ADJUDICATOR_STAGES: frozenset[str] = frozenset({"verifier_judge", "thread_reply"})
+
+
 def run_stage_group(
     stages: Sequence[StageSpec],
     *,
@@ -1098,6 +1103,7 @@ def run_stage_group(
     save_outputs: bool = True,
     stage_label_prefix: str = "Stage",
     fallback_state: dict[str, Any] | None = None,
+    cost_state: dict[str, Any] | None = None,
 ) -> StageGroupResult:
     """Execute one or more stages behind a barrier with cooperative cancellation."""
     result = StageGroupResult()
@@ -1155,35 +1161,116 @@ def run_stage_group(
             sandbox_workspace_dir=sandbox_workspace_dir,
         )
 
-    def _mark_fallback_stage(stage_name: str, reason: str | None = None) -> None:
+    def _mark_fallback_stage(
+        stage_name: str,
+        *,
+        primary_harness: str | None = None,
+        fallback_harness_name: str | None = None,
+        fallback_model_name: str | None = None,
+        reason: str | None = None,
+    ) -> None:
         if fallback_state is None:
             return
         with fallback_state["lock"]:
             fallback_state["activated"] = True
+            if primary_harness:
+                fallback_state.setdefault("activated_harnesses", set()).add(primary_harness)
+            if fallback_harness_name:
+                fallback_state.setdefault("by_stage", {})[stage_name] = {
+                    "harness": fallback_harness_name,
+                    "model": fallback_model_name,
+                }
             if reason and not fallback_state["reason"]:
                 fallback_state["reason"] = reason
             if stage_name not in fallback_state["stages"]:
                 fallback_state["stages"].append(stage_name)
 
+    def _record_cost(art: StageArtifact, *, discarded_primary: bool = False) -> None:
+        if cost_state is None:
+            return
+        tel = art.telemetry
+        c_usd = tel.cost_usd if tel is not None else None
+        c_src = tel.cost_source if tel is not None else None
+        if c_usd is None:
+            c_usd, c_src = estimate_stage_cost(
+                tel,
+                model=art.resolved_model or art.model,
+                harness=art.harness,
+            )
+            if tel is not None and c_usd is not None:
+                tel.cost_usd = c_usd
+                tel.cost_source = c_src
+        if c_usd is None or not math.isfinite(c_usd) or c_usd < 0.0:
+            return
+        with cost_state["lock"]:
+            cost_state["spent_usd"] = round(float(cost_state["spent_usd"]) + float(c_usd), 6)
+            if discarded_primary:
+                cost_state["extra_attempts"].append(
+                    (art.stage, round(float(c_usd), 6), c_src or "estimated")
+                )
+
+    def _cost_cap_status() -> tuple[bool, float, float | None]:
+        if cost_state is None:
+            return False, 0.0, None
+        max_cap = cost_state.get("max_cost_usd")
+        if max_cap is None:
+            return False, 0.0, None
+        with cost_state["lock"]:
+            spent = round(float(cost_state["spent_usd"]), 6)
+        return round(spent, 6) > round(float(max_cap), 6), spent, float(max_cap)
+
     def _execute_spec(
         spec: StageSpec,
     ) -> tuple[str, StageArtifact, str, str, str | None, str | None]:
+        cap_hit, spent_usd, max_cap = _cost_cap_status()
+        if cap_hit and max_cap is not None:
+            assert cost_state is not None
+            with cost_state["lock"]:
+                cost_state["cap_exceeded"] = True
+                if spec.stage not in cost_state["skipped_stages"]:
+                    cost_state["skipped_stages"].append(spec.stage)
+            reason = (
+                f"Cost cap exceeded before {stage_label_prefix} {spec.stage!r}: "
+                f"{format_cost_usd(spent_usd)} > {format_cost_usd(max_cap)} limit."
+            )
+            skipped_art = StageArtifact(
+                stage=spec.stage,
+                harness=spec.harness.name,
+                model=spec.model,
+                exit_code=1,
+                duration_s=0.0,
+                report_relpath=f"stages/{spec.stage}.md",
+                stderr=reason,
+                effort=spec.effort,
+            )
+            return spec.stage, skipped_art, "", f"> {reason}\n", reason, reason
+
         already_activated = False
         if spec.fallback_harness is not None and fallback_state is not None:
             with fallback_state["lock"]:
-                already_activated = bool(fallback_state["activated"])
+                activated_harnesses = fallback_state.get("activated_harnesses")
+                if isinstance(activated_harnesses, set):
+                    already_activated = spec.harness.name in activated_harnesses
+                else:
+                    already_activated = bool(fallback_state["activated"])
 
         if already_activated and spec.fallback_harness is not None:
             st_name, art, raw, body, err = _run_fallback(spec)
+            _record_cost(art)
             fb_note: str | None = None
             if not _is_cancelled(cancel_event):
-                _mark_fallback_stage(spec.stage)
+                _mark_fallback_stage(
+                    spec.stage,
+                    primary_harness=spec.harness.name,
+                    fallback_harness_name=spec.fallback_harness.name,
+                    fallback_model_name=spec.fallback_model,
+                )
                 fb_label = _format_harness_label(
                     spec.fallback_harness.name, spec.fallback_model
                 )
                 fb_note = (
                     f"{stage_label_prefix} {spec.stage!r} routed directly to fallback "
-                    f"{fb_label} (fallback active for round)."
+                    f"{fb_label} (fallback active for {spec.harness.name} in round)."
                 )
             return st_name, art, raw, body, err, fb_note
 
@@ -1207,11 +1294,29 @@ def run_stage_group(
             and not _is_cancelled(cancel_event)
             and (err is not None or art.exit_code != 0 or not raw.strip())
         ):
+            _record_cost(art, discarded_primary=True)
+            cap_hit_after, spent_after, max_cap_after = _cost_cap_status()
+            if cap_hit_after and max_cap_after is not None:
+                assert cost_state is not None
+                with cost_state["lock"]:
+                    cost_state["cap_exceeded"] = True
+                cap_note = (
+                    f"Cost cap exceeded before fallback for {stage_label_prefix} {spec.stage!r}: "
+                    f"{format_cost_usd(spent_after)} > {format_cost_usd(max_cap_after)} limit."
+                )
+                return st_name, art, raw, body, cap_note, cap_note
             primary_reason = _stage_failure_reason(
                 f"{stage_label_prefix} {spec.stage!r}", art, err
             )
-            _mark_fallback_stage(spec.stage, reason=primary_reason)
+            _mark_fallback_stage(
+                spec.stage,
+                primary_harness=spec.harness.name,
+                fallback_harness_name=spec.fallback_harness.name,
+                fallback_model_name=spec.fallback_model,
+                reason=primary_reason,
+            )
             fb_name, fb_art, fb_raw, fb_body, fb_err = _run_fallback(spec)
+            _record_cost(fb_art)
             src_label = _format_harness_label(spec.harness.name, spec.model)
             fb_label = _format_harness_label(
                 spec.fallback_harness.name, spec.fallback_model
@@ -1221,6 +1326,7 @@ def run_stage_group(
                 f"to {fb_label} after failure: {primary_reason}"
             )
             return fb_name, fb_art, fb_raw, fb_body, fb_err, fb_note
+        _record_cost(art)
         return st_name, art, raw, body, err, None
 
     def _record_outcome(
@@ -2166,6 +2272,7 @@ def _execute_stage_group_with_host(
     save_outputs: bool,
     stage_label_prefix: str,
     fallback_state: dict[str, Any] | None = None,
+    cost_state: dict[str, Any] | None = None,
 ) -> tuple[StageGroupResult, list[HostPendingTask], list[str], bool]:
     """Execute a stage group, checking host cache/answers and pausing if host tasks are pending."""
     if host_session is None:
@@ -2185,6 +2292,7 @@ def _execute_stage_group_with_host(
             save_outputs=save_outputs,
             stage_label_prefix=stage_label_prefix,
             fallback_state=fallback_state,
+            cost_state=cost_state,
         )
         return group, [], [], False
 
@@ -2247,6 +2355,7 @@ def _execute_stage_group_with_host(
             save_outputs=False,
             stage_label_prefix=stage_label_prefix,
             fallback_state=fallback_state,
+            cost_state=cost_state,
         )
         combined.cancelled = cli_group.cancelled
         combined.artifacts.update(cli_group.artifacts)
@@ -2334,6 +2443,10 @@ def run_review_pipeline(
     fallback_harness: str | None = None,
     fallback_model: str | None = None,
     fallback_effort: str | None = None,
+    adjudicator_fallback_harness: str | None = None,
+    adjudicator_fallback_model: str | None = None,
+    adjudicator_fallback_effort: str | None = None,
+    max_cost_usd: float | None = None,
     no_tools: bool = False,
 ) -> dict[str, object]:
     """Run one tiered adversarial review round and render its Case File."""
@@ -2400,6 +2513,45 @@ def run_review_pipeline(
             else None
         )
     )
+    norm_adj_fallback_harness: str | None = None
+    if adjudicator_fallback_harness is not None:
+        raw_adj_fb = adjudicator_fallback_harness.strip()
+        if not raw_adj_fb:
+            raise ValueError("adjudicator_fallback_harness must be a non-empty string.")
+        if raw_adj_fb.lower() == "host":
+            raise ValueError("adjudicator_fallback_harness cannot be 'host'.")
+        norm_adj_fallback_harness = raw_adj_fb
+    validated_adj_fallback_model = validate_model_name(
+        adjudicator_fallback_model, field_name="adjudicator_fallback_model"
+    )
+    validated_adj_fallback_effort = validate_effort_name(
+        adjudicator_fallback_effort, field_name="adjudicator_fallback_effort"
+    )
+    if norm_adj_fallback_harness is None and (
+        validated_adj_fallback_model is not None or validated_adj_fallback_effort is not None
+    ):
+        raise ValueError(
+            "adjudicator_fallback_model and adjudicator_fallback_effort require "
+            "adjudicator_fallback_harness to be set."
+        )
+    effective_adj_fallback_model = (
+        validated_adj_fallback_model
+        or (
+            clean_harness_models.get(norm_adj_fallback_harness)
+            if norm_adj_fallback_harness is not None
+            else None
+        )
+    )
+    validated_max_cost_usd: float | None = None
+    if max_cost_usd is not None:
+        if (
+            isinstance(max_cost_usd, bool)
+            or not isinstance(max_cost_usd, (int, float))
+            or not math.isfinite(float(max_cost_usd))
+            or float(max_cost_usd) < 0.0
+        ):
+            raise ValueError("max_cost_usd must be a finite number >= 0.")
+        validated_max_cost_usd = round(float(max_cost_usd), 6)
     resolved_preset = normalize_concurrency_preset(concurrency_preset)
 
     if executor is not None:
@@ -2428,6 +2580,10 @@ def run_review_pipeline(
         if norm_fallback_harness is not None:
             raise ValueError(
                 "Host-delegated reviews cannot be combined with fallback_harness"
+            )
+        if norm_adj_fallback_harness is not None:
+            raise ValueError(
+                "Host-delegated reviews cannot be combined with adjudicator_fallback_harness"
             )
         validated_host_dir = resolve_host_dir(
             repo=repo_path,
@@ -2619,10 +2775,21 @@ def run_review_pipeline(
     fallback_state: dict[str, Any] = {
         "lock": threading.Lock(),
         "activated": False,
+        "activated_harnesses": set(),
+        "by_stage": {},
         "reason": None,
         "stages": [],
     }
+    cost_state: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "max_cost_usd": validated_max_cost_usd,
+        "spent_usd": 0.0,
+        "extra_attempts": [],
+        "cap_exceeded": False,
+        "skipped_stages": [],
+    }
     fallback_harness_inst: ReviewHarness | None = None
+    adj_fallback_harness_inst: ReviewHarness | None = None
     verification_report: VerificationReport | None = None
     verification_report_dict: dict[str, Any] | None = None
     prefilter_report: PreFilterResult | None = None
@@ -2694,6 +2861,19 @@ def run_review_pipeline(
                 )
             fallback_harness_inst = instances.get(norm_fallback_harness) or get_harness(
                 norm_fallback_harness, no_tools=no_tools
+            )
+        if norm_adj_fallback_harness is not None:
+            if (
+                norm_adj_fallback_harness != "mock"
+                and not allow_default_model
+                and effective_adj_fallback_model is None
+            ):
+                raise ValueError(
+                    f"Explicit model selection is required for adjudicator_fallback_harness={norm_adj_fallback_harness!r}; "
+                    f"pass adjudicator_fallback_model, harness_models[{norm_adj_fallback_harness!r}], or allow_default_model=True."
+                )
+            adj_fallback_harness_inst = instances.get(norm_adj_fallback_harness) or get_harness(
+                norm_adj_fallback_harness, no_tools=no_tools
             )
         effective_max_workers, _, concurrency_warning = resolve_concurrency_settings(
             max_workers=max_workers,
@@ -2919,17 +3099,28 @@ def run_review_pipeline(
                 effort=validated_effort,
                 stage_efforts=clean_stage_efforts,
             )
-            attach_fb = (
-                fallback_harness_inst is not None
-                and norm_harness != "host"
-                and h.name == norm_harness
-                and (fallback_harness_inst.name, effective_fallback_model)
-                != (h.name, st_model)
-            )
+            if stage in _ADJUDICATOR_STAGES and adj_fallback_harness_inst is not None:
+                cand_fb_harness: ReviewHarness | None = adj_fallback_harness_inst
+                cand_fb_model = effective_adj_fallback_model
+                cand_fb_effort = validated_adj_fallback_effort
+                attach_fb = (
+                    h.name != "host"
+                    and (cand_fb_harness.name, cand_fb_model) != (h.name, st_model)
+                )
+            else:
+                cand_fb_harness = fallback_harness_inst
+                cand_fb_model = effective_fallback_model
+                cand_fb_effort = validated_fallback_effort
+                attach_fb = (
+                    cand_fb_harness is not None
+                    and norm_harness != "host"
+                    and h.name == norm_harness
+                    and (cand_fb_harness.name, cand_fb_model) != (h.name, st_model)
+                )
             fb_cmd_exec = (
                 _maybe_stage_executor(
                     stage,
-                    fallback_harness_inst,
+                    cand_fb_harness,
                     active_executor,
                     explicit_executor_given=explicit_exec,
                     sandbox_backend=effective_sandbox_backend,
@@ -2938,7 +3129,7 @@ def run_review_pipeline(
                     receipts_out=stage_receipts,
                     receipts_lock=receipts_lock,
                 )
-                if attach_fb and fallback_harness_inst is not None
+                if attach_fb and cand_fb_harness is not None
                 else None
             )
             return StageSpec(
@@ -2950,10 +3141,27 @@ def run_review_pipeline(
                 effort=st_effort,
                 json_schema=eff_schema,
                 cmd_executor=cmd_exec,
-                fallback_harness=fallback_harness_inst if attach_fb else None,
-                fallback_model=effective_fallback_model if attach_fb else None,
-                fallback_effort=validated_fallback_effort if attach_fb else None,
+                fallback_harness=cand_fb_harness if attach_fb else None,
+                fallback_model=cand_fb_model if attach_fb else None,
+                fallback_effort=cand_fb_effort if attach_fb else None,
                 fallback_cmd_executor=fb_cmd_exec,
+            )
+
+        def _check_cost_cap_exceeded(stage_label: str, skipped: Sequence[str] = ()) -> str | None:
+            if validated_max_cost_usd is None:
+                return None
+            with cost_state["lock"]:
+                spent_now = round(float(cost_state["spent_usd"]), 6)
+            if round(spent_now, 6) <= round(validated_max_cost_usd, 6):
+                return None
+            with cost_state["lock"]:
+                cost_state["cap_exceeded"] = True
+                for st_name in skipped:
+                    if st_name not in cost_state["skipped_stages"]:
+                        cost_state["skipped_stages"].append(st_name)
+            return (
+                f"Cost cap exceeded before {stage_label}: "
+                f"{format_cost_usd(spent_now)} > {format_cost_usd(validated_max_cost_usd)} limit."
             )
 
         executor_prepared = False
@@ -2982,6 +3190,14 @@ def run_review_pipeline(
                         and norm_harness != "host"
                         and _should_pass_sandbox_executor(
                             fallback_harness_inst,
+                            explicit_executor_given=explicit_exec,
+                            sandbox_backend=effective_sandbox_backend,
+                        )
+                    ) or (
+                        adj_fallback_harness_inst is not None
+                        and not round_uses_host
+                        and _should_pass_sandbox_executor(
+                            adj_fallback_harness_inst,
                             explicit_executor_given=explicit_exec,
                             sandbox_backend=effective_sandbox_backend,
                         )
@@ -3025,6 +3241,14 @@ def run_review_pipeline(
                         and norm_harness != "host"
                         and _should_pass_sandbox_executor(
                             fallback_harness_inst,
+                            explicit_executor_given=explicit_exec,
+                            sandbox_backend=effective_sandbox_backend,
+                        )
+                    ) or (
+                        adj_fallback_harness_inst is not None
+                        and not round_uses_host
+                        and _should_pass_sandbox_executor(
+                            adj_fallback_harness_inst,
                             explicit_executor_given=explicit_exec,
                             sandbox_backend=effective_sandbox_backend,
                         )
@@ -3083,6 +3307,7 @@ def run_review_pipeline(
                         save_outputs=False,
                         stage_label_prefix="Stage 0.5",
                         fallback_state=fallback_state,
+                        cost_state=cost_state,
                     )
                 )
                 if cg_tree_changed:
@@ -3213,6 +3438,14 @@ def run_review_pipeline(
             # Stage 1: Explorer / Incremental Amendment
             exp_text: str | None = None
             if not aborted and effective_run_explorer:
+                cap_msg = _check_cost_cap_exceeded("Stage 1 explorer", ("explorer",))
+                if cap_msg is not None:
+                    status = "failed"
+                    status_reason = cap_msg
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+            if not aborted and effective_run_explorer:
                 exp_spec = _build_stage_spec(
                     "explorer",
                     prior_explorer_text=prior_explorer,
@@ -3237,6 +3470,7 @@ def run_review_pipeline(
                         save_outputs=False,
                         stage_label_prefix="Stage 1",
                         fallback_state=fallback_state,
+                        cost_state=cost_state,
                     )
                 )
                 if exp_tree_changed:
@@ -3287,6 +3521,16 @@ def run_review_pipeline(
             # Stage 2: Parallel Blind Specialists
             spec_outputs: dict[str, str] = {}
             if not aborted and active_specialists:
+                cap_msg = _check_cost_cap_exceeded(
+                    "Stage 2 specialists", active_specialists
+                )
+                if cap_msg is not None:
+                    status = "failed"
+                    status_reason = cap_msg
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
+            if not aborted and active_specialists:
                 if _is_cancelled(cancel_event):
                     _trigger_executor_cancel()
                     status = "failed"
@@ -3319,6 +3563,7 @@ def run_review_pipeline(
                             save_outputs=(host_session is None),
                             stage_label_prefix="Stage 2 specialist",
                             fallback_state=fallback_state,
+                            cost_state=cost_state,
                         )
                     )
                     failed_specialists = list(spec_group.failed_stages)
@@ -3393,7 +3638,12 @@ def run_review_pipeline(
             # Stage 2 Provenance (Opt-in Isolated Claim-vs-Evidence Lane)
             verified_provenance: VerifiedProvenance | None = None
             if not aborted and run_evidence_provenance:
-                if _is_cancelled(cancel_event):
+                prov_cap_msg = _check_cost_cap_exceeded(
+                    "Stage 2 evidence_provenance", ("evidence_provenance",)
+                )
+                if prov_cap_msg is not None:
+                    notes.append(prov_cap_msg)
+                elif _is_cancelled(cancel_event):
                     _trigger_executor_cancel()
                     status = "failed"
                     status_reason = "Review run cancelled before Stage 2 evidence_provenance."
@@ -3425,6 +3675,7 @@ def run_review_pipeline(
                             save_outputs=False,
                             stage_label_prefix="Stage 2 provenance",
                             fallback_state=fallback_state,
+                            cost_state=cost_state,
                         )
                     )
                     if prov_tree_changed:
@@ -3527,6 +3778,16 @@ def run_review_pipeline(
                                     _record_or_defer_stage("evidence_provenance", prov_art, prov_md)
 
             # Stage 3: Skeptical Verification Judge + Stage 4 Deterministic Verification
+            if not aborted:
+                judge_cap_msg = _check_cost_cap_exceeded(
+                    "Stage 3 verifier_judge", ("verifier_judge",)
+                )
+                if judge_cap_msg is not None:
+                    status = "failed"
+                    status_reason = judge_cap_msg
+                    notes.append(status_reason)
+                    summary = ReviewSummary(recommendation="Error")
+                    aborted = True
             if not aborted:
                 if _is_cancelled(cancel_event):
                     _trigger_executor_cancel()
@@ -3644,6 +3905,7 @@ def run_review_pipeline(
                             save_outputs=False,
                             stage_label_prefix="Stage 3",
                             fallback_state=fallback_state,
+                            cost_state=cost_state,
                         )
                     )
                     if judge_tree_changed:
@@ -3759,7 +4021,13 @@ def run_review_pipeline(
                                     and summary.recommendation == "Approve"
                                     and summary.blockers == 0
                                 ):
-                                    if _is_cancelled(cancel_event):
+                                    vp_cap_msg = _check_cost_cap_exceeded(
+                                        "Stage 3.5 verification_plan",
+                                        ("verification_plan",),
+                                    )
+                                    if vp_cap_msg is not None:
+                                        notes.append(vp_cap_msg)
+                                    elif _is_cancelled(cancel_event):
                                         _trigger_executor_cancel()
                                         status = "failed"
                                         status_reason = (
@@ -3796,6 +4064,7 @@ def run_review_pipeline(
                                             save_outputs=False,
                                             stage_label_prefix="Stage 3.5",
                                             fallback_state=fallback_state,
+                                            cost_state=cost_state,
                                         )
                                         if vp_tree_changed:
                                             status = "failed"
@@ -4101,9 +4370,30 @@ def run_review_pipeline(
     if fallback_activated:
         diff_summary["fallback_harness"] = norm_fallback_harness
         diff_summary["fallback_model"] = effective_fallback_model
+        if norm_adj_fallback_harness is not None:
+            diff_summary["adjudicator_fallback_harness"] = norm_adj_fallback_harness
+            diff_summary["adjudicator_fallback_model"] = effective_adj_fallback_model
         diff_summary["fallback_stages"] = list(fallback_state["stages"])
+        if fallback_state.get("by_stage"):
+            diff_summary["fallback_by_stage"] = dict(fallback_state["by_stage"])
         if fallback_state["reason"]:
             diff_summary["fallback_reason"] = fallback_state["reason"]
+
+    with cost_state["lock"]:
+        extra_attempts = tuple(cost_state["extra_attempts"])
+        cap_exceeded_flag = bool(cost_state["cap_exceeded"])
+        cap_skipped = tuple(cost_state["skipped_stages"])
+    cost_summary = summarize_round_cost(
+        stage_artifacts,
+        extra_attempt_costs=extra_attempts,
+        max_cost_usd=validated_max_cost_usd,
+        cap_exceeded=cap_exceeded_flag,
+        cap_skipped_stages=cap_skipped,
+    )
+    round_cost_usd = cost_summary["total_cost_usd"]
+    diff_summary["cost_usd"] = round_cost_usd
+    diff_summary["max_cost_usd"] = cost_summary["max_cost_usd"]
+    diff_summary["cost_cap_exceeded"] = bool(cost_summary["cap_exceeded"])
 
     round_record = RoundRecord(
         round_number=round_number,
@@ -4137,6 +4427,8 @@ def run_review_pipeline(
         verify_s=verify_s,
         render_s=None,
         execution_mode=execution_mode,
+        cost_usd=round_cost_usd,
+        cost_summary=cost_summary,
     )
     case.rounds.append(round_record)
     if host_session is None:
@@ -4199,6 +4491,8 @@ def run_review_pipeline(
         "adjudicator_independent": adjudicator_independent,
         "convergence_guard_active": convergence_guard_active,
         "fallback_activated": fallback_activated,
+        "cost_usd": round_cost_usd,
+        "cost_summary": cost_summary,
         "stage_harnesses": used_harnesses,
         "stage_models": used_models,
         "stage_efforts": used_efforts,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,9 @@ _DEFAULT_SCALAR_KEYS: frozenset[str] = frozenset(
         "adjudicator_harness",
         "adjudicator_model",
         "adjudicator_effort",
+        "adjudicator_fallback_harness",
+        "adjudicator_fallback_model",
+        "adjudicator_fallback_effort",
         "fallback_harness",
         "fallback_model",
         "fallback_effort",
@@ -40,6 +44,7 @@ _DEFAULT_SCALAR_KEYS: frozenset[str] = frozenset(
         "strict_specialists",
         "include_language_hints",
         "no_tools",
+        "max_cost_usd",
         "timeout",
         "tier",
         "sandbox_backend",
@@ -96,6 +101,9 @@ class UserReviewDefaults:
     adjudicator_harness: str | None = None
     adjudicator_model: str | None = None
     adjudicator_effort: str | None = None
+    adjudicator_fallback_harness: str | None = None
+    adjudicator_fallback_model: str | None = None
+    adjudicator_fallback_effort: str | None = None
     fallback_harness: str | None = None
     fallback_model: str | None = None
     fallback_effort: str | None = None
@@ -105,6 +113,7 @@ class UserReviewDefaults:
     strict_specialists: bool | None = None
     include_language_hints: bool | None = None
     no_tools: bool | None = None
+    max_cost_usd: float | None = None
     timeout: int | None = None
     tier: str | None = None
     sandbox_backend: str | None = None
@@ -158,6 +167,17 @@ def _validate_single_default_field(
         return validate_model_name(raw_value, field_name=field_name)
     if key == "adjudicator_effort":
         return validate_effort_name(raw_value, field_name=field_name)
+    if key == "adjudicator_fallback_harness":
+        adj_fb_harness = _clean_token(raw_value, field_name=field_name)
+        if adj_fb_harness.lower() == "host":
+            raise ValueError(
+                f"Invalid {field_name} {adj_fb_harness!r}; 'host' cannot be used as a fallback harness."
+            )
+        return adj_fb_harness
+    if key == "adjudicator_fallback_model":
+        return validate_model_name(raw_value, field_name=field_name)
+    if key == "adjudicator_fallback_effort":
+        return validate_effort_name(raw_value, field_name=field_name)
     if key == "fallback_harness":
         fb_harness = _clean_token(raw_value, field_name=field_name)
         if fb_harness.lower() == "host":
@@ -179,6 +199,15 @@ def _validate_single_default_field(
         "no_tools",
     }:
         return _clean_bool(raw_value, field_name=field_name)
+    if key == "max_cost_usd":
+        if (
+            isinstance(raw_value, bool)
+            or not isinstance(raw_value, (int, float))
+            or not math.isfinite(float(raw_value))
+            or float(raw_value) < 0.0
+        ):
+            raise ValueError(f"{field_name} must be a finite number >= 0.")
+        return round(float(raw_value), 6)
     if key == "timeout":
         if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value < 1:
             raise ValueError(f"{field_name} must be an integer >= 1.")
@@ -323,6 +352,9 @@ def parse_repo_review_defaults(
         adjudicator_harness=base_parsed.get("adjudicator_harness"),
         adjudicator_model=base_parsed.get("adjudicator_model"),
         adjudicator_effort=base_parsed.get("adjudicator_effort"),
+        adjudicator_fallback_harness=base_parsed.get("adjudicator_fallback_harness"),
+        adjudicator_fallback_model=base_parsed.get("adjudicator_fallback_model"),
+        adjudicator_fallback_effort=base_parsed.get("adjudicator_fallback_effort"),
         fallback_harness=base_parsed.get("fallback_harness"),
         fallback_model=base_parsed.get("fallback_model"),
         fallback_effort=base_parsed.get("fallback_effort"),
@@ -332,6 +364,7 @@ def parse_repo_review_defaults(
         strict_specialists=base_parsed.get("strict_specialists"),
         include_language_hints=base_parsed.get("include_language_hints"),
         no_tools=base_parsed.get("no_tools"),
+        max_cost_usd=base_parsed.get("max_cost_usd"),
         timeout=base_parsed.get("timeout"),
         tier=base_parsed.get("tier"),
         tier_overrides=tier_overrides,
@@ -395,6 +428,14 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
         raise ValueError(
             "defaults.fallback_model and defaults.fallback_effort require defaults.fallback_harness to be set."
         )
+    if base_parsed.get("adjudicator_fallback_harness") is None and (
+        base_parsed.get("adjudicator_fallback_model") is not None
+        or base_parsed.get("adjudicator_fallback_effort") is not None
+    ):
+        raise ValueError(
+            "defaults.adjudicator_fallback_model and defaults.adjudicator_fallback_effort "
+            "require defaults.adjudicator_fallback_harness to be set."
+        )
     for tier_name, tier_cfg in tier_overrides.items():
         eff_fb_harness = tier_cfg.get("fallback_harness", base_parsed.get("fallback_harness"))
         if eff_fb_harness is None and (
@@ -403,6 +444,18 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
         ):
             raise ValueError(
                 f"defaults.tiers.{tier_name}.fallback_model and fallback_effort require fallback_harness to be set."
+            )
+        eff_adj_fb_harness = tier_cfg.get(
+            "adjudicator_fallback_harness",
+            base_parsed.get("adjudicator_fallback_harness"),
+        )
+        if eff_adj_fb_harness is None and (
+            tier_cfg.get("adjudicator_fallback_model") is not None
+            or tier_cfg.get("adjudicator_fallback_effort") is not None
+        ):
+            raise ValueError(
+                f"defaults.tiers.{tier_name}.adjudicator_fallback_model and "
+                "adjudicator_fallback_effort require adjudicator_fallback_harness to be set."
             )
 
     return UserReviewDefaults(
@@ -413,6 +466,9 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
         adjudicator_harness=base_parsed.get("adjudicator_harness"),
         adjudicator_model=base_parsed.get("adjudicator_model"),
         adjudicator_effort=base_parsed.get("adjudicator_effort"),
+        adjudicator_fallback_harness=base_parsed.get("adjudicator_fallback_harness"),
+        adjudicator_fallback_model=base_parsed.get("adjudicator_fallback_model"),
+        adjudicator_fallback_effort=base_parsed.get("adjudicator_fallback_effort"),
         fallback_harness=base_parsed.get("fallback_harness"),
         fallback_model=base_parsed.get("fallback_model"),
         fallback_effort=base_parsed.get("fallback_effort"),
@@ -422,6 +478,7 @@ def load_user_review_defaults(config_path: Path | None = None) -> UserReviewDefa
         strict_specialists=base_parsed.get("strict_specialists"),
         include_language_hints=base_parsed.get("include_language_hints"),
         no_tools=base_parsed.get("no_tools"),
+        max_cost_usd=base_parsed.get("max_cost_usd"),
         timeout=base_parsed.get("timeout"),
         tier=base_parsed.get("tier"),
         sandbox_backend=base_parsed.get("sandbox_backend"),
@@ -477,6 +534,15 @@ def _overlay_defaults_dict(
     if new_adj_harness is not None and new_adj_harness != eff_old_adj:
         merged.pop("adjudicator_model", None)
         merged.pop("adjudicator_effort", None)
+        merged.pop("adjudicator_fallback_harness", None)
+        merged.pop("adjudicator_fallback_model", None)
+        merged.pop("adjudicator_fallback_effort", None)
+
+    old_adj_fb_harness = merged.get("adjudicator_fallback_harness")
+    new_adj_fb_harness = filtered.get("adjudicator_fallback_harness")
+    if new_adj_fb_harness is not None and new_adj_fb_harness != old_adj_fb_harness:
+        merged.pop("adjudicator_fallback_model", None)
+        merged.pop("adjudicator_fallback_effort", None)
 
     old_fb_harness = merged.get("fallback_harness")
     new_fb_harness = filtered.get("fallback_harness")
@@ -498,6 +564,9 @@ def resolve_defaults_for_tier(
     if "fallback_harness" not in resolved:
         resolved.pop("fallback_model", None)
         resolved.pop("fallback_effort", None)
+    if "adjudicator_fallback_harness" not in resolved:
+        resolved.pop("adjudicator_fallback_model", None)
+        resolved.pop("adjudicator_fallback_effort", None)
     return resolved
 
 
@@ -513,9 +582,17 @@ def resolve_merged_defaults_for_tier(
     2. Global ``[defaults.tiers.<tier>]``
     3. Repo ``[defaults]`` (excluding operator-only keys)
     4. Repo ``[defaults.tiers.<tier>]`` (excluding operator-only keys)
+
+    Cost cap safety: a repository ``max_cost_usd`` can tighten (lower) an
+    operator ``max_cost_usd`` ceiling, never raise it above the operator cap.
     """
     resolved: dict[str, Any] = (
         resolve_defaults_for_tier(user_cfg, tier) if user_cfg is not None else {}
+    )
+    operator_max_cost: float | None = (
+        float(resolved["max_cost_usd"])
+        if "max_cost_usd" in resolved and resolved["max_cost_usd"] is not None
+        else None
     )
     if repo_cfg is not None and not repo_cfg.is_empty():
         repo_base = _extract_scalar_defaults(
@@ -530,9 +607,16 @@ def resolve_merged_defaults_for_tier(
                 repo_cfg.tier_overrides[tier],
                 exclude_keys=OPERATOR_ONLY_DEFAULT_KEYS,
             )
+    if operator_max_cost is not None:
+        repo_or_eff = resolved.get("max_cost_usd")
+        if repo_or_eff is None or float(repo_or_eff) > operator_max_cost:
+            resolved["max_cost_usd"] = round(operator_max_cost, 6)
     if "fallback_harness" not in resolved:
         resolved.pop("fallback_model", None)
         resolved.pop("fallback_effort", None)
+    if "adjudicator_fallback_harness" not in resolved:
+        resolved.pop("adjudicator_fallback_model", None)
+        resolved.pop("adjudicator_fallback_effort", None)
     return resolved
 
 

@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 from .models import HarnessResult, StageTelemetry
+from .pricing import estimate_stage_cost
 
 
 _SAFE_ENV_KEYS: frozenset[str] = frozenset(
@@ -338,6 +339,10 @@ def _extract_usage_tokens(usage: Mapping[str, Any]) -> tuple[int | None, int | N
     if cached is None:
         cached = _nonneg_int(usage.get("cachedInputTokens"))
     if cached is None:
+        cached = _nonneg_int(usage.get("cache_read_tokens"))
+    if cached is None:
+        cached = _nonneg_int(usage.get("cacheReadTokens"))
+    if cached is None:
         details = usage.get("input_tokens_details")
         if isinstance(details, Mapping):
             cached = _nonneg_int(details.get("cached_tokens"))
@@ -403,12 +408,39 @@ def _iter_json_objects(raw_stdout: str) -> list[dict[str, Any]]:
     return objs
 
 
+def _extract_reported_cost_usd(mapping: Mapping[str, Any]) -> float | None:
+    """Extract a reported non-negative USD cost from a CLI JSON payload, if present."""
+    for key in ("total_cost_usd", "cost_usd", "costUSD", "totalCostUsd"):
+        val = mapping.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fval = float(val)
+            if math.isfinite(fval) and fval >= 0.0:
+                return round(fval, 6)
+    cost_obj = mapping.get("cost")
+    if isinstance(cost_obj, Mapping):
+        for key in ("total", "total_usd", "usd"):
+            val = cost_obj.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                if math.isfinite(fval) and fval >= 0.0:
+                    return round(fval, 6)
+    return None
+
+
 def _attach_direct_telemetry(result: HarnessResult, *, prompt_chars: int) -> HarnessResult:
     if result.telemetry is None:
         result.telemetry = StageTelemetry(
             prompt_chars=prompt_chars,
             output_chars=len(result.stdout or ""),
         )
+    if result.telemetry.cost_usd is None:
+        cost_usd, cost_source = estimate_stage_cost(
+            result.telemetry,
+            model=result.resolved_model or result.model,
+            harness=result.harness,
+        )
+        result.telemetry.cost_usd = cost_usd
+        result.telemetry.cost_source = cost_source
     return result
 
 
@@ -622,6 +654,13 @@ class ReviewHarness(ABC):
             output_chars=len(extracted_stdout),
             json_output=self._uses_json_output(cmd),
         )
+        cost_usd, cost_source = estimate_stage_cost(
+            telemetry,
+            model=resolved_model,
+            harness=self.name,
+        )
+        telemetry.cost_usd = cost_usd
+        telemetry.cost_source = cost_source
         return HarnessResult(
             harness=self.name,
             model=validated_model,
@@ -846,6 +885,18 @@ class ClaudeHarness(ReviewHarness):
         if inp is not None and cached is not None and inp < cached:
             inp = cached
 
+        reported_cost = _extract_reported_cost_usd(envelope)
+        if reported_cost is None and isinstance(model_usage, Mapping):
+            mu_costs = [
+                c
+                for entry in model_usage.values()
+                if isinstance(entry, Mapping)
+                for c in (_extract_reported_cost_usd(entry),)
+                if c is not None
+            ]
+            if mu_costs:
+                reported_cost = round(sum(mu_costs), 6)
+
         return StageTelemetry(
             prompt_chars=prompt_chars,
             output_chars=output_chars,
@@ -855,6 +906,8 @@ class ClaudeHarness(ReviewHarness):
             input_tokens=inp,
             cached_input_tokens=cached,
             output_tokens=out,
+            cost_usd=reported_cost,
+            cost_source="reported" if reported_cost is not None else None,
         )
 
 
@@ -1089,6 +1142,8 @@ class CodexHarness(ReviewHarness):
         saw_cached = False
         saw_out = False
         ttft_s: float | None = None
+        total_cost = 0.0
+        saw_cost = False
 
         for obj in objs:
             ev_type = obj.get("type")
@@ -1098,8 +1153,17 @@ class CodexHarness(ReviewHarness):
                 ttft_s = _extract_ttft_seconds(obj)
             if ev_type == "turn.completed":
                 turn_count += 1
+                turn_cost = _extract_reported_cost_usd(obj)
+                if turn_cost is not None:
+                    total_cost += turn_cost
+                    saw_cost = True
                 usage = obj.get("usage")
                 if isinstance(usage, Mapping):
+                    if turn_cost is None:
+                        u_cost = _extract_reported_cost_usd(usage)
+                        if u_cost is not None:
+                            total_cost += u_cost
+                            saw_cost = True
                     ui, uc, uo = _extract_usage_tokens(usage)
                     if ui is not None:
                         total_in += ui
@@ -1133,6 +1197,8 @@ class CodexHarness(ReviewHarness):
             input_tokens=total_in if saw_in else None,
             cached_input_tokens=total_cached if saw_cached else None,
             output_tokens=total_out if saw_out else None,
+            cost_usd=round(total_cost, 6) if saw_cost else None,
+            cost_source="reported" if saw_cost else None,
         )
 
 
@@ -1333,6 +1399,7 @@ class AgyHarness(ReviewHarness):
         inp: int | None = None
         cached: int | None = None
         out: int | None = None
+        reported_cost: float | None = None
         if last_result_items:
             candidates: list[Mapping[str, Any]] = []
             for base_item in last_result_items:
@@ -1341,6 +1408,8 @@ class AgyHarness(ReviewHarness):
                 if isinstance(stats, Mapping):
                     candidates.append(stats)
             for item in candidates:
+                if reported_cost is None:
+                    reported_cost = _extract_reported_cost_usd(item)
                 if ttft_s is None:
                     ttft_s = _extract_ttft_seconds(item)
                 if turn_count is None:
@@ -1349,6 +1418,8 @@ class AgyHarness(ReviewHarness):
                         turn_count = _nonneg_int(item.get("turns"))
                 usage = item.get("usage")
                 if isinstance(usage, Mapping):
+                    if reported_cost is None:
+                        reported_cost = _extract_reported_cost_usd(usage)
                     ui, uc, uo = _extract_usage_tokens(usage)
                     if inp is None:
                         inp = ui
@@ -1379,6 +1450,8 @@ class AgyHarness(ReviewHarness):
             input_tokens=inp,
             cached_input_tokens=cached,
             output_tokens=out,
+            cost_usd=reported_cost,
+            cost_source="reported" if reported_cost is not None else None,
         )
 
 
@@ -1554,6 +1627,8 @@ class PiHarness(ReviewHarness):
         saw_in = False
         saw_cached = False
         saw_out = False
+        total_cost = 0.0
+        saw_cost = False
 
         for obj in objs:
             ev_type = obj.get("type")
@@ -1570,6 +1645,10 @@ class PiHarness(ReviewHarness):
                 usage = msg.get("usage")
                 if not isinstance(usage, Mapping):
                     continue
+                u_cost = _extract_reported_cost_usd(usage)
+                if u_cost is not None:
+                    total_cost += u_cost
+                    saw_cost = True
                 if (
                     "input" in usage
                     or "cacheRead" in usage
@@ -1611,6 +1690,8 @@ class PiHarness(ReviewHarness):
             input_tokens=total_input if saw_in else None,
             cached_input_tokens=total_cached if saw_cached else None,
             output_tokens=total_out if saw_out else None,
+            cost_usd=round(total_cost, 6) if saw_cost else None,
+            cost_source="reported" if saw_cost else None,
         )
 
 
