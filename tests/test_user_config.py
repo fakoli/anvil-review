@@ -564,6 +564,23 @@ def test_cli_run_repo_defaults_precedence_base_sha_and_disabled_harness(
     assert args_cli.effort == "low"
     assert args_cli.timeout == 180
 
+    # 2b. Explicit --harness-model and ANVIL_REVIEW_MODEL_<HARNESS> override repo adjudicator_model.
+    args_hm = parser.parse_args(
+        ["run", "--repo", str(repo), "--base", base_sha, "--harness-model", "agy=gemini-4-neon-override"]
+    )
+    _apply_user_defaults_to_run_args(args_hm)
+    assert args_hm.adjudicator_harness == "agy"
+    assert args_hm.adjudicator_model is None
+
+    monkeypatch.setenv("ANVIL_REVIEW_MODEL_AGY", "gemini-4-neon-env")
+    try:
+        args_env_hm = parser.parse_args(["run", "--repo", str(repo), "--base", base_sha])
+        _apply_user_defaults_to_run_args(args_env_hm)
+        assert args_env_hm.adjudicator_harness == "agy"
+        assert args_env_hm.adjudicator_model is None
+    finally:
+        monkeypatch.delenv("ANVIL_REVIEW_MODEL_AGY", raising=False)
+
     # 3. --no-repo-config ignores repo [defaults] while preserving global config.
     args_norepo = parser.parse_args(["run", "--repo", str(repo), "--base", base_sha, "--no-repo-config"])
     _apply_user_defaults_to_run_args(args_norepo)

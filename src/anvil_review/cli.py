@@ -1692,6 +1692,13 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         v.strip().lower() == "host" for v in cli_stage_harnesses.values()
     ) or str(getattr(args, "adjudicator_harness", "") or "").strip().lower() == "host"
 
+    cli_hm = _parse_kv_overrides(
+        getattr(args, "harness_model", ()),
+        flag_name="--harness-model",
+        spec_label="HARNESS=MODEL",
+    )
+    env_var_map = dict(_HARNESS_MODEL_ENV_VARS)
+
     harness_explicit = bool(getattr(args, "_harness_explicit", False))
     cfg_harness = eff.get("harness")
     if not harness_explicit and cfg_harness:
@@ -1720,12 +1727,6 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
                 args.fallback_harness = eff["fallback_harness"]
             cfg_fb_harness = eff.get("fallback_harness")
             if cfg_fb_harness and getattr(args, "fallback_harness", None) == cfg_fb_harness:
-                cli_hm = _parse_kv_overrides(
-                    getattr(args, "harness_model", ()),
-                    flag_name="--harness-model",
-                    spec_label="HARNESS=MODEL",
-                )
-                env_var_map = dict(_HARNESS_MODEL_ENV_VARS)
                 fb_env_key = env_var_map.get(cfg_fb_harness)
                 has_explicit_fb_harness_model = bool(
                     cfg_fb_harness in cli_hm
@@ -1769,9 +1770,15 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
     )
     adj_harness_matches_cfg = actual_adj_harness == expected_cfg_adj_harness
     if adj_harness_matches_cfg:
+        adj_env_key = env_var_map.get(actual_adj_harness)
+        has_explicit_adj_harness_model = bool(
+            actual_adj_harness in cli_hm
+            or (adj_env_key and os.environ.get(adj_env_key))
+        )
         if (
             not getattr(args, "_adjudicator_model_explicit", False)
             and "verifier_judge" not in cli_stage_models
+            and not has_explicit_adj_harness_model
             and "adjudicator_model" in eff
         ):
             args.adjudicator_model = eff["adjudicator_model"]

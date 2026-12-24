@@ -2996,4 +2996,117 @@ def test_coordinator_applies_repo_base_sha_defaults_and_enforces_operator_guardr
     finally:
         store5.close()
 
+    # 6. reply_finding fails closed if repo overrides adjudicator_harness without a model pin.
+    from anvil_review.case_store import load_or_create_case, save_case, save_round_record
+    from anvil_review.models import ReviewSummary, RoundRecord
+    from anvil_review.verify import Finding, VerificationReport, compute_finding_fingerprint
+
+    (repo / ".anvil-review.toml").write_text(
+        '[defaults]\nadjudicator_harness = "codex"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".anvil-review.toml")
+    _git(repo, "commit", "-m", "unpinned adjudicator override")
+    base_unpinned = _git(repo, "rev-parse", "HEAD")
+
+    store6 = QueueStore(tmp_path / "q6.db")
+    try:
+        cases6 = tmp_path / "cases6"
+        case_id, _ = store6.get_or_create_pr_case("org/repo", 6)
+        case_dir6 = cases6 / case_id
+        case_dir6.mkdir(parents=True, exist_ok=True)
+        finding = Finding(
+            finding_id="F1",
+            path="feature.py",
+            side="RIGHT",
+            line_start=1,
+            line_end=1,
+            severity="should_fix",
+            category="correctness",
+            title="Sample defect",
+            evidence="row_0 = 0",
+            why_it_matters="Example impact",
+            suggested_fix="Fix line 1",
+            verification_proof="Confirmed on line 1",
+        )
+        fp = compute_finding_fingerprint(finding)
+        finding.fingerprint = fp
+        case6 = load_or_create_case(case_dir6, repo="org/repo", base_ref=base_unpinned, case_id=case_id, pr_number=6)
+        round_rec = RoundRecord(
+            round_number=1,
+            created_at="2026-12-24T00:00:00Z",
+            base_sha=base_unpinned,
+            head_sha=base_unpinned,
+            prior_head_sha=None,
+            harness="pi",
+            summary=ReviewSummary(recommendation="Comment", should_fix=1),
+            verification_report=VerificationReport(
+                recommendation="Comment",
+                summary_markdown="ok",
+                verified_findings=[finding],
+            ).to_dict(),
+        )
+        save_round_record(case_dir6, round_rec)
+        case6.rounds.append(round_rec)
+        save_case(case_dir6, case6)
+
+        class _ParentPublisher(RecordingPublisher):
+            def get_pull_request_review_comment(
+                self, job: ReviewJob, *, comment_id: int
+            ) -> dict[str, Any] | None:
+                del job
+                return {
+                    "id": comment_id,
+                    "user": {"login": "anvil-review[bot]", "type": "Bot"},
+                    "body": f"<!-- anvil-review:finding={fp} -->",
+                }
+
+        reply_called: list[dict[str, Any]] = []
+        coord6 = ReviewCoordinator(
+            store6,
+            CoordinatorConfig(
+                cases_dir=cases6,
+                sandbox_backend="openshell",
+                harness_name="pi",
+                model="anvil/llm.primary",
+                allow_default_model=False,
+            ),
+            publisher=_ParentPublisher(),
+            checkout_manager=lambda job: PreparedCheckout(
+                checkout_dir=repo, base_ref=base_unpinned, head_ref=base_unpinned
+            ),
+            thread_reply_runner=lambda **kw: reply_called.append(kw) or {"ok": True},
+        )
+        store6.enqueue_job(
+            "org/repo",
+            6,
+            base_unpinned,
+            base_ref=base_unpinned,
+            action_reason="pull_request_review_comment.reply_finding",
+            payload={
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {
+                    "number": 6,
+                    "head": {"sha": base_unpinned},
+                    "base": {"ref": base_unpinned},
+                },
+                "comment": {
+                    "id": 9001,
+                    "in_reply_to_id": 9000,
+                    "path": "feature.py",
+                    "line": 1,
+                    "user": {"login": "dev", "type": "User"},
+                    "body": f"<!-- anvil-review:finding={fp} -->\n@anvil-review is this fixed?",
+                },
+            },
+            allow_concurrent=True,
+        )
+        outcome6 = coord6.run_once(now_ts=time.time() + 10.0)
+        assert outcome6 is not None and outcome6["status"] == "failed"
+        assert "Explicit model selection is required for thread_reply" in (outcome6["error"] or "")
+        assert reply_called == []
+    finally:
+        store6.close()
+
+
 

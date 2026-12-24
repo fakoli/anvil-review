@@ -2183,6 +2183,12 @@ class ReviewCoordinator:
             h_name, eff_model, eff_effort = self._resolve_thread_reply_stage_settings(
                 job_cfg=job_cfg
             )
+            if h_name != "mock" and not self.config.allow_default_model and eff_model is None:
+                raise CoordinatorError(
+                    f"Explicit model selection is required for thread_reply (harness={h_name!r}); "
+                    "set adjudicator_model/model in .anvil-review.toml or configure "
+                    "--harness-model/--allow-default-model."
+                )
             harness_instance = self._harness_instances.get(
                 "thread_reply"
             ) or self._harness_instances.get(h_name)
