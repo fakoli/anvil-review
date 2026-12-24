@@ -12,6 +12,7 @@ SCHEMA_VERSION = "1.0"
 
 REVIEW_TIERS: tuple[str, ...] = ("auto", "skip", "light", "standard", "deep")
 RESOLVED_TIERS: tuple[str, ...] = ("skip", "light", "standard", "deep")
+CONCURRENCY_PRESETS: tuple[str, ...] = ("auto", "local-serialized", "parallel")
 ROUND_STATUSES: tuple[str, ...] = ("completed", "skipped", "degraded", "failed")
 EXECUTION_MODES: tuple[str, ...] = ("cli", "host", "mixed")
 

@@ -4,10 +4,10 @@ Anvil Review separates configuration by **who is trusted to set it**:
 
 | Layer | Who controls it | Where it lives | What it controls |
 | --- | --- | --- | --- |
-| Repository policy | Repository maintainers | `.anvil-review.toml`, read **only from the base commit** | Ignored paths, inline comment budget, tier thresholds, suppressions, contract/charter docs, opt-in Charter Gate, `[labels]` taxonomy |
-| Operator settings | Whoever runs `anvil-review` | CLI flags and environment variables | Harnesses, models, reasoning effort, sandboxing, server and GitHub App settings |
+| Repository policy & defaults | Repository maintainers | `.anvil-review.toml`, read **only from the base commit** | Ignored paths, inline comment budget, tier thresholds, suppressions, contract/charter docs, opt-in Charter Gate, `[labels]` taxonomy, and repository `[defaults]` / `[defaults.tiers.*]` review execution settings (harnesses, models, effort, adjudicator, fallback, timeout, tier, concurrency, verification flags) |
+| Operator settings | Whoever runs `anvil-review` | `~/.config/anvil-review/config.toml`, CLI flags, and environment variables | Global fallback defaults, explicit per-run CLI/env overrides, and strictly operator-only guardrails (`disabled_harnesses`, `sandbox_backend`, server and GitHub App settings) |
 
-A pull request can never change how it is reviewed: the policy file is read from `base_sha`, and model or harness selection is never read from any repository file.
+A pull request can never change how it is reviewed: `.anvil-review.toml` is read strictly from `base_sha` (never from the PR head or working tree), and operator-only guardrails (`disabled_harnesses`, `sandbox_backend`, `host` harness, and `serve` OpenShell requirements) cannot be weakened by any repository file.
 
 ---
 
@@ -62,6 +62,31 @@ max_subsystems = 4
 [labels]
 security = ["src/auth/**", ".github/workflows/**"]
 docs = ["docs/**", "*.md"]
+
+# Optional repository-level review execution defaults (same schema as ~/.config/anvil-review/config.toml,
+# minus operator-only `sandbox_backend` and `disabled_harnesses`). Read strictly from base_sha.
+[defaults]
+harness = "pi"
+model = "anvil/llm.primary"
+effort = "low"
+concurrency_preset = "local-serialized"
+adjudicator_harness = "agy"
+adjudicator_model = "gemini-4-neon-high"
+adjudicator_effort = "high"
+fallback_harness = "codex"
+fallback_model = "gpt-6.3-astra"
+fallback_effort = "medium"
+escalation_stage_model = "anvil/llm.heavy"
+evidence_provenance = false
+verification_plan = false
+strict_specialists = false
+include_language_hints = true
+timeout = 300
+tier = "auto"
+
+[defaults.tiers.deep]
+effort = "medium"
+timeout = 420
 ```
 
 Invalid values never abort a review: the loader records a `policy_config_invalid_field` warning and falls back to the default for that key.
@@ -84,6 +109,7 @@ Invalid values never abort a review: the loader records a `policy_config_invalid
 | `charter_gate.tiers` | `list[str]` | `["light", "standard", "deep"]` | Subset of `{"light", "standard", "deep"}` on which `charter_gate` runs when enabled. |
 | `charter_gate.max_subsystems` | `int \| null` | `None` | Optional positive integer threshold surfaced to Stage 0.5 when assessing surface spread across subsystems. |
 | `labels` | `table[str, list[str]]` | `{}` | Optional `[labels]` map of PR label name (`<= 50` chars, no control chars) to non-empty path-glob lists matched against `active_files` (`classify_labels`). |
+| `defaults` | `table` | `{}` | Optional repository-level execution defaults (`harness`, `model`, `effort`, `concurrency_preset`, `adjudicator_harness`, `adjudicator_model`, `adjudicator_effort`, `fallback_harness`, `fallback_model`, `fallback_effort`, `escalation_stage_model`, `evidence_provenance`, `verification_plan`, `strict_specialists`, `include_language_hints`, `timeout`, `tier`) plus `[defaults.tiers.{light,standard,deep}]`. Operator-only keys (`sandbox_backend`, `disabled_harnesses`) and `host` harnesses are rejected with warnings (`policy_config_operator_only_field` / `policy_config_invalid_field`). |
 
 Threshold invariant: `light_max_lines <= deep_min_lines` and `light_max_files <= deep_min_files`; violations fall back to defaults with a `policy_config_invalid_field` warning.
 
@@ -119,9 +145,9 @@ This prose is treated as untrusted data, not instructions. `prompts.py` strips c
 
 ---
 
-## Operator Defaults (`~/.config/anvil-review/config.toml`)
+## Operator Defaults (`~/.config/anvil-review/config.toml`) & Precedence
 
-Operator-wide CLI defaults live outside any target repository in `~/.config/anvil-review/config.toml` (overridden by `ANVIL_REVIEW_CONFIG` or `XDG_CONFIG_HOME/anvil-review/config.toml`, and disabled via `--no-user-config` or `ANVIL_REVIEW_NO_USER_CONFIG=1`). `anvil-review run` never reads default harnesses, models, or adjudicators from `.anvil-review.toml`.
+Operator-wide CLI defaults live outside any target repository in `~/.config/anvil-review/config.toml` (overridden by `ANVIL_REVIEW_CONFIG` or `XDG_CONFIG_HOME/anvil-review/config.toml`, and disabled via `--no-user-config` or `ANVIL_REVIEW_NO_USER_CONFIG=1`). Repository `[defaults]` live in `base_sha:.anvil-review.toml` (disabled via `--no-repo-config` or `ANVIL_REVIEW_NO_REPO_CONFIG=1`).
 
 ```toml
 [defaults]
@@ -136,6 +162,11 @@ adjudicator_effort = "high"
 fallback_harness = "codex"
 fallback_model = "gpt-6.3-astra"
 fallback_effort = "medium"
+escalation_stage_model = "anvil/llm.heavy"
+evidence_provenance = false
+verification_plan = false
+strict_specialists = false
+include_language_hints = true
 disabled_harnesses = ["claude"]
 timeout = 300
 tier = "auto"
@@ -151,7 +182,26 @@ effort = "medium"
 timeout = 420
 ```
 
-Explicit CLI flags override operator config defaults (for example, `--max-workers` keeps `concurrency_preset` untouched unless explicitly overridden, and `--harness mock` or `--harness host` bypasses config defaults completely). `ANVIL_REVIEW_MODEL` overrides `[defaults].model`. Specifying `--harness <other>` never inherits a `[defaults].model` or `[defaults].fallback_harness` meant for a different harness, and setting `[defaults].model` without `[defaults].harness` only binds to the default `claude` harness. Likewise, `[defaults].fallback_model` and `[defaults].fallback_effort` only apply when the effective `--fallback-harness` matches `[defaults].fallback_harness`. `[defaults].disabled_harnesses` is global (not allowed inside `[defaults.tiers.*]`) and blocks listed harnesses across `run`, `serve`, `eval`, and `compare` (and marks them `"disabled": true` in `anvil-review harnesses --json`) unless `--no-user-config` or `ANVIL_REVIEW_NO_USER_CONFIG=1` is set.
+**Resolution order on `anvil-review run` (lowest to highest):**
+
+1. Built-in CLI defaults.
+2. Global `~/.config/anvil-review/config.toml` `[defaults]` -> `[defaults.tiers.<resolved_tier>]`.
+3. Repository `base_sha:.anvil-review.toml` `[defaults]` -> `[defaults.tiers.<resolved_tier>]`.
+4. Environment variables (`ANVIL_REVIEW_MODEL`, `ANVIL_REVIEW_MODEL_<HARNESS>`).
+5. Explicit CLI flags.
+
+**Resolution order on `anvil-review serve` (lowest to highest):**
+
+1. Server startup CLI flags / environment variables (the daemon's multi-repo baseline).
+2. Repository `base_sha:.anvil-review.toml` `[defaults]` -> `[defaults.tiers.<resolved_tier>]` (unless `--no-repo-config` or `ANVIL_REVIEW_NO_REPO_CONFIG=1` is set).
+3. Per-PR trigger overrides (such as `@anvil-review deep` or `@anvil-review test-plan`).
+
+**Operator-only guardrails and cross-harness isolation:**
+
+- `disabled_harnesses` and `sandbox_backend` are strictly operator-only and ignored with a `policy_config_operator_only_field` warning if present in `.anvil-review.toml`. Global `disabled_harnesses` continues to block any matching harness requested by a repository across `run` and `serve` (and marks them `"disabled": true` in `anvil-review harnesses --json`) unless `--no-user-config` or `ANVIL_REVIEW_NO_USER_CONFIG=1` is set.
+- `host` is rejected in `.anvil-review.toml` for `harness`, `adjudicator_harness`, and `fallback_harness`. In `serve`, a repository switching from a `mock`-configured server to a non-`mock` harness still fails closed under `external_review_requires_openshell` unless `--sandbox-backend openshell` or `--allow-unsandboxed-reviews` is configured by the operator.
+- Switching `harness`, `adjudicator_harness`, or `fallback_harness` across layers (global -> repo -> tier -> CLI) clears lower-layer model/effort/escalation/fallback settings scoped to the previous harness so incompatible model IDs never leak across harnesses, while preserving an explicitly configured independent `adjudicator_harness`.
+- On `anvil-review run`, explicit `--max-workers` keeps `concurrency_preset` untouched unless explicitly overridden, `--harness mock` or `--harness host` bypasses config defaults completely, and `ANVIL_REVIEW_MODEL` overrides `[defaults].model`.
 
 ---
 
@@ -161,7 +211,7 @@ Configure the reader URL (`--public-base-url`) on the service. To upload reports
 
 ## Model and Effort Pinning
 
-Model, harness, and reasoning-effort bindings come exclusively from operator CLI flags or operator environment variables—**never** from `.anvil-review.toml` or any repository file—to prevent untrusted branches from downgrading reviewer capability or redirecting inference requests:
+Model, harness, and reasoning-effort bindings come from operator CLI flags, environment variables, `~/.config/anvil-review/config.toml`, or repository `base_sha:.anvil-review.toml` `[defaults]` (never from an unmerged PR head, and always constrained by operator `disabled_harnesses` and sandboxing rules):
 
 - **Precedence per stage `(stage, resolved_harness)`:**
   1. `--stage-model STAGE=MODEL` (`stage_models[stage]`)
@@ -204,6 +254,7 @@ anvil-review run \
 | --- | --- | --- |
 | `ANVIL_REVIEW_CONFIG` | `run`, `serve`, `eval`, `compare`, `harnesses` | Override operator config TOML path (default `~/.config/anvil-review/config.toml`). |
 | `ANVIL_REVIEW_NO_USER_CONFIG` | `run`, `serve`, `eval`, `compare`, `harnesses` | Disable operator config loading when set to `1`/`true`/`yes` (`--no-user-config`). |
+| `ANVIL_REVIEW_NO_REPO_CONFIG` | `run`, `serve` | Disable repository `base_sha:.anvil-review.toml` `[defaults]` overrides when set to `1`/`true`/`yes` (`--no-repo-config`). |
 | `ANVIL_REVIEW_MODEL` | `run`, `serve`, `eval` | Default model for `--harness` (overridden by `--model`). |
 | `ANVIL_REVIEW_MODEL_<HARNESS>` | `run`, `serve`, `eval` | Per-harness model pin (overridden by `--harness-model`). |
 | `ANVIL_REVIEW_WEBHOOK_SECRET` | `serve`, `webhook-check` | GitHub webhook HMAC secret (name configurable with `--webhook-secret-env` / `--secret-env`). |

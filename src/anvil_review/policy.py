@@ -11,6 +11,8 @@ import subprocess
 import tomllib
 from typing import Any
 
+from .user_config import UserReviewDefaults, parse_repo_review_defaults
+
 
 MAX_POLICY_FILE_BYTES = 8192
 MAX_POLICY_TOTAL_BYTES = 16384
@@ -123,6 +125,7 @@ class RepoPolicy:
     charter_excerpt: str = ""
     charter_gate: CharterGateConfig = field(default_factory=CharterGateConfig)
     label_rules: dict[str, list[str]] = field(default_factory=dict)
+    defaults: UserReviewDefaults = field(default_factory=UserReviewDefaults)
 
     def is_ignored(self, relpath: str) -> bool:
         """Return True when ``relpath`` matches any configured ignore glob pattern."""
@@ -687,6 +690,7 @@ def _parse_policy_toml(
     list[ContractDocRule],
     CharterGateConfig,
     dict[str, list[str]],
+    UserReviewDefaults,
 ]:
     ignore_paths: list[str] = []
     suppressions: list[SuppressionRule] = []
@@ -696,6 +700,7 @@ def _parse_policy_toml(
     contract_docs: list[ContractDocRule] = []
     charter_gate = CharterGateConfig()
     label_rules: dict[str, list[str]] = {}
+    defaults = UserReviewDefaults()
 
     try:
         toml_text = raw_bytes.decode("utf-8")
@@ -713,6 +718,7 @@ def _parse_policy_toml(
             contract_docs,
             charter_gate,
             label_rules,
+            defaults,
         )
 
     try:
@@ -731,6 +737,7 @@ def _parse_policy_toml(
             contract_docs,
             charter_gate,
             label_rules,
+            defaults,
         )
 
     known_top_level = {
@@ -742,6 +749,7 @@ def _parse_policy_toml(
         "contract_docs",
         "charter_gate",
         "labels",
+        "defaults",
     }
     for key in sorted(set(parsed) - known_top_level):
         warnings.append(
@@ -766,6 +774,8 @@ def _parse_policy_toml(
         charter_gate = _parse_charter_gate(parsed["charter_gate"], warnings)
     if "labels" in parsed:
         label_rules = _parse_labels(parsed["labels"], warnings)
+    if "defaults" in parsed:
+        defaults = parse_repo_review_defaults(parsed["defaults"], warnings)
 
     return (
         ignore_paths,
@@ -776,6 +786,7 @@ def _parse_policy_toml(
         contract_docs,
         charter_gate,
         label_rules,
+        defaults,
     )
 
 
@@ -1061,6 +1072,7 @@ def load_repo_policy(
     contract_docs: list[ContractDocRule] = []
     charter_gate = CharterGateConfig()
     label_rules: dict[str, list[str]] = {}
+    defaults = UserReviewDefaults()
 
     config_bytes, config_warning = _read_blob_from_base(
         repo_path, base_sha, CONFIG_FILENAME
@@ -1077,6 +1089,7 @@ def load_repo_policy(
             contract_docs,
             charter_gate,
             label_rules,
+            defaults,
         ) = _parse_policy_toml(config_bytes, warnings)
 
     workflow_files = _list_workflow_files_from_base(repo_path, base_sha)
@@ -1127,6 +1140,7 @@ def load_repo_policy(
         contract_docs=contract_docs,
         charter_gate=charter_gate,
         label_rules=label_rules,
+        defaults=defaults,
     )
 
     if active_files is not None:

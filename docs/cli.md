@@ -133,6 +133,7 @@ Run adversarial review and render Case File.
 | `--host-dir HOST_DIR` | `None` | Work-order directory for `host`-delegated stages (default: `<out>/.host`; must be outside `--repo` and must not equal or enclose `--repo` or `--out`). |
 | `--trust {trusted,untrusted}` | `"trusted"` | Input trust classification (`untrusted` rejects `--harness host` with exit `2`). |
 | `--no-user-config` | `False` | Ignore operator defaults from `~/.config/anvil-review/config.toml` (`ANVIL_REVIEW_NO_USER_CONFIG=1`). |
+| `--no-repo-config` | `False` | Ignore repository `[defaults]` execution settings from `base_sha:.anvil-review.toml` (`ANVIL_REVIEW_NO_REPO_CONFIG=1`). |
 | `--json` | `False` | Emit JSON summary. |
 
 ### `anvil-review render`
@@ -219,6 +220,7 @@ Run loopback webhook listener, Case File server, and queue coordinator.
 | `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds when using the default `--harness`. |
 | `--check-config` | `False` | Validate configuration (OpenShell enforcement, `host` harness rejection, model pinning, and GitHub App credentials) and exit without binding ports (`2` on invalid config). |
 | `--no-user-config` | `False` | Ignore operator config (`~/.config/anvil-review/config.toml`). |
+| `--no-repo-config` | `False` | Ignore repository `[defaults]` execution settings from `base_sha:.anvil-review.toml` (`ANVIL_REVIEW_NO_REPO_CONFIG=1`). |
 | `--json` | `False` | Emit JSON output. |
 
 ### `anvil-review eval`

@@ -94,7 +94,7 @@ from .pipeline import (
     resolve_concurrency_settings,
     run_review_pipeline,
 )
-from .policy import load_repo_policy
+from .policy import RepoPolicy, load_repo_policy
 from .profile import format_profile_text, profile_case_dir, profile_eval_receipt
 from .prompts import TIER_SPECIALISTS
 from .queue_store import QueueStore
@@ -102,9 +102,12 @@ from .redact import redact_data, redact_text
 from .render import render_case_bundle
 from .sandbox import SandboxConfig, SandboxError
 from .user_config import (
+    UserReviewDefaults,
     load_user_review_defaults,
     reject_disabled_harnesses,
     resolve_defaults_for_tier,
+    resolve_merged_defaults_for_tier,
+    resolve_no_repo_config,
     resolve_user_config_path,
 )
 from .validate import (
@@ -660,6 +663,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--escalation-stage-model",
         default=None,
+        action=_TrackExplicitAction,
         help="Optional escalated model for Stage 3 verifier_judge on medium_high risk rounds",
     )
     p_run.add_argument(
@@ -684,6 +688,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
+    p_run.add_argument(
+        "--no-repo-config",
+        action="store_true",
+        default=False,
+        help="Ignore [defaults] execution settings from repository base_sha:.anvil-review.toml",
     )
     p_run.add_argument("--json", action="store_true", help="Emit JSON summary")
 
@@ -870,6 +880,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Ignore operator defaults from ~/.config/anvil-review/config.toml",
+    )
+    p_srv.add_argument(
+        "--no-repo-config",
+        action="store_true",
+        default=False,
+        help="Ignore [defaults] execution settings from repository base_sha:.anvil-review.toml",
     )
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -1186,6 +1202,10 @@ def build_serve_runtime(args: argparse.Namespace) -> ServeRuntime:
         include_repo_activity=not args.no_repo_activity,
         bot_mention=app_config.bot_mention,
         escalation_stage_model=getattr(args, "escalation_stage_model", None),
+        disabled_harnesses=disabled_harnesses,
+        use_repo_defaults=not (
+            bool(getattr(args, "no_repo_config", False)) or resolve_no_repo_config()
+        ),
     )
 
     client: GitHubAppClient | None = None
@@ -1262,6 +1282,7 @@ def _serve_config_summary(runtime: ServeRuntime) -> dict[str, Any]:
         "stage_efforts": runtime.coordinator_config.stage_efforts or {},
         "allow_default_model": runtime.coordinator_config.allow_default_model,
         "escalation_stage_model": runtime.coordinator_config.escalation_stage_model,
+        "use_repo_defaults": runtime.coordinator_config.use_repo_defaults,
         "github_configured": runtime.github_configured,
         "app_id": runtime.app_config.app_id or None,
         "api_base_url": runtime.client.api_base_url if runtime.client is not None else None,
@@ -1573,12 +1594,26 @@ def _handle_init(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+def _load_repo_policy_for_run_defaults(args: argparse.Namespace) -> RepoPolicy | None:
+    if bool(getattr(args, "no_repo_config", False)) or resolve_no_repo_config():
+        return None
+    repo = getattr(args, "repo", None)
+    base_ref = getattr(args, "base", None)
+    if not repo or not base_ref:
+        return None
+    try:
+        return load_repo_policy(repo, str(base_ref))
+    except Exception:
+        return None
+
+
 def _resolve_tier_for_user_defaults(
     args: argparse.Namespace,
-    tier_overrides: Mapping[str, Any],
+    has_tier_overrides: bool,
     base_tier: str,
+    repo_policy: RepoPolicy | None = None,
 ) -> str:
-    if base_tier != "auto" or not tier_overrides:
+    if base_tier != "auto" or not has_tier_overrides:
         return base_tier
     repo = getattr(args, "repo", None)
     base_ref = getattr(args, "base", None)
@@ -1587,7 +1622,11 @@ def _resolve_tier_for_user_defaults(
         return base_tier
     try:
         diff_ctx = collect_diff_context(repo, str(base_ref), str(head_ref))
-        policy = load_repo_policy(repo, diff_ctx.base_sha or str(base_ref))
+        policy = (
+            repo_policy
+            if repo_policy is not None
+            else load_repo_policy(repo, diff_ctx.base_sha or str(base_ref))
+        )
         resolved_tier, _, _, _ = _resolve_tier_and_diff_summary("auto", diff_ctx, policy)
         return resolved_tier
     except Exception:
@@ -1595,24 +1634,35 @@ def _resolve_tier_for_user_defaults(
 
 
 def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
-    if getattr(args, "no_user_config", False):
-        return
     if (
         getattr(args, "_harness_explicit", False)
         and str(args.harness).strip().lower() in {"mock", "host"}
     ):
         return
 
-    user_cfg = load_user_review_defaults()
+    user_cfg = (
+        UserReviewDefaults()
+        if getattr(args, "no_user_config", False)
+        else load_user_review_defaults()
+    )
+    repo_policy = _load_repo_policy_for_run_defaults(args)
+    repo_cfg = repo_policy.defaults if repo_policy is not None else UserReviewDefaults()
+    if user_cfg.is_empty() and repo_cfg.is_empty():
+        return
+
     effective_tier = (
         args.tier
         if getattr(args, "_tier_explicit", False)
-        else (user_cfg.tier or args.tier)
+        else (repo_cfg.tier or user_cfg.tier or args.tier)
     )
+    has_tier_overrides = bool(user_cfg.tier_overrides or repo_cfg.tier_overrides)
     resolved_tier = _resolve_tier_for_user_defaults(
-        args, user_cfg.tier_overrides, str(effective_tier)
+        args,
+        has_tier_overrides,
+        str(effective_tier),
+        repo_policy=repo_policy,
     )
-    eff = resolve_defaults_for_tier(user_cfg, resolved_tier)
+    eff = resolve_merged_defaults_for_tier(user_cfg, repo_cfg, resolved_tier)
     if not eff:
         return
 
@@ -1628,6 +1678,14 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
         args.concurrency_preset = eff["concurrency_preset"]
     if not getattr(args, "_sandbox_backend_explicit", False) and "sandbox_backend" in eff:
         args.sandbox_backend = eff["sandbox_backend"]
+    if not getattr(args, "evidence_provenance", False) and eff.get("evidence_provenance") is True:
+        args.evidence_provenance = True
+    if not getattr(args, "verification_plan", False) and eff.get("verification_plan") is True:
+        args.verification_plan = True
+    if not getattr(args, "strict_specialists", False) and eff.get("strict_specialists") is True:
+        args.strict_specialists = True
+    if not getattr(args, "no_language_hints", False) and eff.get("include_language_hints") is False:
+        args.no_language_hints = True
 
     cli_stage_harnesses = _parse_stage_overrides(getattr(args, "stage_harness", ()))
     has_cli_host_stage = any(
@@ -1649,6 +1707,11 @@ def _apply_user_defaults_to_run_args(args: argparse.Namespace) -> None:
             args.model = eff["model"]
         if not getattr(args, "_effort_explicit", False) and "effort" in eff:
             args.effort = eff["effort"]
+        if (
+            not getattr(args, "_escalation_stage_model_explicit", False)
+            and "escalation_stage_model" in eff
+        ):
+            args.escalation_stage_model = eff["escalation_stage_model"]
         if not has_cli_host_stage:
             if (
                 not getattr(args, "_fallback_harness_explicit", False)

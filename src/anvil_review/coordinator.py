@@ -20,7 +20,7 @@ import urllib.parse
 
 from .case_upload import upload_case, validate_case_remote
 from .case_store import load_case, load_or_create_case, load_round_record, save_case
-from .git_context import _validate_git_ref
+from .git_context import _validate_git_ref, collect_diff_context
 from .github_app import (
     extract_finding_fingerprint,
     extract_review_comment_metadata,
@@ -40,12 +40,16 @@ from .harnesses import (
 from .pipeline import (
     _append_schema_instructions,
     _make_stage_command_executor,
+    _resolve_tier_and_diff_summary,
     _run_stage,
     _should_pass_sandbox_executor,
+    normalize_concurrency_preset,
+    resolve_concurrency_settings,
     resolve_stage_model,
     run_review_pipeline,
 )
-from .prompts import THREAD_REPLY_SCHEMA, build_thread_reply_prompt
+from .policy import load_repo_policy
+from .prompts import THREAD_REPLY_SCHEMA, TIER_SPECIALISTS, build_thread_reply_prompt
 from .queue_store import (
     ACTIVE_JOB_STATUSES,
     MAX_INTERRUPTED_CLEANUP_ATTEMPTS,
@@ -57,6 +61,11 @@ from .redact import redact_text
 from .render import _sanitize_public_base_url, render_case_bundle
 from .repo_index import RepoIndex
 from .sandbox import OpenShellExecutor, SandboxConfig, SandboxExecutor, create_executor
+from .user_config import (
+    UserReviewDefaults,
+    reject_disabled_harnesses,
+    resolve_merged_defaults_for_tier,
+)
 from .verify import (
     Finding,
     ThreadReplyVerdict,
@@ -255,6 +264,7 @@ class CoordinatorConfig:
     tier: str = "auto"
     timeout_s: int = 300
     stage_max_workers: int = 4
+    concurrency_preset: str = "auto"
     public_base_url: str | None = None
     post_render_command: Sequence[str] | None = None
     post_render_timeout_s: int = 60
@@ -262,11 +272,14 @@ class CoordinatorConfig:
     repo_url_template: str | None = None
     include_language_hints: bool = True
     strict_specialists: bool = False
+    run_evidence_provenance: bool = False
     include_repo_activity: bool = True
     bot_mention: str = "@anvil-review"
     escalation_stage_model: str | None = None
     generate_verification_plan: bool = False
     case_remote: str | None = None
+    disabled_harnesses: tuple[str, ...] = ()
+    use_repo_defaults: bool = True
 
     def __post_init__(self) -> None:
         if self.case_remote is not None:
@@ -290,6 +303,12 @@ class CoordinatorConfig:
             raise ValueError("max_workers must be an integer >= 1")
         if isinstance(self.stage_max_workers, bool) or self.stage_max_workers < 1:
             raise ValueError("stage_max_workers must be an integer >= 1")
+        self.concurrency_preset = normalize_concurrency_preset(self.concurrency_preset)
+        self.disabled_harnesses = tuple(
+            str(item).strip().lower()
+            for item in self.disabled_harnesses
+            if isinstance(item, str) and item.strip()
+        )
         if isinstance(self.timeout_s, bool) or self.timeout_s < 1:
             raise ValueError("timeout_s must be an integer >= 1")
         if isinstance(self.post_render_timeout_s, bool) or self.post_render_timeout_s < 1:
@@ -416,13 +435,25 @@ def validate_coordinator_models(config: CoordinatorConfig) -> None:
         )
 
 
+def _all_harnesses_mock(
+    harness_name: str,
+    fallback_harness: str | None = None,
+    stage_harnesses: Mapping[str, str] | None = None,
+) -> bool:
+    if harness_name != "mock":
+        return False
+    if fallback_harness is not None and fallback_harness != "mock":
+        return False
+    return all(h_name == "mock" for h_name in (stage_harnesses or {}).values())
+
+
 def all_stage_harnesses_mock(config: CoordinatorConfig) -> bool:
     """Return True only when the default harness, fallback harness, and every stage override are 'mock'."""
-    if config.harness_name != "mock":
-        return False
-    if config.fallback_harness is not None and config.fallback_harness != "mock":
-        return False
-    return all(h_name == "mock" for h_name in (config.stage_harnesses or {}).values())
+    return _all_harnesses_mock(
+        config.harness_name,
+        config.fallback_harness,
+        config.stage_harnesses,
+    )
 
 
 def validate_coordinator_sandbox(config: CoordinatorConfig) -> None:
@@ -1773,29 +1804,277 @@ class ReviewCoordinator:
             return None
         return extract_finding_fingerprint(raw_parent.get("body"))
 
-    def _resolve_thread_reply_stage_settings(self) -> tuple[str, str | None, str | None]:
+    def _server_baseline_defaults(self) -> UserReviewDefaults:
         stage_harnesses = self.config.stage_harnesses or {}
+        stage_models = self.config.stage_models or {}
+        stage_efforts = self.config.stage_efforts or {}
+        return UserReviewDefaults(
+            harness=self.config.harness_name,
+            model=self.config.model,
+            effort=self.config.effort,
+            concurrency_preset=self.config.concurrency_preset,
+            adjudicator_harness=stage_harnesses.get("verifier_judge"),
+            adjudicator_model=stage_models.get("verifier_judge"),
+            adjudicator_effort=stage_efforts.get("verifier_judge"),
+            fallback_harness=self.config.fallback_harness,
+            fallback_model=self.config.fallback_model,
+            fallback_effort=self.config.fallback_effort,
+            escalation_stage_model=self.config.escalation_stage_model,
+            evidence_provenance=self.config.run_evidence_provenance,
+            verification_plan=self.config.generate_verification_plan,
+            strict_specialists=self.config.strict_specialists,
+            include_language_hints=self.config.include_language_hints,
+            timeout=self.config.timeout_s,
+            tier=self.config.tier,
+        )
+
+    def _resolve_job_execution_config(
+        self,
+        prepared: PreparedCheckout,
+        job: ReviewJob,
+        *,
+        for_reply: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve per-job execution settings by overlaying ``base_sha:.anvil-review.toml`` ``[defaults]``."""
+        eff_harness = self.config.harness_name
+        eff_model = self.config.model
+        eff_effort = self.config.effort
+        eff_fallback_harness = self.config.fallback_harness
+        eff_fallback_model = self.config.fallback_model
+        eff_fallback_effort = self.config.fallback_effort
+        eff_stage_harnesses: dict[str, str] | None = (
+            dict(self.config.stage_harnesses) if self.config.stage_harnesses else None
+        )
+        eff_stage_models: dict[str, str] | None = (
+            dict(self.config.stage_models) if self.config.stage_models else None
+        )
+        eff_stage_efforts: dict[str, str] | None = (
+            dict(self.config.stage_efforts) if self.config.stage_efforts else None
+        )
+        eff_escalation_model = self.config.escalation_stage_model
+        eff_timeout_s = self.config.timeout_s
+        eff_tier = job.tier_override or self.config.tier
+        eff_concurrency_preset = self.config.concurrency_preset
+        eff_stage_max_workers = self.config.stage_max_workers
+        eff_evidence_provenance = self.config.run_evidence_provenance
+        eff_verification_plan = self.config.generate_verification_plan
+        eff_strict_specialists = self.config.strict_specialists
+        eff_include_language_hints = self.config.include_language_hints
+
+        if self.config.use_repo_defaults:
+            repo_policy = None
+            try:
+                repo_policy = load_repo_policy(prepared.checkout_dir, prepared.base_ref)
+            except (subprocess.CalledProcessError, OSError, ValueError):
+                repo_policy = None
+
+            if repo_policy is not None and not repo_policy.defaults.is_empty():
+                repo_defaults = repo_policy.defaults
+                base_tier = job.tier_override or repo_defaults.tier or self.config.tier
+                resolved_tier = base_tier
+                if not for_reply and base_tier == "auto" and repo_defaults.tier_overrides:
+                    try:
+                        diff_ctx = collect_diff_context(
+                            prepared.checkout_dir, prepared.base_ref, prepared.head_ref
+                        )
+                        resolved_tier, _, _, _ = _resolve_tier_and_diff_summary(
+                            "auto", diff_ctx, repo_policy
+                        )
+                    except Exception:
+                        resolved_tier = base_tier
+
+                merged = resolve_merged_defaults_for_tier(
+                    self._server_baseline_defaults(),
+                    repo_defaults,
+                    resolved_tier,
+                )
+
+                eff_harness = str(merged.get("harness") or self.config.harness_name)
+                eff_model = merged.get("model")
+                eff_effort = merged.get("effort")
+                eff_fallback_harness = merged.get("fallback_harness")
+                eff_fallback_model = merged.get("fallback_model")
+                eff_fallback_effort = merged.get("fallback_effort")
+                eff_escalation_model = merged.get("escalation_stage_model")
+                eff_timeout_s = int(merged.get("timeout", self.config.timeout_s))
+                eff_tier = job.tier_override or str(merged.get("tier") or self.config.tier)
+                eff_concurrency_preset = str(
+                    merged.get("concurrency_preset") or self.config.concurrency_preset
+                )
+                eff_evidence_provenance = bool(
+                    merged.get("evidence_provenance", self.config.run_evidence_provenance)
+                )
+                eff_verification_plan = bool(
+                    merged.get("verification_plan", self.config.generate_verification_plan)
+                )
+                eff_strict_specialists = bool(
+                    merged.get("strict_specialists", self.config.strict_specialists)
+                )
+                eff_include_language_hints = bool(
+                    merged.get("include_language_hints", self.config.include_language_hints)
+                )
+
+                base_sh = self.config.stage_harnesses or {}
+                sh = dict(base_sh)
+                if "adjudicator_harness" in merged:
+                    sh["verifier_judge"] = merged["adjudicator_harness"]
+                else:
+                    sh.pop("verifier_judge", None)
+                eff_stage_harnesses = sh or None
+
+                if eff_harness != self.config.harness_name:
+                    sm = {
+                        k: v
+                        for k, v in (self.config.stage_models or {}).items()
+                        if k in base_sh
+                    }
+                    se = {
+                        k: v
+                        for k, v in (self.config.stage_efforts or {}).items()
+                        if k in base_sh
+                    }
+                else:
+                    sm = dict(self.config.stage_models or {})
+                    se = dict(self.config.stage_efforts or {})
+
+                if "adjudicator_model" in merged:
+                    sm["verifier_judge"] = merged["adjudicator_model"]
+                else:
+                    sm.pop("verifier_judge", None)
+                eff_stage_models = sm or None
+
+                if "adjudicator_effort" in merged:
+                    se["verifier_judge"] = merged["adjudicator_effort"]
+                else:
+                    se.pop("verifier_judge", None)
+                eff_stage_efforts = se or None
+
+        eff_verification_plan = bool(
+            eff_verification_plan
+            or job.action_reason == "issue_comment.test_plan"
+            or getattr(job, "verification_plan_requested", False)
+        )
+
+        # Enforce operator security guardrails on effective job harnesses.
+        reject_host_harness(
+            eff_harness,
+            eff_fallback_harness,
+            stage_harnesses=eff_stage_harnesses,
+            harness_models=self.config.harness_models,
+        )
+        reject_disabled_harnesses(
+            self.config.disabled_harnesses,
+            eff_harness,
+            eff_fallback_harness,
+            stage_harnesses=eff_stage_harnesses,
+        )
+
+        requires_openshell_reject = (
+            self.config.sandbox_backend != "openshell"
+            and not self.config.allow_unsandboxed_reviews
+            and not _all_harnesses_mock(
+                eff_harness, eff_fallback_harness, eff_stage_harnesses
+            )
+        )
+
+        if not requires_openshell_reject and eff_fallback_harness is not None:
+            try:
+                get_harness(eff_fallback_harness)
+            except HarnessError as exc:
+                raise CoordinatorError(str(exc)) from exc
+            if eff_fallback_harness != "mock" and not self.config.allow_default_model:
+                eff_fb_model_resolved = eff_fallback_model or (
+                    self.config.harness_models or {}
+                ).get(eff_fallback_harness)
+                if eff_fb_model_resolved is None:
+                    raise CoordinatorError(
+                        f"Explicit model selection is required for fallback_harness={eff_fallback_harness!r}; "
+                        "set fallback_model in .anvil-review.toml or configure --harness-model/--allow-default-model."
+                    )
+
+        concurrency_stages = (
+            TIER_SPECIALISTS["standard"]
+            if eff_tier == "auto"
+            else TIER_SPECIALISTS.get(eff_tier, ())
+        )
+        eff_stage_max_workers, resolved_preset, _ = resolve_concurrency_settings(
+            max_workers=self.config.stage_max_workers,
+            concurrency_preset=eff_concurrency_preset,
+            stages=concurrency_stages,
+            default_harness=eff_harness,
+            stage_harnesses=eff_stage_harnesses,
+            model=eff_model,
+            harness_models=self.config.harness_models,
+            stage_models=eff_stage_models,
+            explicit_max_workers=(eff_concurrency_preset == "auto"),
+        )
+
+        return {
+            "harness_name": eff_harness,
+            "model": eff_model,
+            "effort": eff_effort,
+            "fallback_harness": eff_fallback_harness,
+            "fallback_model": eff_fallback_model,
+            "fallback_effort": eff_fallback_effort,
+            "stage_harnesses": eff_stage_harnesses,
+            "stage_models": eff_stage_models,
+            "stage_efforts": eff_stage_efforts,
+            "escalation_stage_model": eff_escalation_model,
+            "timeout_s": eff_timeout_s,
+            "tier": eff_tier,
+            "concurrency_preset": resolved_preset,
+            "stage_max_workers": eff_stage_max_workers,
+            "run_evidence_provenance": eff_evidence_provenance,
+            "generate_verification_plan": eff_verification_plan,
+            "strict_specialists": eff_strict_specialists,
+            "include_language_hints": eff_include_language_hints,
+            "requires_openshell_reject": requires_openshell_reject,
+        }
+
+    def _resolve_thread_reply_stage_settings(
+        self,
+        *,
+        job_cfg: Mapping[str, Any] | None = None,
+    ) -> tuple[str, str | None, str | None]:
+        default_harness = (
+            str(job_cfg["harness_name"]) if job_cfg is not None else self.config.harness_name
+        )
+        default_model = job_cfg["model"] if job_cfg is not None else self.config.model
+        default_effort = job_cfg["effort"] if job_cfg is not None else self.config.effort
+        stage_harnesses = (
+            (job_cfg.get("stage_harnesses") or {})
+            if job_cfg is not None
+            else (self.config.stage_harnesses or {})
+        )
         h_name = (
             stage_harnesses.get("thread_reply")
             or stage_harnesses.get("verifier_judge")
-            or self.config.harness_name
+            or default_harness
         )
-        stage_models = dict(self.config.stage_models or {})
+        stage_models = dict(
+            (job_cfg.get("stage_models") or {})
+            if job_cfg is not None
+            else (self.config.stage_models or {})
+        )
         if "thread_reply" not in stage_models and "verifier_judge" in stage_models:
             stage_models["thread_reply"] = stage_models["verifier_judge"]
         eff_model = resolve_stage_model(
             "thread_reply",
             h_name,
-            default_harness=self.config.harness_name,
-            model=self.config.model,
+            default_harness=default_harness,
+            model=default_model,
             harness_models=self.config.harness_models,
             stage_models=stage_models,
         )
-        stage_efforts = self.config.stage_efforts or {}
+        stage_efforts = (
+            (job_cfg.get("stage_efforts") or {})
+            if job_cfg is not None
+            else (self.config.stage_efforts or {})
+        )
         eff_effort = (
             stage_efforts.get("thread_reply")
             or stage_efforts.get("verifier_judge")
-            or self.config.effort
+            or default_effort
         )
         return h_name, eff_model, eff_effort
 
@@ -1870,6 +2149,23 @@ class ReviewCoordinator:
                     notify_publisher=False,
                 )
 
+            job_cfg = self._resolve_job_execution_config(prepared, job, for_reply=True)
+            if job_cfg["requires_openshell_reject"]:
+                reason = (
+                    "external_review_requires_openshell: PR reviews in 'serve' require "
+                    "sandbox_backend='openshell' unless allow_unsandboxed_reviews=True."
+                )
+                return self._finalize_failure(
+                    run,
+                    job,
+                    reason,
+                    case_id=case_id,
+                    details_url=details_url,
+                    publish_lock=publish_lock,
+                    count_unsandboxed_reject=True,
+                    notify_publisher=False,
+                )
+
             sandbox_cfg = self.config.sandbox_config or SandboxConfig(
                 backend=self.config.sandbox_backend
             )
@@ -1884,7 +2180,9 @@ class ReviewCoordinator:
                 sandbox_executor = create_executor(sandbox_cfg)
             run.register_cancel_callback(sandbox_executor.cancel)
 
-            h_name, eff_model, eff_effort = self._resolve_thread_reply_stage_settings()
+            h_name, eff_model, eff_effort = self._resolve_thread_reply_stage_settings(
+                job_cfg=job_cfg
+            )
             harness_instance = self._harness_instances.get(
                 "thread_reply"
             ) or self._harness_instances.get(h_name)
@@ -1898,7 +2196,7 @@ class ReviewCoordinator:
                 harness_name=h_name,
                 model=eff_model,
                 effort=eff_effort,
-                timeout_s=self.config.timeout_s,
+                timeout_s=job_cfg["timeout_s"],
                 sandbox_backend=self.config.sandbox_backend,
                 sandbox_config=sandbox_cfg,
                 executor=sandbox_executor,
@@ -2086,6 +2384,22 @@ class ReviewCoordinator:
 
                 self._ensure_case_record(case_dir, job, case_id, pr_title)
 
+                job_cfg = self._resolve_job_execution_config(prepared, job, for_reply=False)
+                if job_cfg["requires_openshell_reject"]:
+                    reason = (
+                        "external_review_requires_openshell: PR reviews in 'serve' require "
+                        "sandbox_backend='openshell' unless allow_unsandboxed_reviews=True."
+                    )
+                    return self._finalize_failure(
+                        run,
+                        job,
+                        reason,
+                        case_id=case_id,
+                        details_url=details_url,
+                        publish_lock=publish_lock,
+                        count_unsandboxed_reject=True,
+                    )
+
                 sandbox_cfg = self.config.sandbox_config or SandboxConfig(
                     backend=self.config.sandbox_backend
                 )
@@ -2104,42 +2418,38 @@ class ReviewCoordinator:
                     run.cancel(mark_superseded=True)
                     return self._superseded_outcome(job, case_id, details_url)
 
-                effective_tier = job.tier_override or self.config.tier
                 pr_state = self._extract_pr_state(job)
-                run_verification_plan = bool(
-                    self.config.generate_verification_plan
-                    or job.action_reason == "issue_comment.test_plan"
-                    or getattr(job, "verification_plan_requested", False)
-                )
                 raw_result = self._review_runner(
                     repo=prepared.checkout_dir,
                     base_ref=prepared.base_ref,
                     head_ref=prepared.head_ref,
                     out_dir=case_dir,
-                    harness_name=self.config.harness_name,
-                    stage_harnesses=self.config.stage_harnesses,
-                    model=self.config.model,
-                    effort=self.config.effort,
-                    fallback_harness=self.config.fallback_harness,
-                    fallback_model=self.config.fallback_model,
-                    fallback_effort=self.config.fallback_effort,
+                    harness_name=job_cfg["harness_name"],
+                    stage_harnesses=job_cfg["stage_harnesses"],
+                    model=job_cfg["model"],
+                    effort=job_cfg["effort"],
+                    fallback_harness=job_cfg["fallback_harness"],
+                    fallback_model=job_cfg["fallback_model"],
+                    fallback_effort=job_cfg["fallback_effort"],
                     harness_models=self.config.harness_models,
-                    stage_models=self.config.stage_models,
-                    stage_efforts=self.config.stage_efforts,
+                    stage_models=job_cfg["stage_models"],
+                    stage_efforts=job_cfg["stage_efforts"],
                     allow_default_model=self.config.allow_default_model,
-                    escalation_stage_model=self.config.escalation_stage_model,
-                    generate_verification_plan=run_verification_plan,
+                    escalation_stage_model=job_cfg["escalation_stage_model"],
+                    generate_verification_plan=job_cfg["generate_verification_plan"],
                     title=pr_title,
-                    timeout_s=self.config.timeout_s,
-                    max_workers=self.config.stage_max_workers,
-                    tier=effective_tier,
+                    timeout_s=job_cfg["timeout_s"],
+                    max_workers=job_cfg["stage_max_workers"],
+                    concurrency_preset=job_cfg["concurrency_preset"],
+                    tier=job_cfg["tier"],
                     sandbox_backend=self.config.sandbox_backend,
                     sandbox_config=sandbox_cfg,
                     executor=sandbox_executor,
                     cancel_event=run.cancel_event,
-                    include_language_hints=self.config.include_language_hints,
+                    include_language_hints=job_cfg["include_language_hints"],
                     pr_body=pr_body,
-                    strict_specialists=self.config.strict_specialists,
+                    run_evidence_provenance=job_cfg["run_evidence_provenance"],
+                    strict_specialists=job_cfg["strict_specialists"],
                     include_repo_activity=self.config.include_repo_activity,
                     repo_index=self.repo_index,
                     repo_full_name=job.repo_full_name,
