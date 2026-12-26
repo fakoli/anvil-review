@@ -11,8 +11,13 @@ from typing import Any
 
 from .case_store import read_case
 from .eval_harness import compute_latency_percentiles
-from .models import RoundRecord, SCHEMA_VERSION, STAGE_ORDER, StageArtifact
-from .pricing import format_cost_usd, is_local_model, summarize_round_cost
+from .models import RoundRecord, SCHEMA_VERSION, STAGE_ORDER
+from .pricing import (
+    format_cost_usd,
+    is_local_model,
+    resolve_model_pricing,
+    summarize_round_cost,
+)
 
 
 _STAGE_ORDER_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(STAGE_ORDER)}
@@ -43,18 +48,21 @@ def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
         }
     ]
 
+    timed_out_stages: set[str] = set()
     for name in ordered_names:
         art = rnd.stages[name]
         tel = art.telemetry
         model_id = art.resolved_model or art.model
+        model_label = model_id or "default"
 
         if art.exit_code == 124:
+            timed_out_stages.add(name)
             items.append(
                 {
                     "id": "stage_timeout",
                     "severity": "high",
                     "stage": name,
-                    "summary": f"Stage {name} ({art.harness}/{model_id}) timed out (exit 124)",
+                    "summary": f"Stage {name} ({art.harness}/{model_label}) timed out (exit 124)",
                     "detail": f"duration_s={round(art.duration_s, 3)}",
                 }
             )
@@ -71,7 +79,7 @@ def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
                         "severity": "high",
                         "stage": name,
                         "summary": (
-                            f"Stage {name} ({art.harness}/{model_id}) spent {gap_s}s "
+                            f"Stage {name} ({art.harness}/{model_label}) spent {gap_s}s "
                             "in pre-turn CLI/MCP startup overhead"
                         ),
                         "detail": (
@@ -95,7 +103,7 @@ def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
                         "severity": "high",
                         "stage": name,
                         "summary": (
-                            f"Stage {name} ({art.harness}/{model_id}) ran {round(art.duration_s, 1)}s "
+                            f"Stage {name} ({art.harness}/{model_label}) ran {round(art.duration_s, 1)}s "
                             f"at {eff_tps} tok/s with 0 tool calls (likely CLI/MCP startup stall)"
                         ),
                         "detail": (
@@ -105,23 +113,24 @@ def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
                     }
                 )
 
-            if (
-                art.harness not in {"mock", "host"}
-                and not is_local_model(model_id, harness=art.harness)
-                and tel.input_tokens is not None
-                and tel.cost_usd is None
-            ):
-                items.append(
-                    {
-                        "id": "unpriced_cloud_stage",
-                        "severity": "warning",
-                        "stage": name,
-                        "summary": (
-                            f"Cloud stage {name} ({art.harness}/{model_id}) lacks a reference pricing rule"
-                        ),
-                        "detail": "max_cost_usd caps omit stages without pricing coverage",
-                    }
-                )
+        has_reported_cost = tel is not None and tel.cost_usd is not None
+        if (
+            art.harness not in {"mock", "host"}
+            and not is_local_model(model_id, harness=art.harness)
+            and not has_reported_cost
+            and resolve_model_pricing(model_id, harness=art.harness) is None
+        ):
+            items.append(
+                {
+                    "id": "unpriced_cloud_stage",
+                    "severity": "warning",
+                    "stage": name,
+                    "summary": (
+                        f"Cloud stage {name} ({art.harness}/{model_label}) lacks a reference pricing rule"
+                    ),
+                    "detail": "max_cost_usd caps omit stages without pricing coverage",
+                }
+            )
 
     for note in rnd.notes:
         if "fell back from " not in note:
@@ -129,6 +138,8 @@ def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
         match = _SINGLE_QUOTED_STAGE_RE.search(note)
         stage_name = match.group(1) if match else None
         is_timeout = "code 124" in note or "timed out" in note.lower()
+        if is_timeout and stage_name is not None and stage_name in timed_out_stages:
+            continue
         items.append(
             {
                 "id": "stage_timeout" if is_timeout else "stage_fallback",

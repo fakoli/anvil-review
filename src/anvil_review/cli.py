@@ -470,6 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_h.add_argument(
         "--base",
         default="HEAD",
+        action=_TrackExplicitAction,
         help="Base git ref/SHA when --repo is passed with --doctor (default: HEAD)",
     )
     p_h.add_argument(
@@ -487,6 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mcp-timeout",
         type=float,
         default=3.0,
+        action=_TrackExplicitAction,
         help="Per-server headless MCP handshake timeout in seconds (default: 3.0, --doctor only)",
     )
     p_h.add_argument(
@@ -505,6 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--canary-timeout",
         type=int,
         default=45,
+        action=_TrackExplicitAction,
         help="Per-role timeout in seconds for --canary (default: 45)",
     )
     p_h.add_argument(
@@ -1572,13 +1575,16 @@ def _handle_harnesses(args: argparse.Namespace) -> int:
         doctor_only_used = any(
             (
                 getattr(args, "repo", None) is not None,
-                getattr(args, "base", "HEAD") != "HEAD",
+                bool(getattr(args, "_base_explicit", False))
+                or getattr(args, "base", "HEAD") != "HEAD",
                 getattr(args, "no_repo_config", False),
                 getattr(args, "home_dir", None) is not None,
-                getattr(args, "mcp_timeout", 3.0) != 3.0,
+                bool(getattr(args, "_mcp_timeout_explicit", False))
+                or getattr(args, "mcp_timeout", 3.0) != 3.0,
                 getattr(args, "skip_mcp_probe", False),
                 getattr(args, "canary", False),
-                getattr(args, "canary_timeout", 45) != 45,
+                bool(getattr(args, "_canary_timeout_explicit", False))
+                or getattr(args, "canary_timeout", 45) != 45,
                 getattr(args, "strict", False),
             )
         )
@@ -1608,7 +1614,10 @@ def _handle_harnesses(args: argparse.Namespace) -> int:
                 print(_format_harness_summary_line(name, info))
         return 0
 
-    if not getattr(args, "canary", False) and getattr(args, "canary_timeout", 45) != 45:
+    if not getattr(args, "canary", False) and (
+        bool(getattr(args, "_canary_timeout_explicit", False))
+        or getattr(args, "canary_timeout", 45) != 45
+    ):
         raise ValueError("--canary-timeout requires --canary")
 
     no_user = bool(getattr(args, "no_user_config", False)) or (

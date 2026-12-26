@@ -284,9 +284,17 @@ def test_harnesses_cli_doctor_guardrails_and_mock_canary(
     err = json.loads(capsys.readouterr().err)
     assert "require --doctor" in err["error"]
 
+    # Explicit default values still fail closed without --doctor / --canary.
+    assert main(["harnesses", "--mcp-timeout", "3.0"]) == 2
+    assert "require --doctor" in json.loads(capsys.readouterr().err)["error"]
+    assert main(["harnesses", "--base", "HEAD"]) == 2
+    assert "require --doctor" in json.loads(capsys.readouterr().err)["error"]
+
     assert main(["harnesses", "--doctor", "--canary-timeout", "10"]) == 2
     err2 = json.loads(capsys.readouterr().err)
     assert "requires --canary" in err2["error"]
+    assert main(["harnesses", "--doctor", "--canary-timeout", "45"]) == 2
+    assert "requires --canary" in json.loads(capsys.readouterr().err)["error"]
 
     fake_home = tmp_path / "clean_home"
     cfg_dir = fake_home / ".config" / "anvil-review"
@@ -649,4 +657,42 @@ def test_detect_case_regressions_handles_mixed_none_and_string_models() -> None:
         summary=ReviewSummary(recommendation="Approve"),
     )
     reg = detect_case_regressions(rnd)
-    assert reg["ok"] is True
+    assert [i["id"] for i in reg["items"]] == ["unpriced_cloud_stage"]
+    assert reg["items"][0]["stage"] == "simplicity_scope"
+
+
+def test_detect_case_regressions_unpriced_cloud_without_tokens_and_deduped_timeout() -> None:
+    stages = {
+        "contracts_hygiene": StageArtifact(
+            stage="contracts_hygiene",
+            harness="codex",
+            model="custom-unlisted-cloud-v1",
+            exit_code=124,
+            duration_s=300.0,
+            report_relpath="rounds/round-01/contracts_hygiene.md",
+            telemetry=None,
+        ),
+    }
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-26T00:01:00Z",
+        base_sha="1" * 40,
+        head_sha="2" * 40,
+        prior_head_sha=None,
+        harness="codex",
+        stage_harnesses={"contracts_hygiene": "codex"},
+        stage_models={"contracts_hygiene": "custom-unlisted-cloud-v1"},
+        stage_efforts={"contracts_hygiene": "medium"},
+        stages=stages,
+        summary=ReviewSummary(recommendation="Changes Requested"),
+        notes=[
+            "Stage 2 specialist 'contracts_hygiene' fell back from codex (custom-unlisted-cloud-v1) "
+            "to codex (custom-unlisted-cloud-v1) after failure: Stage contracts_hygiene exited with code 124"
+        ],
+    )
+    reg = detect_case_regressions(rnd)
+    assert reg["ok"] is False
+    timeout_items = [i for i in reg["items"] if i["id"] == "stage_timeout"]
+    unpriced_items = [i for i in reg["items"] if i["id"] == "unpriced_cloud_stage"]
+    assert len(timeout_items) == 1
+    assert len(unpriced_items) == 1

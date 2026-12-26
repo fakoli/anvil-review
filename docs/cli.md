@@ -24,7 +24,7 @@ All subcommands share one exit-code contract:
 | Code | Meaning |
 | --- | --- |
 | `0` | Success. |
-| `1` | Execution or gate failure: a failed review round, a failed webhook check, an eval receipt with `status == "failed"`, a failed `compare --strict` gate, a failed `validate` check, or a runtime error (git, sandbox, harness, GitHub API). |
+| `1` | Execution or gate failure: a failed review round, a failed `harnesses --doctor` check (or warning under `--strict`), a failed webhook check, an eval receipt with `status == "failed"`, a failed `compare --strict` gate, a failed `validate` check, a failed `profile --check-regressions` gate, or a runtime error (git, sandbox, harness, GitHub API). |
 | `2` | Invalid arguments or configuration, including a missing explicit model pin (see [Model pinning](configuration.md#model-and-effort-pinning)) or a `HostProtocolError` / `--trust untrusted` / `openshell` guard failure. |
 | `3` | Host-delegated pause (`run` only): missing or stale host answers emitted `"status": "awaiting_host"` JSON with work-order paths before persisting `case.json`/`round.json` or running `--public-base-url` render. |
 | `130` | Interrupted by `SIGINT`/`SIGTERM` (or cancelled in interactive `anvil-review init`). |
