@@ -97,6 +97,7 @@ class StageTelemetry:
     prompt_chars: int = 0
     output_chars: int = 0
     ttft_s: float | None = None
+    model_duration_s: float | None = None
     turn_count: int | None = None
     tool_call_count: int | None = None
     input_tokens: int | None = None
@@ -129,6 +130,7 @@ class StageTelemetry:
             prompt_chars=max(0, prompt_chars or 0),
             output_chars=max(0, output_chars or 0),
             ttft_s=_nonneg_float_or_none(data.get("ttft_s")),
+            model_duration_s=_nonneg_float_or_none(data.get("model_duration_s")),
             turn_count=_nonneg_int_or_none(data.get("turn_count")),
             tool_call_count=_nonneg_int_or_none(data.get("tool_call_count")),
             input_tokens=_nonneg_int_or_none(data.get("input_tokens")),

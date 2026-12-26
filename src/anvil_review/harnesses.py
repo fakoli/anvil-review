@@ -639,7 +639,7 @@ class ReviewHarness(ABC):
             prompt, system_prompt, json_schema=json_schema
         )
         prompt_chars = len(stdin_text or "")
-        env = build_sanitized_env()
+        env = build_sanitized_env({"ANVIL_REVIEW_HEADLESS": "1"})
         code, stdout, stderr, direct_result = self._execute_command(
             cmd, stdin_text, cwd_path, timeout_s, env, executor
         )
@@ -1367,6 +1367,8 @@ class AgyHarness(ReviewHarness):
 
         tool_calls = 0
         saw_stream = False
+        completed_step_durations: dict[int, float] = {}
+        fallback_step_counter = 0
         last_result_items: list[Mapping[str, Any]] = []
         for obj in objs:
             ev = obj.get("event") or obj.get("type")
@@ -1377,22 +1379,39 @@ class AgyHarness(ReviewHarness):
                     tool_calls += 1
             if obj.get("event") == "step_update":
                 step = obj.get("step_update")
-                step_type = step.get("step_type") if isinstance(step, Mapping) else None
-                if isinstance(step_type, str) and step_type in {
-                    "tool_call",
-                    "tool_use",
-                    "command",
-                    "read_file",
-                    "grep",
-                    "search",
-                    "find",
-                }:
-                    tool_calls += 1
+                if isinstance(step, Mapping):
+                    step_type = step.get("step_type")
+                    if isinstance(step_type, str) and step_type in {
+                        "tool_call",
+                        "tool_use",
+                        "command",
+                        "read_file",
+                        "grep",
+                        "search",
+                        "find",
+                    }:
+                        tool_calls += 1
+                    if step.get("state") == "DONE":
+                        step_dur = _nonneg_float(step.get("duration_seconds"))
+                        if step_dur is not None:
+                            raw_idx = step.get("step_index")
+                            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                                step_key = raw_idx
+                            else:
+                                fallback_step_counter -= 1
+                                step_key = fallback_step_counter
+                            completed_step_durations[step_key] = step_dur
             if obj.get("event") == "result":
                 nested = obj.get("result")
                 last_result_items = [nested, obj] if isinstance(nested, Mapping) else [obj]
             elif obj.get("type") == "result":
                 last_result_items = [obj]
+
+        model_duration_s = (
+            round(sum(completed_step_durations.values()), 3)
+            if completed_step_durations
+            else None
+        )
 
         ttft_s: float | None = None
         turn_count: int | None = None
@@ -1445,6 +1464,7 @@ class AgyHarness(ReviewHarness):
             prompt_chars=prompt_chars,
             output_chars=output_chars,
             ttft_s=ttft_s,
+            model_duration_s=model_duration_s,
             turn_count=turn_count,
             tool_call_count=tool_calls if saw_stream else None,
             input_tokens=inp,

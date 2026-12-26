@@ -197,10 +197,24 @@ def test_pricing_local_and_estimated_rates() -> None:
     assert estimate_stage_cost(tel_local, model="anvil/llm.primary", harness="pi") == (0.0, "local")
 
     helium_rate = resolve_model_pricing("gemini-helium-medium", harness="agy")
+    luna_rate = resolve_model_pricing("gpt-6-luna", harness="codex")
+    reserve_rate = resolve_model_pricing("gpt-reserve", harness="codex")
     neon_rate = resolve_model_pricing("gemini-4-neon-medium", harness="agy")
     astra_rate = resolve_model_pricing("gpt-6.3-astra", harness="codex")
-    assert helium_rate is not None and neon_rate is not None and astra_rate is not None
-    assert helium_rate.input_per_mtok < neon_rate.input_per_mtok < astra_rate.input_per_mtok
+    assert (
+        helium_rate is not None
+        and luna_rate is not None
+        and reserve_rate is not None
+        and neon_rate is not None
+        and astra_rate is not None
+    )
+    assert (
+        helium_rate.input_per_mtok
+        < luna_rate.input_per_mtok
+        < neon_rate.input_per_mtok
+        < astra_rate.input_per_mtok
+    )
+    assert luna_rate == reserve_rate
 
     # Verify cached tokens are charged at cached rate and not double-counted.
     tel = StageTelemetry(input_tokens=100_000, cached_input_tokens=80_000, output_tokens=2_000)
