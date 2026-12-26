@@ -103,6 +103,7 @@ The returned dictionary includes `summary` (`recommendation`, `blockers`, `shoul
 | Symbol | Module | Role |
 | --- | --- | --- |
 | `probe_harnesses()` | `anvil_review.harnesses` | Detects local CLIs (`claude`, `codex`, `agy`, `pi`, `mock`) and capabilities. |
+| `run_harness_doctor(...)` / `format_doctor_text(report)` | `anvil_review.doctor` | Runs zero-LLM headless MCP handshake probes, cold-launcher lint, routing/independence checks, pricing coverage audit, and opt-in `--canary`. |
 | `reject_host_harness(*harness_names, ...)` | `anvil_review.harnesses` | Rejects `host` harness usage outside `run` with `HOST_HARNESS_RUN_ONLY_ERROR`. |
 | `SandboxConfig(...)` / `OpenShellExecutor(...)` | `anvil_review.sandbox` | Configures fail-closed OpenShell `git archive` staging and teardown custody. |
 | `HostSession` / `HostHarness` | `anvil_review.host_harness` | Manages pre-persistence exit-3 pause/resume work orders for `--harness host`. |
@@ -133,8 +134,9 @@ The returned dictionary includes `summary` (`recommendation`, `blockers`, `shoul
 | `build_prior_round_context(...)` | `anvil_review.verify` | Collects open, resolved, suppressed, and dropped claims across rounds (`PriorRoundContext`). |
 | `verify_thread_reply_verdict(raw_output, *, repo, head_sha, ...)` | `anvil_review.verify` | Enforces anti-sycophancy `file:line` unreachability linkage before withdrawing a finding. |
 | `render_case_bundle(case_dir, case, *, public_base_url=None)` | `anvil_review.render` | Renders static `case.html`, `case.md`, `pr-comment.md`, and per-stage `reports/`. |
-| `profile_case_dir(case_dir, *, round_number=None)` | `anvil_review.profile` | Computes critical-path waterfall, straggler skew, tokens, and judge drop ratios offline. |
-| `profile_eval_receipt(receipt_path, *, profile_name=None, top_n=5)` | `anvil_review.profile` | Summarizes offline stage latencies and slowest cases across evaluation receipts. |
+| `profile_case_dir(case_dir, *, round_number=None)` | `anvil_review.profile` | Computes critical-path waterfall, straggler skew, tokens, judge drop ratios, and `regressions` offline. |
+| `detect_case_regressions(rnd)` | `anvil_review.profile` | Detects pre-turn CLI/MCP startup stalls, stage timeouts/fallbacks, parallel cold-cache stampedes, and unpriced cloud stages. |
+| `profile_eval_receipt(receipt_path, *, profile_name=None, top_n=5)` | `anvil_review.profile` | Summarizes offline stage latencies, slowest cases, and latency/failure regressions across evaluation receipts. |
 
 Core prompt schemas and data models in `anvil_review.prompts` and `anvil_review.models`:
 
@@ -170,6 +172,8 @@ import anvil_review
 | `render_comparison_markdown(...)` / `render_comparison_html(...)` / `write_comparison_bundle(...)` | `anvil_review.compare` | Formats and writes `comparison.json`, `comparison.md`, and `comparison.html`. |
 | `validate_corpus_manifest(...)` / `validate_eval_receipt(...)` / `validate_comparison_receipt(...)` / `validate_case_dir(...)` | `anvil_review.validate` | Zero-LLM validation gates returning scored pass/fail JSON reports. |
 | `combine_validation_reports(reports)` | `anvil_review.validate` | Bundles multiple validation reports under `"reports"`. |
+| `run_harness_doctor(...)` / `format_doctor_text(report)` | `anvil_review.doctor` | Audits local harnesses, headless MCP handshakes, launcher anti-patterns, and pricing coverage. |
+| `detect_case_regressions(rnd)` / `profile_case_dir(...)` / `profile_eval_receipt(...)` | `anvil_review.profile` | Profiles Case Files and receipts offline and detects execution regressions. |
 
 ---
 
@@ -247,7 +251,7 @@ Every `validate_*` function returns one scorecard dictionary (multiple targets c
 
 ### Offline profiler output (`profile_case_dir`)
 
-Calling `profile_case_dir` returns `waterfall`, `tokens`, `judge_efficiency`, and `stages`:
+Calling `profile_case_dir` returns `waterfall`, `tokens`, `cost`, `judge_efficiency`, `regressions`, and `stages`:
 
 | Waterfall key | Meaning |
 | --- | --- |

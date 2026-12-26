@@ -51,12 +51,16 @@ _MODEL_PRICING_RULES: tuple[tuple[str, ModelPricing], ...] = (
     ("gemini-3-flash", ModelPricing(0.30, 0.075, 2.50)),
     ("gemini-2.5-pro", ModelPricing(1.25, 0.3125, 10.00)),
     ("gemini-3-pro", ModelPricing(1.25, 0.3125, 10.00)),
-    # OpenAI / Codex families (check nano/mini before general gpt-5/gpt-6)
+    # OpenAI / Codex families (check nano/mini/luna/reserve before general gpt-5/gpt-6)
     ("gpt-6-nano", ModelPricing(0.10, 0.025, 0.40)),
     ("gpt-5-nano", ModelPricing(0.10, 0.025, 0.40)),
     ("gpt-6-mini", ModelPricing(0.40, 0.10, 1.60)),
     ("gpt-5-mini", ModelPricing(0.40, 0.10, 1.60)),
     ("gpt-4.1-mini", ModelPricing(0.40, 0.10, 1.60)),
+    ("gpt-6-luna", ModelPricing(0.40, 0.10, 1.60)),
+    ("gpt-5.6-luna", ModelPricing(0.40, 0.10, 1.60)),
+    ("luna", ModelPricing(0.40, 0.10, 1.60)),
+    ("gpt-reserve", ModelPricing(0.40, 0.10, 1.60)),
     ("gpt-6.3-astra", ModelPricing(2.50, 0.625, 15.00)),
     ("gpt-6-astra", ModelPricing(2.50, 0.625, 15.00)),
     ("gpt-5.6-terra", ModelPricing(2.00, 0.50, 12.00)),
@@ -76,6 +80,9 @@ _MODEL_PRICING_RULES: tuple[tuple[str, ModelPricing], ...] = (
 )
 
 
+_GENERIC_FAMILY_PRICING_NEEDLES: frozenset[str] = frozenset({"gpt-6", "gpt-5"})
+
+
 def is_local_model(model: str | None, harness: str | None = None) -> bool:
     """Return True when the harness/model executes locally at zero API cost."""
     norm_harness = (harness or "").strip().lower()
@@ -89,23 +96,43 @@ def is_local_model(model: str | None, harness: str | None = None) -> bool:
     return any(norm_model.startswith(prefix) for prefix in _LOCAL_MODEL_PREFIXES)
 
 
+def resolve_model_pricing_match(
+    model: str | None,
+    *,
+    harness: str | None = None,
+) -> tuple[str | None, ModelPricing | None]:
+    """Return ``(matched_rule_needle, ModelPricing)`` for ``model``/``harness``."""
+    if is_local_model(model, harness=harness):
+        return "local", ModelPricing(0.0, 0.0, 0.0, is_local=True)
+    norm_model = (model or "").strip().lower()
+    if not norm_model:
+        return None, None
+    # Strip optional provider prefix (e.g., "openai/gpt-6.3-astra" -> "gpt-6.3-astra").
+    short_model = norm_model.split("/", 1)[-1] if "/" in norm_model else norm_model
+    for needle, pricing in _MODEL_PRICING_RULES:
+        if needle in norm_model or needle in short_model:
+            return needle, pricing
+    return None, None
+
+
+def is_generic_pricing_match(
+    model: str | None,
+    *,
+    harness: str | None = None,
+) -> bool:
+    """Return True when ``model`` only matched a generic family catch-all rule."""
+    needle, _ = resolve_model_pricing_match(model, harness=harness)
+    return needle in _GENERIC_FAMILY_PRICING_NEEDLES
+
+
 def resolve_model_pricing(
     model: str | None,
     *,
     harness: str | None = None,
 ) -> ModelPricing | None:
     """Resolve reference USD pricing for ``model``/``harness``, or None if unknown."""
-    if is_local_model(model, harness=harness):
-        return ModelPricing(0.0, 0.0, 0.0, is_local=True)
-    norm_model = (model or "").strip().lower()
-    if not norm_model:
-        return None
-    # Strip optional provider prefix (e.g., "openai/gpt-6.3-astra" -> "gpt-6.3-astra").
-    short_model = norm_model.split("/", 1)[-1] if "/" in norm_model else norm_model
-    for needle, pricing in _MODEL_PRICING_RULES:
-        if needle in norm_model or needle in short_model:
-            return pricing
-    return None
+    _, pricing = resolve_model_pricing_match(model, harness=harness)
+    return pricing
 
 
 def estimate_stage_cost(

@@ -6,15 +6,187 @@ from collections.abc import Mapping
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 from .case_store import read_case
 from .eval_harness import compute_latency_percentiles
-from .models import RoundRecord, SCHEMA_VERSION, STAGE_ORDER
-from .pricing import format_cost_usd, summarize_round_cost
+from .models import RoundRecord, SCHEMA_VERSION, STAGE_ORDER, StageArtifact
+from .pricing import format_cost_usd, is_local_model, summarize_round_cost
 
 
 _STAGE_ORDER_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(STAGE_ORDER)}
+_SINGLE_QUOTED_STAGE_RE = re.compile(r"'([a-z0-9_]+)'")
+_PRE_TURN_STALL_GAP_S = 15.0
+_HEURISTIC_STALL_MIN_DURATION_S = 180.0
+_HEURISTIC_STALL_MAX_TPS = 15.0
+_CACHE_STAMPEDE_MIN_SPECIALISTS = 3
+_CACHE_STAMPEDE_MIN_INPUT_TOKENS = 20_000
+_CACHE_STAMPEDE_MAX_HIT_RATIO = 0.05
+
+
+def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
+    """Detect zero-LLM execution regressions (MCP/CLI stalls, timeouts, cache stampedes)."""
+    ordered_names = _ordered_stage_names(rnd.stages)
+    items: list[dict[str, Any]] = []
+
+    specialist_names = [
+        n
+        for n in ordered_names
+        if n
+        not in {
+            "charter_gate",
+            "explorer",
+            "evidence_provenance",
+            "verifier_judge",
+            "verification_plan",
+        }
+    ]
+
+    for name in ordered_names:
+        art = rnd.stages[name]
+        tel = art.telemetry
+        model_id = art.resolved_model or art.model
+
+        if art.exit_code == 124:
+            items.append(
+                {
+                    "id": "stage_timeout",
+                    "severity": "high",
+                    "stage": name,
+                    "summary": f"Stage {name} ({art.harness}/{model_id}) timed out (exit 124)",
+                    "detail": f"duration_s={round(art.duration_s, 3)}",
+                }
+            )
+
+        if tel is not None:
+            if (
+                tel.model_duration_s is not None
+                and art.duration_s - tel.model_duration_s > _PRE_TURN_STALL_GAP_S
+            ):
+                gap_s = round(art.duration_s - tel.model_duration_s, 3)
+                items.append(
+                    {
+                        "id": "pre_turn_stall",
+                        "severity": "high",
+                        "stage": name,
+                        "summary": (
+                            f"Stage {name} ({art.harness}/{model_id}) spent {gap_s}s "
+                            "in pre-turn CLI/MCP startup overhead"
+                        ),
+                        "detail": (
+                            f"duration_s={round(art.duration_s, 3)}, "
+                            f"model_duration_s={tel.model_duration_s}, gap_s={gap_s}"
+                        ),
+                    }
+                )
+            elif (
+                tel.model_duration_s is None
+                and art.duration_s >= _HEURISTIC_STALL_MIN_DURATION_S
+                and (tel.tool_call_count or 0) == 0
+                and tel.output_tokens is not None
+                and tel.output_tokens > 0
+                and (tel.output_tokens / art.duration_s) < _HEURISTIC_STALL_MAX_TPS
+            ):
+                eff_tps = round(tel.output_tokens / art.duration_s, 2)
+                items.append(
+                    {
+                        "id": "pre_turn_stall",
+                        "severity": "high",
+                        "stage": name,
+                        "summary": (
+                            f"Stage {name} ({art.harness}/{model_id}) ran {round(art.duration_s, 1)}s "
+                            f"at {eff_tps} tok/s with 0 tool calls (likely CLI/MCP startup stall)"
+                        ),
+                        "detail": (
+                            f"duration_s={round(art.duration_s, 3)}, "
+                            f"output_tokens={tel.output_tokens}, effective_tok_per_s={eff_tps}"
+                        ),
+                    }
+                )
+
+            if (
+                art.harness not in {"mock", "host"}
+                and not is_local_model(model_id, harness=art.harness)
+                and tel.input_tokens is not None
+                and tel.cost_usd is None
+            ):
+                items.append(
+                    {
+                        "id": "unpriced_cloud_stage",
+                        "severity": "warning",
+                        "stage": name,
+                        "summary": (
+                            f"Cloud stage {name} ({art.harness}/{model_id}) lacks a reference pricing rule"
+                        ),
+                        "detail": "max_cost_usd caps omit stages without pricing coverage",
+                    }
+                )
+
+    for note in rnd.notes:
+        if "fell back from " not in note:
+            continue
+        match = _SINGLE_QUOTED_STAGE_RE.search(note)
+        stage_name = match.group(1) if match else None
+        is_timeout = "code 124" in note or "timed out" in note.lower()
+        items.append(
+            {
+                "id": "stage_timeout" if is_timeout else "stage_fallback",
+                "severity": "high" if is_timeout else "warning",
+                "stage": stage_name,
+                "summary": (
+                    f"Stage {stage_name or 'unknown'} timed out before falling back"
+                    if is_timeout
+                    else f"Stage {stage_name or 'unknown'} fell back to secondary harness"
+                ),
+                "detail": note,
+            }
+        )
+
+    by_target: dict[tuple[str, str | None], list[str]] = {}
+    for name in specialist_names:
+        art = rnd.stages[name]
+        if art.exit_code != 0:
+            continue
+        by_target.setdefault((art.harness, art.resolved_model or art.model), []).append(name)
+
+    for (h_name, m_name), group_stages in sorted(by_target.items()):
+        if len(group_stages) < _CACHE_STAMPEDE_MIN_SPECIALISTS:
+            continue
+        cold_members: list[str] = []
+        for s_name in group_stages:
+            tel = rnd.stages[s_name].telemetry
+            if (
+                tel is not None
+                and tel.input_tokens is not None
+                and tel.input_tokens >= _CACHE_STAMPEDE_MIN_INPUT_TOKENS
+                and tel.cached_input_tokens is not None
+                and (tel.cached_input_tokens / tel.input_tokens) < _CACHE_STAMPEDE_MAX_HIT_RATIO
+            ):
+                cold_members.append(s_name)
+        if len(cold_members) >= _CACHE_STAMPEDE_MIN_SPECIALISTS:
+            items.append(
+                {
+                    "id": "parallel_cold_cache_stampede",
+                    "severity": "warning",
+                    "stage": None,
+                    "summary": (
+                        f"{len(cold_members)} concurrent Stage 2 specialists on {h_name}/{m_name} "
+                        "prefilled cold (<5% prefix cache reuse)"
+                    ),
+                    "detail": f"stages={', '.join(cold_members)}",
+                }
+            )
+
+    high_count = sum(1 for item in items if item["severity"] == "high")
+    warning_count = sum(1 for item in items if item["severity"] == "warning")
+    return {
+        "ok": len(items) == 0,
+        "count": len(items),
+        "high_count": high_count,
+        "warning_count": warning_count,
+        "items": items,
+    }
 
 
 def _ordered_stage_names(stages: Mapping[str, Any]) -> list[str]:
@@ -327,6 +499,7 @@ def profile_case_dir(
             dropped_deterministic=rnd.summary.dropped_deterministic,
             suppressed=rnd.summary.suppressed,
         ),
+        "regressions": detect_case_regressions(rnd),
         "stages": stage_rows,
     }
 
@@ -650,6 +823,31 @@ def profile_eval_receipt(
             )
         profiles_out[sel_name] = _summarize_eval_profile(sel_name, raw, top_n=top_n)
 
+    eval_reg_items: list[dict[str, Any]] = []
+    for pname, pdata in profiles_out.items():
+        fc = int(pdata.get("failed_cases") or 0)
+        if fc > 0:
+            eval_reg_items.append(
+                {
+                    "id": "eval_failed_cases",
+                    "severity": "high",
+                    "stage": pname,
+                    "summary": f"Eval profile {pname} recorded {fc} failed case(s)",
+                    "detail": f"failed_cases={fc}",
+                }
+            )
+        p50_val = pdata.get("p50_latency_s")
+        if isinstance(p50_val, (int, float)) and not isinstance(p50_val, bool) and p50_val > 360:
+            eval_reg_items.append(
+                {
+                    "id": "eval_p50_latency_regression",
+                    "severity": "high",
+                    "stage": pname,
+                    "summary": f"Eval profile {pname} p50 latency ({p50_val}s) exceeds 360s budget",
+                    "detail": f"p50_latency_s={p50_val}",
+                }
+            )
+
     corpus = raw.get("corpus")
     return {
         "schema_version": SCHEMA_VERSION,
@@ -659,6 +857,13 @@ def profile_eval_receipt(
         "status": raw.get("status"),
         "corpus": dict(corpus) if isinstance(corpus, Mapping) else {},
         "profiles": profiles_out,
+        "regressions": {
+            "ok": len(eval_reg_items) == 0,
+            "count": len(eval_reg_items),
+            "high_count": len(eval_reg_items),
+            "warning_count": 0,
+            "items": eval_reg_items,
+        },
     }
 
 
@@ -729,6 +934,18 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
             f"  Judge efficiency: verified={je.get('verified')}, "
             f"dropped_judge={je.get('dropped_judge')} ({je.get('judge_drop_pct')}%)"
         )
+        reg = report.get("regressions")
+        if isinstance(reg, Mapping) and int(reg.get("count") or 0) > 0:
+            lines.append(
+                f"  Regressions: {reg.get('count')} "
+                f"(high={reg.get('high_count', 0)}, warning={reg.get('warning_count', 0)})"
+            )
+            for item in reg.get("items") or []:
+                if isinstance(item, Mapping):
+                    lines.append(
+                        f"    - [{str(item.get('severity', 'warning')).upper()}] "
+                        f"{item.get('id')}: {item.get('summary')}"
+                    )
         return lines
 
     if kind == "eval_receipt":
@@ -754,6 +971,18 @@ def _format_single_profile_text(report: Mapping[str, Any]) -> list[str]:
                     f"(clean={slow.get('is_clean_control')}, calls={slow.get('stage_calls')}, "
                     f"dropped_judge={slow.get('dropped_judge')})"
                 )
+        reg = report.get("regressions")
+        if isinstance(reg, Mapping) and int(reg.get("count") or 0) > 0:
+            lines.append(
+                f"  Regressions: {reg.get('count')} "
+                f"(high={reg.get('high_count', 0)}, warning={reg.get('warning_count', 0)})"
+            )
+            for item in reg.get("items") or []:
+                if isinstance(item, Mapping):
+                    lines.append(
+                        f"    - [{str(item.get('severity', 'warning')).upper()}] "
+                        f"{item.get('id')}: {item.get('summary')}"
+                    )
         return lines
 
     lines.append(json.dumps(dict(report), indent=2))

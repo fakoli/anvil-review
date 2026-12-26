@@ -27,8 +27,13 @@ from .context_pack import (
     build_context_pack,
     format_context_pack_markdown,
 )
+from .doctor import (
+    format_doctor_text,
+    run_harness_doctor,
+)
 from .models import StageTelemetry
 from .profile import (
+    detect_case_regressions,
     format_profile_text,
     profile_case_dir,
     profile_eval_receipt,
@@ -49,7 +54,9 @@ __all__ = [
     "build_context_pack",
     "build_finding_overlap_matrix",
     "combine_validation_reports",
+    "detect_case_regressions",
     "format_context_pack_markdown",
+    "format_doctor_text",
     "format_profile_text",
     "load_baseline_receipt_row",
     "load_candidate_matrix",
@@ -60,6 +67,7 @@ __all__ = [
     "render_comparison_markdown",
     "run_corpus_comparison",
     "run_diff_comparison",
+    "run_harness_doctor",
     "select_comparison_winner",
     "serialize_json_schema",
     "validate_case_dir",

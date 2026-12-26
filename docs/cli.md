@@ -6,7 +6,7 @@ Entrypoint: `anvil-review` (installed console script) or `PYTHONPATH=src python3
 
 | Subcommand | Purpose |
 | --- | --- |
-| [`harnesses`](#anvil-review-harnesses) | Probe installed coding-agent CLIs (`claude`, `codex`, `agy`, `pi`, `mock`): versions, JSON-schema support, and confinement modes. |
+| [`harnesses`](#anvil-review-harnesses) | Probe installed coding-agent CLIs (`claude`, `codex`, `agy`, `pi`, `mock`) and run `--doctor` MCP/config preflight checks. |
 | [`init`](#anvil-review-init) | Interactive six-step setup wizard deploying `.anvil-review.toml`, skills, and read-only `anvil-reviewer` agent specs across five harnesses. |
 | [`run`](#anvil-review-run) | Run one tiered adversarial review round against a git diff and render a Case File. |
 | [`render`](#anvil-review-render) | Re-render static HTML/Markdown from an existing Case File. |
@@ -49,12 +49,22 @@ Stage names are `charter_gate`, `explorer`, the Stage 2 specialist names (for ex
 
 ### `anvil-review harnesses`
 
-Inspect available local CLI harnesses. Any harness listed in `[defaults].disabled_harnesses` in `~/.config/anvil-review/config.toml` is marked `"disabled": true` (and `disabled=True` in text output).
+Inspect available local CLI harnesses, or pass `--doctor` to run a zero-LLM preflight covering operator and repository `[defaults]`, cross-vendor reviewer/judge separation, explicit `max_cost_usd` pricing coverage, cold-fetching MCP launcher anti-patterns (`npx ...@latest`), and bounded headless stdio MCP `initialize` + `tools/list` handshakes under `ANVIL_REVIEW_HEADLESS=1`. Any harness listed in `[defaults].disabled_harnesses` in `~/.config/anvil-review/config.toml` is marked `"disabled": true` (and `disabled=True` in text output).
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--json` | `False` | Emit JSON output (`probe_harnesses()` dictionary, annotated with `"disabled": true` for operator-disabled harnesses). |
+| `--doctor` | `False` | Run zero-LLM headless MCP preflight, launcher lint, and config/pricing checks (exits `1` on failed checks, or on warnings with `--strict`). |
+| `--repo REPO` | `None` | Optional git repository path to audit `base_sha:.anvil-review.toml` alongside operator defaults (`--doctor` only). |
+| `--base BASE` | `"HEAD"` | Base git ref/SHA when `--repo` is passed with `--doctor`. |
+| `--no-repo-config` | `False` | Ignore repository `[defaults]` when `--repo` is passed with `--doctor`. |
+| `--home-dir PATH` | `None` | Override user home directory for config and MCP discovery (`--doctor` only). |
+| `--mcp-timeout SECONDS` | `3.0` | Per-server headless MCP handshake timeout in seconds (`(0, 60]`, `--doctor` only). |
+| `--skip-mcp-probe` | `False` | Run static config and launcher audit without spawning stdio MCP server probes (`--doctor` only). |
+| `--canary` | `False` | Run an opt-in live 1-turn latency canary across configured role targets (`--doctor` only). |
+| `--canary-timeout SECONDS` | `45` | Per-role timeout in seconds for `--canary` (`[1, 600]`, requires `--canary`). |
+| `--strict` | `False` | Treat doctor warnings as gate failures (`--doctor` only). |
 | `--no-user-config` | `False` | Ignore operator config (`~/.config/anvil-review/config.toml`). |
+| `--json` | `False` | Emit JSON output (`probe_harnesses()` dictionary, or the `run_harness_doctor()` report when `--doctor` is set). |
 
 ### `anvil-review init`
 
@@ -346,6 +356,7 @@ Zero-LLM profiling of critical-path latency, Stage 2 straggler skew, token/cache
 | `--eval-receipt PATH` | `None` | Evaluation or ablation receipt JSON to profile. |
 | `--profile PROFILE` | `None` | Specific ablation profile name inside `--eval-receipt`. |
 | `--top N` | `5` | Number of slowest cases to include per evaluation profile. |
+| `--check-regressions` | `False` | Exit `1` (`"ok": false`) if any pre-turn CLI/MCP startup stall, stage timeout/fallback, parallel cold-cache stampede, unpriced cloud stage, or evaluation latency/failure regression is detected. |
 | `--out OUT` | `None` | Optional output profile report JSON path. |
 | `--json` | `False` | Emit JSON output. |
 
@@ -384,6 +395,12 @@ anvil-review run \
 anvil-review validate \
   --manifest benchmarks/corpus.json \
   --eval-receipt benchmarks/v1-ablation-receipt.json
+
+# Run zero-LLM harness, headless MCP handshake, and config/pricing preflight
+anvil-review harnesses --doctor --repo . --base origin/main --json
+
+# Gate a rendered Case File against pre-turn MCP stalls, timeouts, or cache stampedes
+anvil-review profile --case-dir ./case-out --check-regressions --json
 
 # Profile latency, stage calls, and judge drops on an existing Case File or receipt
 anvil-review profile \

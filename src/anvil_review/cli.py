@@ -74,6 +74,7 @@ from .harnesses import (
     validate_stage_value_map,
 )
 from .host_harness import HostProtocolError
+from .doctor import format_doctor_text, run_harness_doctor
 from .init_wizard import (
     ContractDocSpec,
     InitConfig,
@@ -455,6 +456,63 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_h = sub.add_parser("harnesses", help="Inspect available local CLI harnesses")
+    p_h.add_argument(
+        "--doctor",
+        action="store_true",
+        default=False,
+        help="Run zero-LLM headless MCP preflight, launcher lint, and config/pricing checks",
+    )
+    p_h.add_argument(
+        "--repo",
+        default=None,
+        help="Optional git repository path to audit base_sha:.anvil-review.toml (--doctor only)",
+    )
+    p_h.add_argument(
+        "--base",
+        default="HEAD",
+        help="Base git ref/SHA when --repo is passed with --doctor (default: HEAD)",
+    )
+    p_h.add_argument(
+        "--no-repo-config",
+        action="store_true",
+        default=False,
+        help="Ignore repository [defaults] when --repo is passed with --doctor",
+    )
+    p_h.add_argument(
+        "--home-dir",
+        default=None,
+        help="Override user home directory for config and MCP discovery (--doctor only)",
+    )
+    p_h.add_argument(
+        "--mcp-timeout",
+        type=float,
+        default=3.0,
+        help="Per-server headless MCP handshake timeout in seconds (default: 3.0, --doctor only)",
+    )
+    p_h.add_argument(
+        "--skip-mcp-probe",
+        action="store_true",
+        default=False,
+        help="Skip spawning stdio MCP server handshake probes (--doctor only)",
+    )
+    p_h.add_argument(
+        "--canary",
+        action="store_true",
+        default=False,
+        help="Run opt-in live 1-turn latency canary across configured harnesses (--doctor only)",
+    )
+    p_h.add_argument(
+        "--canary-timeout",
+        type=int,
+        default=45,
+        help="Per-role timeout in seconds for --canary (default: 45)",
+    )
+    p_h.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help="Treat doctor warnings as failures (--doctor only)",
+    )
     p_h.add_argument(
         "--no-user-config",
         action="store_true",
@@ -1121,6 +1179,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--eval-receipt", default=None, help="Evaluation/ablation receipt JSON to profile")
     p_prof.add_argument("--profile", default=None, help="Specific ablation profile name inside --eval-receipt")
     p_prof.add_argument("--top", type=int, default=5, help="Number of slowest cases to list per eval profile")
+    p_prof.add_argument(
+        "--check-regressions",
+        action="store_true",
+        default=False,
+        help="Exit 1 if any pre-turn stall, timeout/fallback, cold-cache stampede, or eval regression is detected",
+    )
     p_prof.add_argument("--out", default=None, help="Optional output profile JSON report path")
     p_prof.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -1504,26 +1568,70 @@ def _load_disabled_harnesses(
 
 
 def _handle_harnesses(args: argparse.Namespace) -> int:
-    raw_data = probe_harnesses()
-    disabled_harnesses, _ = _load_disabled_harnesses(args)
-    disabled_set = {name.lower() for name in disabled_harnesses}
-    if disabled_set:
-        data = {
-            name: (
-                {**info, "disabled": True}
-                if name.lower() in disabled_set
-                else dict(info)
+    if not getattr(args, "doctor", False):
+        doctor_only_used = any(
+            (
+                getattr(args, "repo", None) is not None,
+                getattr(args, "base", "HEAD") != "HEAD",
+                getattr(args, "no_repo_config", False),
+                getattr(args, "home_dir", None) is not None,
+                getattr(args, "mcp_timeout", 3.0) != 3.0,
+                getattr(args, "skip_mcp_probe", False),
+                getattr(args, "canary", False),
+                getattr(args, "canary_timeout", 45) != 45,
+                getattr(args, "strict", False),
             )
-            for name, info in raw_data.items()
-        }
-    else:
-        data = raw_data
+        )
+        if doctor_only_used:
+            raise ValueError(
+                "Doctor flags (--repo, --base, --no-repo-config, --home-dir, --mcp-timeout, "
+                "--skip-mcp-probe, --canary, --canary-timeout, --strict) require --doctor"
+            )
+        raw_data = probe_harnesses()
+        disabled_harnesses, _ = _load_disabled_harnesses(args)
+        disabled_set = {name.lower() for name in disabled_harnesses}
+        if disabled_set:
+            data = {
+                name: (
+                    {**info, "disabled": True}
+                    if name.lower() in disabled_set
+                    else dict(info)
+                )
+                for name, info in raw_data.items()
+            }
+        else:
+            data = raw_data
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            for name, info in data.items():
+                print(_format_harness_summary_line(name, info))
+        return 0
+
+    if not getattr(args, "canary", False) and getattr(args, "canary_timeout", 45) != 45:
+        raise ValueError("--canary-timeout requires --canary")
+
+    no_user = bool(getattr(args, "no_user_config", False)) or (
+        getattr(args, "home_dir", None) is None and resolve_user_config_path() is None
+    )
+    no_repo = bool(getattr(args, "no_repo_config", False)) or resolve_no_repo_config()
+    report = run_harness_doctor(
+        home_dir=getattr(args, "home_dir", None),
+        repo_dir=getattr(args, "repo", None),
+        base_ref=getattr(args, "base", "HEAD"),
+        no_user_config=no_user,
+        no_repo_config=no_repo,
+        mcp_timeout_s=getattr(args, "mcp_timeout", 3.0),
+        probe_mcp=not bool(getattr(args, "skip_mcp_probe", False)),
+        canary=bool(getattr(args, "canary", False)),
+        canary_timeout_s=getattr(args, "canary_timeout", 45),
+        strict=bool(getattr(args, "strict", False)),
+    )
     if args.json:
-        print(json.dumps(data, indent=2))
+        print(json.dumps(report, indent=2))
     else:
-        for name, info in data.items():
-            print(_format_harness_summary_line(name, info))
-    return 0
+        print(format_doctor_text(report))
+    return 0 if report.get("ok") else 1
 
 
 def _resolve_optional_list_flag(
@@ -2618,12 +2726,19 @@ def _handle_profile(args: argparse.Namespace) -> int:
             )
         )
 
+    check_reg = bool(getattr(args, "check_regressions", False))
+    if check_reg:
+        for rep in reports:
+            reg = rep.get("regressions")
+            if isinstance(reg, Mapping) and not bool(reg.get("ok", True)):
+                rep["ok"] = False
+
     bundle: dict[str, Any] = (
         reports[0]
         if len(reports) == 1
         else {
             "schema_version": SCHEMA_VERSION,
-            "ok": True,
+            "ok": all(bool(r.get("ok", True)) for r in reports),
             "reports": reports,
         }
     )
@@ -2637,7 +2752,7 @@ def _handle_profile(args: argparse.Namespace) -> int:
         print(json.dumps(redacted_bundle, indent=2))
     else:
         print(format_profile_text(redacted_bundle))
-    return 0
+    return 0 if redacted_bundle.get("ok", True) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
