@@ -150,7 +150,9 @@ def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
             continue
         by_target.setdefault((art.harness, art.resolved_model or art.model), []).append(name)
 
-    for (h_name, m_name), group_stages in sorted(by_target.items()):
+    for (h_name, m_name), group_stages in sorted(
+        by_target.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")
+    ):
         if len(group_stages) < _CACHE_STAMPEDE_MIN_SPECIALISTS:
             continue
         cold_members: list[str] = []
@@ -171,8 +173,8 @@ def detect_case_regressions(rnd: RoundRecord) -> dict[str, Any]:
                     "severity": "warning",
                     "stage": None,
                     "summary": (
-                        f"{len(cold_members)} concurrent Stage 2 specialists on {h_name}/{m_name} "
-                        "prefilled cold (<5% prefix cache reuse)"
+                        f"{len(cold_members)} concurrent Stage 2 specialists on "
+                        f"{h_name}/{m_name or 'default'} prefilled cold (<5% prefix cache reuse)"
                     ),
                     "detail": f"stages={', '.join(cold_members)}",
                 }

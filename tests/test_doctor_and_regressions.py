@@ -466,3 +466,187 @@ def test_profile_detects_stalls_timeouts_cache_stampede_and_cli_gate(
     assert ev_prof["regressions"]["count"] == 2
     assert main(["profile", "--eval-receipt", str(bad_receipt), "--check-regressions"]) == 1
     capsys.readouterr()
+
+
+def test_doctor_handles_duplicate_mcp_names_verbose_stderr_harness_switch_and_bad_git_repo(
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home_edge"
+    global_cfg_dir = fake_home / ".gemini" / "config"
+    plugin_dir = global_cfg_dir / "plugins" / "shared-srv"
+    plugin_dir.mkdir(parents=True)
+
+    # Child MCP server writes 256 KB to stderr before answering JSON-RPC to ensure no pipe deadlock.
+    noisy_srv = tmp_path / "noisy_mcp.py"
+    noisy_srv.write_text(
+        "import json, sys\n"
+        "sys.stderr.write('x' * 262144 + '\\n')\n"
+        "sys.stderr.flush()\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' not in msg:\n"
+        "        continue\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        res = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'noisy', 'version': '1.0'}}\n"
+        "    else:\n"
+        "        res = {'tools': [{'name': 'ping'}]}\n"
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    hung_srv = tmp_path / "hung_dup.py"
+    hung_srv.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+    # Same server name 'shared-srv' appears disabled globally AND enabled in a same-named plugin,
+    # plus an enabled colliding pair 'dup-live' (global hung vs plugin healthy).
+    (global_cfg_dir / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared-srv": {
+                        "command": sys.executable,
+                        "args": [str(hung_srv)],
+                        "disabled": True,
+                    },
+                    "dup-live": {
+                        "command": sys.executable,
+                        "args": [str(hung_srv)],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    plugin_dup_dir = global_cfg_dir / "plugins" / "dup-live"
+    plugin_dup_dir.mkdir(parents=True)
+    (plugin_dir / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared-srv": {
+                        "command": sys.executable,
+                        "args": [str(noisy_srv)],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (plugin_dup_dir / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "dup-live": {
+                        "command": sys.executable,
+                        "args": [str(noisy_srv)],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    user_cfg_dir = fake_home / ".config" / "anvil-review"
+    user_cfg_dir.mkdir(parents=True)
+    (user_cfg_dir / "config.toml").write_text(
+        '[defaults]\n'
+        'harness = "pi"\n'
+        'model = "anvil/llm.primary"\n'
+        'effort = "medium"\n'
+        'fallback_harness = "codex"\n'
+        'fallback_model = "gpt-6-luna"\n'
+        'adjudicator_harness = "agy"\n'
+        'adjudicator_model = "gemini-4-neon-medium"\n',
+        encoding="utf-8",
+    )
+
+    # 1. Non-git repo_dir catches subprocess.SubprocessError into config_load fail,
+    #    disabled global 'shared-srv' stays skipped, noisy stderr plugin succeeds,
+    #    and global 'dup-live' stall is NOT masked by plugin 'dup-live' success.
+    non_git_dir = tmp_path / "not_a_git_repo"
+    non_git_dir.mkdir()
+    report = run_harness_doctor(
+        home_dir=fake_home,
+        repo_dir=non_git_dir,
+        mcp_timeout_s=0.5,
+        harness_snapshot=_MOCK_SNAPSHOT,
+    )
+    by_id = {c["id"]: c for c in report["checks"]}
+    assert by_id["config_load"]["status"] == "fail"
+    assert by_id["mcp_headless_handshake"]["status"] == "fail"
+    assert "dup-live (.gemini/config/mcp_config.json)" in by_id["mcp_headless_handshake"]["detail"]
+
+    rows_by_key = {(r["name"], r["source"]): r for r in report["mcp_servers"]}
+    assert rows_by_key[("shared-srv", ".gemini/config/mcp_config.json")]["probe_status"] == "skipped"
+    assert (
+        rows_by_key[("shared-srv", ".gemini/config/plugins/shared-srv/mcp_config.json")]["probe_status"]
+        == "ok"
+    )
+    assert rows_by_key[("dup-live", ".gemini/config/mcp_config.json")]["probe_status"] == "timeout"
+    assert (
+        rows_by_key[("dup-live", ".gemini/config/plugins/dup-live/mcp_config.json")]["probe_status"]
+        == "ok"
+    )
+
+    # 2. Repo switching primary harness clears stale operator model and fallback_* per resolve_merged_defaults_for_tier.
+    switch_repo = tmp_path / "switch_repo"
+    _init_git_repo_with_policy(
+        switch_repo,
+        '[defaults]\n'
+        'harness = "codex"\n',
+    )
+    switch_report = run_harness_doctor(
+        home_dir=fake_home,
+        repo_dir=switch_repo,
+        probe_mcp=False,
+        harness_snapshot=_MOCK_SNAPSHOT,
+    )
+    assert switch_report["effective_roles"]["primary"] == {
+        "harness": "codex",
+        "model": None,
+        "effort": None,
+    }
+    assert switch_report["effective_roles"]["fallback"] == {
+        "harness": None,
+        "model": None,
+        "effort": None,
+    }
+    assert switch_report["effective_roles"]["adjudicator"]["harness"] == "agy"
+    assert switch_report["effective_roles"]["adjudicator"]["model"] == "gemini-4-neon-medium"
+
+
+def test_detect_case_regressions_handles_mixed_none_and_string_models() -> None:
+    stages = {
+        "simplicity_scope": StageArtifact(
+            stage="simplicity_scope",
+            harness="pi",
+            model=None,
+            resolved_model=None,
+            exit_code=0,
+            duration_s=12.0,
+            report_relpath="rounds/round-01/simplicity_scope.md",
+        ),
+        "correctness_invariants": StageArtifact(
+            stage="correctness_invariants",
+            harness="pi",
+            model="anvil/llm.primary",
+            exit_code=0,
+            duration_s=14.0,
+            report_relpath="rounds/round-01/correctness_invariants.md",
+        ),
+    }
+    rnd = RoundRecord(
+        round_number=1,
+        created_at="2026-12-26T00:01:00Z",
+        base_sha="1" * 40,
+        head_sha="2" * 40,
+        prior_head_sha=None,
+        harness="pi",
+        stage_harnesses={k: v.harness for k, v in stages.items()},
+        stage_models={k: v.model for k, v in stages.items()},
+        stage_efforts={k: None for k in stages},
+        stages=stages,
+        summary=ReviewSummary(recommendation="Approve"),
+    )
+    reg = detect_case_regressions(rnd)
+    assert reg["ok"] is True

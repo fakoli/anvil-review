@@ -29,6 +29,7 @@ from .redact import redact_data, redact_text
 from .user_config import (
     UserReviewDefaults,
     load_user_review_defaults,
+    resolve_merged_defaults_for_tier,
     resolve_user_config_path,
 )
 
@@ -314,7 +315,7 @@ def _probe_stdio_mcp_server(
         "env": dict(env),
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
@@ -480,42 +481,40 @@ def _probe_stdio_mcp_server(
     }
 
 
+def _clean_role_str(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 def _merge_effective_roles(
     user_defaults: UserReviewDefaults,
     repo_defaults: UserReviewDefaults | None,
-) -> dict[str, dict[str, str | None]]:
-    def _pick(attr: str) -> str | None:
-        if repo_defaults is not None:
-            r_val = getattr(repo_defaults, attr, None)
-            if isinstance(r_val, str) and r_val.strip():
-                return r_val.strip()
-        u_val = getattr(user_defaults, attr, None)
-        if isinstance(u_val, str) and u_val.strip():
-            return u_val.strip()
-        return None
-
-    return {
+) -> tuple[dict[str, dict[str, str | None]], dict[str, Any]]:
+    merged = resolve_merged_defaults_for_tier(user_defaults, repo_defaults, None)
+    roles = {
         "primary": {
-            "harness": _pick("harness"),
-            "model": _pick("model"),
-            "effort": _pick("effort"),
+            "harness": _clean_role_str(merged.get("harness")),
+            "model": _clean_role_str(merged.get("model")),
+            "effort": _clean_role_str(merged.get("effort")),
         },
         "fallback": {
-            "harness": _pick("fallback_harness"),
-            "model": _pick("fallback_model"),
-            "effort": _pick("fallback_effort"),
+            "harness": _clean_role_str(merged.get("fallback_harness")),
+            "model": _clean_role_str(merged.get("fallback_model")),
+            "effort": _clean_role_str(merged.get("fallback_effort")),
         },
         "adjudicator": {
-            "harness": _pick("adjudicator_harness"),
-            "model": _pick("adjudicator_model"),
-            "effort": _pick("adjudicator_effort"),
+            "harness": _clean_role_str(merged.get("adjudicator_harness")),
+            "model": _clean_role_str(merged.get("adjudicator_model")),
+            "effort": _clean_role_str(merged.get("adjudicator_effort")),
         },
         "adjudicator_fallback": {
-            "harness": _pick("adjudicator_fallback_harness"),
-            "model": _pick("adjudicator_fallback_model"),
-            "effort": _pick("adjudicator_fallback_effort"),
+            "harness": _clean_role_str(merged.get("adjudicator_fallback_harness")),
+            "model": _clean_role_str(merged.get("adjudicator_fallback_model")),
+            "effort": _clean_role_str(merged.get("adjudicator_fallback_effort")),
         },
     }
+    return roles, merged
 
 
 def run_harness_doctor(
@@ -579,8 +578,17 @@ def run_harness_doctor(
             for w in repo_policy.warnings:
                 if w.startswith("policy_config_"):
                     config_warnings.append(f"repo policy ({base_ref}): {w}")
-        except (ValueError, OSError) as exc:
-            config_errors.append(f"repo policy ({base_ref}): {exc}")
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            detail = str(exc)
+            if isinstance(exc, subprocess.CalledProcessError):
+                stderr_txt = (
+                    exc.stderr.decode("utf-8", errors="replace")
+                    if isinstance(exc.stderr, bytes)
+                    else (exc.stderr or "")
+                ).strip()
+                if stderr_txt:
+                    detail = f"{detail} ({stderr_txt})"
+            config_errors.append(f"repo policy ({base_ref}): {detail}")
 
     if config_errors:
         _add_check("config_load", "Operator and repository config parse", "fail", "; ".join(config_errors))
@@ -602,7 +610,7 @@ def run_harness_doctor(
     }
 
     repo_defaults = repo_policy.defaults if repo_policy is not None else None
-    effective_roles = _merge_effective_roles(user_defaults, repo_defaults)
+    effective_roles, merged_defaults = _merge_effective_roles(user_defaults, repo_defaults)
 
     role_problems: list[str] = []
     configured_role_count = 0
@@ -742,7 +750,8 @@ def run_harness_doctor(
         mcp_specs, mcp_parse_errors = [], []
 
     launcher_warnings: list[str] = list(mcp_parse_errors)
-    enabled_stdio_specs: list[dict[str, Any]] = []
+    enabled_stdio_entries: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    name_counts: dict[str, int] = {}
     for spec in mcp_specs:
         antipattern = (
             _detect_launcher_antipattern(spec["command"], spec["args"])
@@ -767,8 +776,9 @@ def run_harness_doctor(
             "error": None,
         }
         mcp_rows.append(row)
+        name_counts[row["name"]] = name_counts.get(row["name"], 0) + 1
         if spec["transport"] == "stdio" and not spec["disabled"]:
-            enabled_stdio_specs.append(spec)
+            enabled_stdio_entries.append((spec, row))
 
     if launcher_warnings:
         _add_check(
@@ -785,48 +795,46 @@ def run_harness_doctor(
             f"Audited {len(mcp_rows)} MCP server config(s)",
         )
 
-    if probe_mcp and not agy_disabled and enabled_stdio_specs:
+    if probe_mcp and not agy_disabled and enabled_stdio_entries:
         sanitized_env = build_sanitized_env({"ANVIL_REVIEW_HEADLESS": "1"})
         active_prober = (
             mcp_prober
             if mcp_prober is not None
             else lambda s, t, e: _probe_stdio_mcp_server(s, timeout_s=t, env=e)
         )
-        max_workers = min(4, len(enabled_stdio_specs))
+        max_workers = min(4, len(enabled_stdio_entries))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             probe_results = list(
                 pool.map(
-                    lambda s: active_prober(s, validated_mcp_timeout, sanitized_env),
-                    enabled_stdio_specs,
+                    lambda entry: active_prober(entry[0], validated_mcp_timeout, sanitized_env),
+                    enabled_stdio_entries,
                 )
             )
-        by_name = {
-            spec["name"]: res
-            for spec, res in zip(enabled_stdio_specs, probe_results, strict=True)
-        }
         stalled_servers: list[str] = []
         warn_servers: list[str] = []
-        for row in mcp_rows:
-            res = by_name.get(row["name"])
-            if res is None:
-                continue
+        for (_spec, row), res in zip(enabled_stdio_entries, probe_results, strict=True):
             row["probe_status"] = res.get("probe_status", "skipped")
             row["init_ms"] = res.get("init_ms")
             row["tools_list_ms"] = res.get("tools_list_ms")
             row["tool_count"] = res.get("tool_count")
             row["error"] = res.get("error")
             p_status = row["probe_status"]
+            row_label = (
+                f"{row['name']} ({row['source']})"
+                if name_counts.get(row["name"], 0) > 1
+                else str(row["name"])
+            )
             if p_status == "timeout":
                 stalled_servers.append(
-                    f"{row['name']} ({row['error'] or f'>{validated_mcp_timeout}s'})"
+                    f"{row_label} ({row['error'] or f'>{validated_mcp_timeout}s'})"
                 )
             elif p_status != "ok":
                 warn_servers.append(
-                    f"{row['name']} ({p_status}: {row['error'] or 'unavailable in sanitized env'})"
+                    f"{row_label} ({p_status}: {row['error'] or 'unavailable in sanitized env'})"
                 )
             elif _is_browser_mcp_name(row["name"]) and (row["tool_count"] or 0) > 0:
                 warn_servers.append(
-                    f"{row['name']} exposes {row['tool_count']} browser tool(s) in headless mode"
+                    f"{row_label} exposes {row['tool_count']} browser tool(s) in headless mode"
                 )
 
         if stalled_servers:
@@ -852,7 +860,7 @@ def run_harness_doctor(
                 "mcp_headless_handshake",
                 "Stdio MCP servers complete headless handshake within budget",
                 "pass",
-                f"All {len(enabled_stdio_specs)} enabled stdio MCP server(s) responded (max {max_ms:.1f} ms)",
+                f"All {len(enabled_stdio_entries)} enabled stdio MCP server(s) responded (max {max_ms:.1f} ms)",
             )
     elif probe_mcp:
         _add_check(
@@ -884,7 +892,9 @@ def run_harness_doctor(
             if target_key in seen_targets:
                 continue
             seen_targets.add(target_key)
-            adapter = get_harness(norm_h, no_tools=bool(user_defaults.no_tools))
+            adapter = get_harness(
+                norm_h, no_tools=bool(merged_defaults.get("no_tools", False))
+            )
             with tempfile.TemporaryDirectory() as tmpdir:
                 res = adapter.run(
                     prompt="Reply with the single word OK.",
@@ -974,6 +984,11 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
         badge = str(chk.get("status", "pass")).upper()
         lines.append(f"  [{badge:4s}] {chk.get('id')}: {chk.get('detail')}")
     mcp_servers = report.get("mcp_servers") or []
+    text_name_counts: dict[str, int] = {}
+    for s in mcp_servers:
+        if isinstance(s, Mapping):
+            nm = str(s.get("name", ""))
+            text_name_counts[nm] = text_name_counts.get(nm, 0) + 1
     probed = [
         s
         for s in mcp_servers
@@ -986,8 +1001,14 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
             ms_str = f"{t_ms} ms" if t_ms is not None else "n/a"
             tools_str = f"tools={srv.get('tool_count')}" if srv.get("tool_count") is not None else ""
             err_str = f" ({srv.get('error')})" if srv.get("error") else ""
+            nm = str(srv.get("name", ""))
+            srv_label = (
+                f"{nm} ({srv.get('source')})"
+                if text_name_counts.get(nm, 0) > 1
+                else nm
+            )
             lines.append(
-                f"    - {srv.get('name')}: {srv.get('probe_status')} "
+                f"    - {srv_label}: {srv.get('probe_status')} "
                 f"({ms_str}{', ' + tools_str if tools_str else ''}){err_str}"
             )
     return "\n".join(lines)
