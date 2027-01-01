@@ -1,320 +1,170 @@
-"""Deterministic multi-model comparison and matrix evaluation for Anvil Review."""
-
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
 import html
 import json
-from pathlib import Path
 import re
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
-from .case_store import _atomic_write_text, utc_now_iso
-from .eval_harness import (
-    DEFAULT_LINE_TOLERANCE,
-    EVAL_PROFILES,
-    TARGET_CLEAN_FPR_PCT,
-    TARGET_PRECISION_PCT,
-    TARGET_RECALL_PCT,
-    TARGET_STANDARD_P50_S,
-    EvalCase,
-    EvalConfigError,
-    CorpusManifest,
-    load_corpus_manifest,
-    run_evaluation,
-    validate_judge_independence,
-)
+from .case_store import utc_now_iso, _atomic_write_text
+from .eval_harness import (CorpusManifest, EvalCase, EvalConfigError, EVAL_PROFILES, DEFAULT_LINE_TOLERANCE,
+    TARGET_PRECISION_PCT, TARGET_RECALL_PCT, TARGET_CLEAN_FPR_PCT, TARGET_STANDARD_P50_S,
+    load_corpus_manifest, run_evaluation, validate_judge_independence, _mapping, _percent, _text, _judge, _integer)
 from .git_context import collect_diff_context
-from .harnesses import (
-    ReviewHarness,
-    get_harness,
-    reject_host_harness,
-    validate_effort_name,
-    validate_model_name,
-    validate_stage_value_map,
-)
+from .harnesses import (ReviewHarness, get_harness, reject_host_harness, validate_model_name,
+                        validate_effort_name, validate_stage_value_map)
 from .models import REVIEW_TIERS
-from .pipeline import (
-    resolve_concurrency_settings,
-    run_review_pipeline,
-    validate_explicit_stage_models,
-)
+from .pipeline import run_review_pipeline, resolve_concurrency_settings, validate_explicit_stage_models
 from .prompts import TIER_SPECIALISTS
-from .redact import redact_data, redact_text
+from .redact import redact_text, redact_data
 from .render import _CSS
 from .verify import SEVERITY_RANK
 
-
-COMPARE_SCHEMA_VERSION = "1.0"
+COMPARE_SCHEMA_VERSION = '1.0'
 DEFAULT_DIFF_OVERLAP_TOLERANCE = 5
-
-_SAFE_CANDIDATE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_VALID_SANDBOX_BACKENDS: frozenset[str] = frozenset({"local", "openshell"})
-_KNOWN_HARNESSES: frozenset[str] = frozenset({"claude", "codex", "agy", "pi", "mock"})
+DiffReviewRunner = Callable[...,Mapping[str,Any]]
+_HARNESSES = ('agy','claude','codex','mock','pi')
+_ROUTES = ('harness_models','stage_harnesses','stage_models','stage_efforts')
 
 
 class CompareConfigError(ValueError):
-    """Raised when a model-comparison candidate spec or matrix is invalid."""
+    pass
 
 
-def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _check(condition,message):
+    if not condition:
+        raise CompareConfigError(message)
 
 
-def _round_pct(num: int, den: int) -> int:
-    if den <= 0:
-        return 0
-    return int(round((100.0 * num) / den))
+def _name(value):
+    pattern = r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+    _check(_text(value),'Candidate name must be a non-empty string')
+    _check(re.fullmatch(pattern,value),f'Candidate name must match {pattern!r}, got {value!r}')
+    _check('..' not in value,f'Unsafe candidate name {value!r}')
+    return value
 
 
-def _validate_candidate_name(raw_name: Any) -> str:
-    if not isinstance(raw_name, str) or not raw_name.strip():
-        raise CompareConfigError("Candidate name must be a non-empty string")
-    cleaned = raw_name.strip()
-    if cleaned != raw_name or not _SAFE_CANDIDATE_RE.fullmatch(cleaned):
-        raise CompareConfigError(
-            f"Candidate name must match {_SAFE_CANDIDATE_RE.pattern!r}, got {raw_name!r}"
-        )
-    if cleaned in {".", ".."} or ".." in cleaned:
-        raise CompareConfigError(f"Unsafe candidate name {raw_name!r}")
-    return cleaned
-
-
-def _parse_bool_flag(raw_value: Any, *, field_name: str) -> bool:
-    if isinstance(raw_value, bool):
-        return raw_value
-    if isinstance(raw_value, str):
-        lowered = raw_value.strip().lower()
-        if lowered in {"true", "1", "yes", "on"}:
+def _flag(key,value):
+    if type(value) is bool:
+        return value
+    if isinstance(value,str):
+        token = value.strip().lower()
+        if token in ('1','on','true','yes'):
             return True
-        if lowered in {"false", "0", "no", "off"}:
+        if token in ('0','off','false','no'):
             return False
-    raise CompareConfigError(f"{field_name} must be a boolean, got {raw_value!r}")
+    raise CompareConfigError(f'{key} must be a boolean, got {value!r}')
 
 
-def _parse_positive_int(raw_value: Any, *, field_name: str) -> int:
-    if isinstance(raw_value, bool):
-        raise CompareConfigError(f"{field_name} must be a positive integer, got {raw_value!r}")
-    if isinstance(raw_value, int):
-        val = raw_value
-    elif isinstance(raw_value, str):
-        try:
-            val = int(raw_value.strip())
-        except ValueError as exc:
-            raise CompareConfigError(
-                f"{field_name} must be a positive integer, got {raw_value!r}"
-            ) from exc
-    else:
-        raise CompareConfigError(f"{field_name} must be a positive integer, got {raw_value!r}")
-    if val <= 0:
-        raise CompareConfigError(f"{field_name} must be > 0, got {val}")
-    return val
-
-
-def _validate_stages_list(raw_stages: Any) -> tuple[str, ...] | None:
-    if raw_stages is None:
-        return None
-    if isinstance(raw_stages, str):
-        items = [part.strip() for part in raw_stages.split(",") if part.strip()]
-    elif isinstance(raw_stages, Sequence):
-        items = [str(part).strip() for part in raw_stages if str(part).strip()]
-    else:
-        raise CompareConfigError("Candidate stages must be a comma-separated string or list")
-    if not items:
-        raise CompareConfigError("Candidate stages cannot be empty when specified")
-    return tuple(items)
+def _positive(key,value):
+    error = f'{key} must be a positive integer, got {value!r}'
+    _check(_integer(value) or isinstance(value,str),error)
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise CompareConfigError(error) from exc
+    _check(number>0,f'{key} must be > 0, got {number}')
+    return number
 
 
 @dataclass(slots=True)
 class CandidateSpec:
-    """Normalized configuration for one model/harness candidate in a comparison."""
-
     name: str
     harness: str
     model: str | None = None
     effort: str | None = None
-    tier: str = "standard"
-    profile: str = "no_explorer_ablation"
-    stages: tuple[str, ...] | None = None
+    tier: str = 'standard'
+    profile: str = 'no_explorer_ablation'
+    stages: tuple[str,...] | None = None
     run_explorer: bool | None = None
-    harness_models: dict[str, str] = field(default_factory=dict)
-    stage_harnesses: dict[str, str] = field(default_factory=dict)
-    stage_models: dict[str, str] = field(default_factory=dict)
-    stage_efforts: dict[str, str] = field(default_factory=dict)
+    harness_models: dict[str,str] = field(default_factory=dict)
+    stage_harnesses: dict[str,str] = field(default_factory=dict)
+    stage_models: dict[str,str] = field(default_factory=dict)
+    stage_efforts: dict[str,str] = field(default_factory=dict)
     allow_default_model: bool = False
     timeout_s: int = 300
     max_workers: int | None = None
-    concurrency_preset: str = "auto"
-    sandbox_backend: str = "local"
-    notes: str = ""
-    warnings: list[str] = field(default_factory=list, init=False)
+    concurrency_preset: str = 'auto'
+    sandbox_backend: str = 'local'
+    notes: str = ''
+    warnings: list[str] = field(default_factory=list,init=False)
 
     def __post_init__(self) -> None:
-        self.name = _validate_candidate_name(self.name)
-        if not isinstance(self.harness, str) or not self.harness.strip():
-            raise CompareConfigError(f"Candidate {self.name!r} requires a non-empty harness")
-        self.harness = self.harness.strip().lower()
-        reject_host_harness(
-            self.harness,
-            stage_harnesses=self.stage_harnesses,
-            harness_models=self.harness_models,
-            exc_type=CompareConfigError,
-        )
-        if self.harness not in _KNOWN_HARNESSES:
-            valid = ", ".join(sorted(_KNOWN_HARNESSES))
-            raise CompareConfigError(
-                f"Candidate {self.name!r} has unknown harness {self.harness!r}; expected one of: {valid}"
-            )
+        label = f'Candidate {_name(self.name)!r}'
+        _check(_text(self.harness),f'{label} requires a non-empty harness')
+        self.harness = self.harness.lower().strip()
+        reject_host_harness(self.harness,harness_models=self.harness_models,stage_harnesses=self.stage_harnesses,exc_type=CompareConfigError)
+        _check(self.harness in _HARNESSES,f"{label} has unknown harness {self.harness!r}; expected one of: {', '.join(_HARNESSES)}")
         try:
-            self.model = validate_model_name(self.model, field_name=f"{self.name}.model")
-            self.effort = validate_effort_name(self.effort, field_name=f"{self.name}.effort")
-            self.harness_models = validate_stage_value_map(
-                dict(self.harness_models),
-                field_name=f"{self.name}.harness_models",
-                validator=validate_model_name,
-            )
-            self.stage_harnesses = {
-                str(k).strip(): str(v).strip().lower()
-                for k, v in dict(self.stage_harnesses).items()
-                if str(k).strip() and str(v).strip()
-            }
-            self.stage_models = validate_stage_value_map(
-                dict(self.stage_models),
-                field_name=f"{self.name}.stage_models",
-                validator=validate_model_name,
-            )
-            self.stage_efforts = validate_stage_value_map(
-                dict(self.stage_efforts),
-                field_name=f"{self.name}.stage_efforts",
-                validator=validate_effort_name,
-            )
-        except ValueError as exc:
-            raise CompareConfigError(str(exc)) from exc
-
-        for st, st_harness in self.stage_harnesses.items():
-            if st_harness not in _KNOWN_HARNESSES:
-                raise CompareConfigError(
-                    f"Candidate {self.name!r} stage {st!r} has unknown harness {st_harness!r}"
-                )
-
-        if not isinstance(self.tier, str) or self.tier.strip().lower() not in REVIEW_TIERS:
-            raise CompareConfigError(
-                f"Candidate {self.name!r} has invalid tier {self.tier!r}; expected one of {REVIEW_TIERS}"
-            )
-        self.tier = self.tier.strip().lower()
-
-        if not isinstance(self.profile, str) or self.profile.strip() not in EVAL_PROFILES:
-            valid_profs = ", ".join(EVAL_PROFILES)
-            raise CompareConfigError(
-                f"Candidate {self.name!r} has invalid profile {self.profile!r}; expected one of: {valid_profs}"
-            )
+            for key in ('model','effort',*_ROUTES):
+                raw = getattr(self,key)
+                validate = validate_model_name if 'model' in key else validate_effort_name
+                path = self.name+'.'+key
+                if key=='stage_harnesses':
+                    clean = {str(k).strip():str(v).lower().strip() for k,v in dict(raw).items() if str(k).strip() and str(v).strip()}
+                elif key in _ROUTES:
+                    clean = validate_stage_value_map(dict(raw),field_name=path,validator=validate)
+                else:
+                    clean = validate(raw,field_name=path)
+                setattr(self,key,clean)
+        except ValueError as error:
+            raise CompareConfigError(str(error)) from error
+        for stage,provider in self.stage_harnesses.items():
+            _check(provider in _HARNESSES,f'{label} stage {stage!r} has unknown harness {provider!r}')
+        _check(_text(self.tier) and self.tier.lower().strip() in REVIEW_TIERS,
+               f'{label} has invalid tier {self.tier!r}; expected one of {REVIEW_TIERS}')
+        self.tier = self.tier.lower().strip()
+        _check(_text(self.profile) in EVAL_PROFILES,f"{label} has invalid profile {self.profile!r}; expected one of: {', '.join(EVAL_PROFILES)}")
         self.profile = self.profile.strip()
-
-        self.stages = _validate_stages_list(self.stages)
-        if self.run_explorer is not None and not isinstance(self.run_explorer, bool):
-            self.run_explorer = _parse_bool_flag(
-                self.run_explorer, field_name=f"{self.name}.run_explorer"
-            )
+        if self.stages is not None:
+            _check(isinstance(self.stages,Sequence),'Candidate stages must be a comma-separated string or list')
+            items = self.stages.split(',') if isinstance(self.stages,str) else self.stages
+            self.stages = tuple(str(s).strip() for s in items if str(s).strip())
+            _check(self.stages,'Candidate stages cannot be empty when specified')
+        if self.run_explorer is not None:
+            self.run_explorer = _flag(self.name+'.run_explorer',self.run_explorer)
         self.allow_default_model = bool(self.allow_default_model)
-        if not _is_strict_int(self.timeout_s) or self.timeout_s <= 0:
-            raise CompareConfigError(
-                f"Candidate {self.name!r} timeout_s must be > 0, got {self.timeout_s!r}"
-            )
-        explicit_workers = self.max_workers is not None
-        if (
-            not isinstance(self.sandbox_backend, str)
-            or self.sandbox_backend.strip().lower() not in _VALID_SANDBOX_BACKENDS
-        ):
-            raise CompareConfigError(
-                f"Candidate {self.name!r} sandbox_backend must be local or openshell"
-            )
-        self.sandbox_backend = self.sandbox_backend.strip().lower()
-        self.notes = str(self.notes or "").strip()
-
-        if self.stages is not None:
-            specialist_stages: Sequence[str] = self.stages
-        elif self.tier == "skip":
-            specialist_stages = ()
-        else:
-            specialist_stages = TIER_SPECIALISTS.get(
-                self.tier, TIER_SPECIALISTS["standard"]
-            )
+        _check(_integer(self.timeout_s) and self.timeout_s>0,f'{label} timeout_s must be > 0, got {self.timeout_s!r}')
+        _check(_text(self.sandbox_backend) and self.sandbox_backend.strip().lower() in ('local','openshell'),
+               f'{label} sandbox_backend must be local or openshell')
+        self.sandbox_backend = self.sandbox_backend.lower().strip()
+        self.notes = str(self.notes or '').strip()
+        routing = dict(default_harness=self.harness,model=self.model,stage_harnesses=self.stage_harnesses,
+                       stage_models=self.stage_models,harness_models=self.harness_models)
+        specs = self.stages or (() if self.tier=='skip' else TIER_SPECIALISTS.get(self.tier,TIER_SPECIALISTS['standard']))
         try:
-            resolved_workers, resolved_preset, concurrency_warning = (
-                resolve_concurrency_settings(
-                    max_workers=self.max_workers,
-                    concurrency_preset=self.concurrency_preset,
-                    stages=specialist_stages,
-                    default_harness=self.harness,
-                    stage_harnesses=self.stage_harnesses,
-                    model=self.model,
-                    harness_models=self.harness_models,
-                    stage_models=self.stage_models,
-                    explicit_max_workers=explicit_workers,
-                    auto_serialize_local=True,
-                    context_label=f"Candidate {self.name!r} Stage 2",
-                )
-            )
+            self.max_workers,self.concurrency_preset,warning = resolve_concurrency_settings(
+                **routing,max_workers=self.max_workers,stages=specs,concurrency_preset=self.concurrency_preset,
+                explicit_max_workers=self.max_workers is not None,auto_serialize_local=True,context_label=label+' Stage 2')
         except ValueError as exc:
-            raise CompareConfigError(f"Candidate {self.name!r}: {exc}") from exc
-        self.max_workers = resolved_workers
-        self.concurrency_preset = resolved_preset
-        if concurrency_warning:
-            self.warnings.append(concurrency_warning)
-
-        # Require explicit model pinning across all non-mock stages unless allow_default_model.
+            raise CompareConfigError(f'{label}: {exc}') from exc
+        if warning:
+            self.warnings.append(warning)
         if not self.allow_default_model:
-            stage_list = self._diff_stage_list()
+            stages = []
+            if self.tier!='skip' or self.stages:
+                explorer = self.tier in ('auto','deep') if self.run_explorer is None else self.run_explorer
+                if explorer:
+                    stages.append('explorer')
+                stages.extend(self.stages or TIER_SPECIALISTS.get('deep' if self.tier=='auto' else self.tier,()))
+                stages.append('verifier_judge')
             try:
-                validate_explicit_stage_models(
-                    stage_list,
-                    default_harness=self.harness,
-                    stage_harnesses=self.stage_harnesses,
-                    model=self.model,
-                    harness_models=self.harness_models,
-                    stage_models=self.stage_models,
-                    allow_default_model=self.allow_default_model,
-                )
+                validate_explicit_stage_models(stages,**routing,allow_default_model=False)
             except ValueError as exc:
-                raise CompareConfigError(
-                    f"Candidate {self.name!r} must pin an explicit model "
-                    "(or set allow_default_model=true): "
-                    f"{exc}"
-                ) from exc
-
-    def _diff_stage_list(self) -> list[str]:
-        if self.tier == "skip" and self.stages is None:
-            return []
-        if self.stages is not None:
-            specs: Sequence[str] = self.stages
-        elif self.tier == "auto":
-            specs = TIER_SPECIALISTS["deep"]
-        else:
-            specs = TIER_SPECIALISTS.get(self.tier, ())
-        explorer = (
-            (self.tier in {"deep", "auto"})
-            if self.run_explorer is None
-            else self.run_explorer
-        )
-        ordered = (["explorer"] if explorer else []) + list(specs) + ["verifier_judge"]
-        return ordered
+                raise CompareConfigError(f'{label} must pin an explicit model (or set allow_default_model=true): {exc}') from exc
 
     def to_dict(self) -> dict[str, Any]:
-        """Return serialized configuration dictionary."""
-        raw = asdict(self)
-        if self.stages is not None:
-            raw["stages"] = list(self.stages)
-        return raw
+        return dict(asdict(self),stages=list(self.stages) if self.stages is not None else None)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True,frozen=True)
 class ComparisonThresholds:
-    """Deterministic acceptance gates applied to corpus/comparison evaluation."""
-
     min_precision_pct: int = TARGET_PRECISION_PCT
     min_recall_pct: int = TARGET_RECALL_PCT
     max_clean_fpr_pct: int = TARGET_CLEAN_FPR_PCT
@@ -323,1665 +173,698 @@ class ComparisonThresholds:
     require_no_degraded: bool = True
 
     def __post_init__(self) -> None:
-        for attr in (
-            "min_precision_pct",
-            "min_recall_pct",
-            "max_clean_fpr_pct",
-            "max_p50_latency_s",
-            "max_failed_cases",
-        ):
-            val = getattr(self, attr)
-            if not _is_strict_int(val) or val < 0:
-                raise CompareConfigError(f"Threshold {attr} must be a non-negative integer")
-        if self.min_precision_pct > 100 or self.min_recall_pct > 100 or self.max_clean_fpr_pct > 100:
-            raise CompareConfigError("Percentage thresholds must be in [0, 100]")
+        for key in self.__slots__[:-1]:
+            value = getattr(self,key)
+            _check(_integer(value) and value>=0,f'Threshold {key} must be a non-negative integer')
+        _check(max(self.min_precision_pct,self.min_recall_pct,self.max_clean_fpr_pct)<=100,'Percentage thresholds must be in [0, 100]')
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> ComparisonThresholds:
-        """Build thresholds from optional mapping values."""
-        if not data:
-            return cls()
-        return cls(
-            min_precision_pct=int(data.get("min_precision_pct", TARGET_PRECISION_PCT)),
-            min_recall_pct=int(data.get("min_recall_pct", TARGET_RECALL_PCT)),
-            max_clean_fpr_pct=int(data.get("max_clean_fpr_pct", TARGET_CLEAN_FPR_PCT)),
-            max_p50_latency_s=int(data.get("max_p50_latency_s", TARGET_STANDARD_P50_S)),
-            max_failed_cases=int(data.get("max_failed_cases", 0)),
-            require_no_degraded=_parse_bool_flag(
-                data.get("require_no_degraded", True),
-                field_name="thresholds.require_no_degraded",
-            ),
-        )
+        data = data or {}
+        return cls(**{k:int(data[k]) for k in cls.__slots__[:-1] if k in data},
+                   require_no_degraded=_flag('thresholds.require_no_degraded',data.get('require_no_degraded',True)))
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize threshold settings."""
-        return {
-            "min_precision_pct": self.min_precision_pct,
-            "min_recall_pct": self.min_recall_pct,
-            "max_clean_fpr_pct": self.max_clean_fpr_pct,
-            "max_p50_latency_s": self.max_p50_latency_s,
-            "max_failed_cases": self.max_failed_cases,
-            "require_no_degraded": self.require_no_degraded,
-        }
+        return asdict(self)
+
+
+def _slug(text):
+    return re.sub('[^A-Za-z0-9._-]+','-',text)
+
+
+def _candidate(entry,cli=False):
+    _check(isinstance(entry,Mapping),'Matrix candidate entry must be a table/object')
+    _check('name' in entry and 'harness' in entry,"Each matrix candidate must define 'name' and 'harness'")
+    params = {key:str(entry[key]) for key in ('name','harness','tier','profile','sandbox_backend','concurrency_preset') if key in entry}
+    params.update({key:dict(entry.get(key) or {}) for key in _ROUTES})
+    params.update({key:entry.get(key) for key in ('model','effort','stages','run_explorer')})
+    params.update(notes=str(entry.get('notes') or ''),allow_default_model=bool(entry.get('allow_default_model')))
+    if not cli and entry.get('max_workers') is not None:
+        params['max_workers'] = _positive('max_workers',entry['max_workers'])
+    if cli:
+        for key in ('run_explorer','allow_default_model'):
+            if key in entry:
+                params[key] = _flag(key,entry[key])
+    params['timeout_s'] = _positive('timeout' if cli else 'timeout_s',entry.get('timeout_s',entry.get('timeout',300)))
+    if cli and 'max_workers' in entry:
+        params['max_workers'] = _positive('max_workers',entry['max_workers'])
+    return CandidateSpec(**params)
 
 
 def parse_candidate_spec(raw: str) -> CandidateSpec:
-    """Parse a CLI ``key=value,...`` candidate definition into a ``CandidateSpec``."""
-    if not isinstance(raw, str) or not raw.strip():
-        raise CompareConfigError("Candidate specification string cannot be empty")
-    fields: dict[str, str] = {}
-    stage_harnesses: dict[str, str] = {}
-    stage_models: dict[str, str] = {}
-    stage_efforts: dict[str, str] = {}
-    harness_models: dict[str, str] = {}
-    stages_items: list[str] = []
-
-    for token in raw.split(","):
-        part = token.strip()
-        if not part:
-            continue
-        if "=" not in part:
-            raise CompareConfigError(
-                f"Expected key=value pair in --candidate spec, got {part!r}"
-            )
-        key, value = part.split("=", 1)
-        k = key.strip().lower()
-        v = value.strip()
-        if not k or not v:
-            raise CompareConfigError(
-                f"Expected non-empty key and value in --candidate spec, got {part!r}"
-            )
-        if k in {"stage_harness", "stage_model", "stage_effort", "harness_model"}:
-            if ":" not in v:
-                raise CompareConfigError(
-                    f"Expected KEY:VALUE for {k} inside --candidate, got {v!r}"
-                )
-            sub_k, sub_v = v.split(":", 1)
-            sub_k = sub_k.strip()
-            sub_v = sub_v.strip()
-            if not sub_k or not sub_v:
-                raise CompareConfigError(f"Empty {k} mapping entry {v!r}")
-            if k == "stage_harness":
-                stage_harnesses[sub_k] = sub_v
-            elif k == "stage_model":
-                stage_models[sub_k] = sub_v
-            elif k == "stage_effort":
-                stage_efforts[sub_k] = sub_v
-            else:
-                harness_models[sub_k] = sub_v
-        elif k == "stage":
-            stages_items.append(v)
-        elif k == "stages":
-            stages_items.extend(s.strip() for s in v.replace(";", "+").split("+") if s.strip())
+    _check(_text(raw),'Candidate specification string cannot be empty')
+    aliases = dict(stage_harness='stage_harnesses',stage_model='stage_models',stage_effort='stage_efforts',harness_model='harness_models')
+    fields,stages = {},[]
+    routes = {key:{} for key in _ROUTES}
+    for item in filter(None,map(str.strip,raw.split(','))):
+        key,separator,value = item.partition('=')
+        _check(separator,f'Expected key=value pair in --candidate spec, got {item!r}')
+        key,value = key.lower().strip(),value.strip()
+        _check(key and value,f'Expected non-empty key and value in --candidate spec, got {item!r}')
+        if key in aliases:
+            target,separator,setting = value.partition(':')
+            _check(separator,f'Expected KEY:VALUE for {key} inside --candidate, got {value!r}')
+            _check(target.strip() and setting.strip(),f'Empty {key} mapping entry {value!r}')
+            routes[aliases[key]][target.strip()] = setting.strip()
+        elif key=='stage':
+            stages.append(value)
+        elif key=='stages':
+            stages.extend(filter(None,map(str.strip,re.split('[;+]',value))))
         else:
-            fields[k] = v
-
-    if "harness" not in fields:
-        raise CompareConfigError(
-            f"--candidate spec must include harness=..., got {raw!r}"
-        )
-    harness = fields["harness"].strip().lower()
-    model = fields.get("model")
-    effort = fields.get("effort")
-    default_name = harness
-    if model:
-        sanitized_model = re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-")
-        if sanitized_model:
-            default_name = f"{harness}-{sanitized_model}"
-        if effort:
-            default_name = f"{default_name}-{effort}"
-    name = fields.get("name") or default_name
-
-    kwargs: dict[str, Any] = {
-        "name": name,
-        "harness": harness,
-        "model": model,
-        "effort": effort,
-        "tier": fields.get("tier", "standard"),
-        "profile": fields.get("profile", "no_explorer_ablation"),
-        "stages": tuple(stages_items) if stages_items else None,
-        "harness_models": harness_models,
-        "stage_harnesses": stage_harnesses,
-        "stage_models": stage_models,
-        "stage_efforts": stage_efforts,
-        "concurrency_preset": fields.get("concurrency_preset", "auto"),
-        "notes": fields.get("notes", ""),
-        "sandbox_backend": fields.get("sandbox_backend", "local"),
-    }
-    if "run_explorer" in fields:
-        kwargs["run_explorer"] = _parse_bool_flag(
-            fields["run_explorer"], field_name="run_explorer"
-        )
-    if "allow_default_model" in fields:
-        kwargs["allow_default_model"] = _parse_bool_flag(
-            fields["allow_default_model"], field_name="allow_default_model"
-        )
-    if "timeout" in fields or "timeout_s" in fields:
-        kwargs["timeout_s"] = _parse_positive_int(
-            fields.get("timeout_s", fields.get("timeout")),
-            field_name="timeout",
-        )
-    if "max_workers" in fields:
-        kwargs["max_workers"] = _parse_positive_int(
-            fields["max_workers"], field_name="max_workers"
-        )
-    return CandidateSpec(**kwargs)
+            fields[key] = value
+    _check('harness' in fields,f'--candidate spec must include harness=..., got {raw!r}')
+    name = fields['harness'].lower()
+    if 'model' in fields:
+        name = '-'.join(filter(None,(name,_slug(fields['model']).strip('-'),fields.get('effort'))))
+    fields.setdefault('name',name)
+    return _candidate(dict(fields,**routes,stages=stages or None),True)
 
 
-def _candidate_from_mapping(entry: Mapping[str, Any]) -> CandidateSpec:
-    if not isinstance(entry, Mapping):
-        raise CompareConfigError("Matrix candidate entry must be a table/object")
-    if "name" not in entry or "harness" not in entry:
-        raise CompareConfigError("Each matrix candidate must define 'name' and 'harness'")
-    timeout_val = entry.get("timeout_s", entry.get("timeout", 300))
-    raw_workers = entry.get("max_workers")
-    parsed_workers = (
-        _parse_positive_int(raw_workers, field_name="max_workers")
-        if raw_workers is not None
-        else None
-    )
-    return CandidateSpec(
-        name=str(entry["name"]),
-        harness=str(entry["harness"]),
-        model=entry.get("model"),
-        effort=entry.get("effort"),
-        tier=str(entry.get("tier", "standard")),
-        profile=str(entry.get("profile", "no_explorer_ablation")),
-        stages=entry.get("stages"),
-        run_explorer=entry.get("run_explorer"),
-        harness_models=dict(entry.get("harness_models") or {}),
-        stage_harnesses=dict(entry.get("stage_harnesses") or {}),
-        stage_models=dict(entry.get("stage_models") or {}),
-        stage_efforts=dict(entry.get("stage_efforts") or {}),
-        allow_default_model=bool(entry.get("allow_default_model", False)),
-        timeout_s=_parse_positive_int(timeout_val, field_name="timeout_s"),
-        max_workers=parsed_workers,
-        concurrency_preset=str(entry.get("concurrency_preset", "auto")),
-        sandbox_backend=str(entry.get("sandbox_backend", "local")),
-        notes=str(entry.get("notes") or ""),
-    )
-
-
-def load_candidate_matrix(
-    path: str | Path,
-) -> tuple[list[CandidateSpec], str | None, dict[str, Any]]:
-    """Load a declarative ``.toml`` or ``.json`` model-comparison matrix file."""
-    matrix_path = Path(path).resolve()
-    if not matrix_path.is_file():
-        raise CompareConfigError(f"Model matrix file not found: {matrix_path}")
-    suffix = matrix_path.suffix.lower()
-    try:
-        raw_bytes = matrix_path.read_bytes()
-        if suffix == ".toml":
-            data = tomllib.loads(raw_bytes.decode("utf-8"))
-        elif suffix == ".json":
-            data = json.loads(raw_bytes.decode("utf-8"))
-        else:
-            raise CompareConfigError(
-                f"Unsupported matrix format {suffix!r}; expected .toml or .json"
-            )
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
-        raise CompareConfigError(
-            f"Failed to parse model matrix {matrix_path}: {exc}"
-        ) from exc
-
-    if not isinstance(data, Mapping):
-        raise CompareConfigError("Model matrix root must be a table or JSON object")
-
-    raw_candidates = data.get("candidates")
-    if not isinstance(raw_candidates, list) or not raw_candidates:
-        raise CompareConfigError("Model matrix must define a non-empty 'candidates' list")
-
-    candidates: list[CandidateSpec] = []
-    seen_names: set[str] = set()
-    for entry in raw_candidates:
-        spec = _candidate_from_mapping(entry)
-        if spec.name in seen_names:
-            raise CompareConfigError(f"Duplicate candidate name {spec.name!r} in matrix")
-        seen_names.add(spec.name)
-        candidates.append(spec)
-
-    baseline_receipt_raw = data.get("baseline_receipt")
-    resolved_baseline_receipt: str | None = None
-    if baseline_receipt_raw is not None:
-        if not isinstance(baseline_receipt_raw, str) or not baseline_receipt_raw.strip():
-            raise CompareConfigError("Matrix 'baseline_receipt' must be a non-empty string path")
-        cand_path = Path(baseline_receipt_raw.strip())
-        if cand_path.is_absolute():
-            resolved_baseline_receipt = str(cand_path)
-        else:
-            rel_to_matrix = (matrix_path.parent / cand_path).resolve()
-            rel_to_cwd = cand_path.resolve()
-            resolved_baseline_receipt = (
-                str(rel_to_matrix) if rel_to_matrix.is_file() or not rel_to_cwd.is_file() else str(rel_to_cwd)
-            )
-
-    baseline_profile_raw = data.get("baseline_profile")
-    resolved_baseline_profile: str | None = None
-    if baseline_profile_raw is not None:
-        if not isinstance(baseline_profile_raw, str) or not baseline_profile_raw.strip():
-            raise CompareConfigError("Matrix 'baseline_profile' must be a non-empty string")
-        resolved_baseline_profile = baseline_profile_raw.strip()
-
-    baseline = data.get("baseline")
-    if baseline is not None:
-        if resolved_baseline_receipt is not None:
-            baseline = _validate_candidate_name(baseline)
-            if baseline in seen_names:
-                raise CompareConfigError(
-                    f"Matrix baseline {baseline!r} collides with challenger candidate name in matrix"
-                )
-        else:
-            if not isinstance(baseline, str) or baseline.strip() not in seen_names:
-                raise CompareConfigError(
-                    f"Matrix baseline {baseline!r} must match one of: {', '.join(sorted(seen_names))}"
-                )
-            baseline = baseline.strip()
-
-    meta: dict[str, Any] = {}
-    if resolved_baseline_receipt is not None:
-        meta["baseline_receipt"] = resolved_baseline_receipt
-    if resolved_baseline_profile is not None:
-        meta["baseline_profile"] = resolved_baseline_profile
-    if "title" in data and data["title"] is not None:
-        meta["title"] = str(data["title"]).strip()
-    if "thresholds" in data and data["thresholds"] is not None:
-        if not isinstance(data["thresholds"], Mapping):
-            raise CompareConfigError("Matrix 'thresholds' must be a table/object")
-        meta["thresholds"] = ComparisonThresholds.from_mapping(data["thresholds"])
-    if "judge" in data and data["judge"] is not None:
-        if not isinstance(data["judge"], Mapping):
-            raise CompareConfigError("Matrix 'judge' must be a table/object")
-        reject_host_harness(data["judge"].get("harness"), exc_type=CompareConfigError)
-        meta["judge"] = dict(data["judge"])
-    return candidates, baseline, meta
-
-
-def _validate_candidate_list(
-    candidates: Sequence[CandidateSpec],
-    *,
-    baseline: str | None = None,
-) -> tuple[list[CandidateSpec], str]:
-    specs = list(candidates)
-    if len(specs) < 2:
-        raise CompareConfigError(
-            "Comparison requires at least 2 distinct candidates (baseline and challenger)"
-        )
-    seen: set[str] = set()
+def _names(specs,suffix=''):
+    indexed = {}
     for spec in specs:
-        if spec.name in seen:
-            raise CompareConfigError(f"Duplicate candidate name {spec.name!r}")
-        seen.add(spec.name)
-    if baseline is None:
-        resolved_baseline = specs[0].name
-    else:
-        if baseline not in seen:
-            raise CompareConfigError(
-                f"Baseline {baseline!r} is not in candidates: {', '.join(sorted(seen))}"
-            )
-        resolved_baseline = baseline
-    return specs, resolved_baseline
+        _check(spec.name not in indexed,f'Duplicate candidate name {spec.name!r}{suffix}')
+        indexed[spec.name] = spec
+    return indexed
 
 
-def load_baseline_receipt_row(
-    receipt_path: str | Path,
-    *,
-    manifest: CorpusManifest,
-    thresholds: ComparisonThresholds,
-    baseline_name: str | None = None,
-    baseline_profile: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
-    """Load a measured/eval receipt JSON as the frozen baseline row for corpus comparison."""
-    resolved_path = Path(receipt_path).resolve()
-    if not resolved_path.is_file():
-        raise CompareConfigError(f"Baseline receipt file not found: {resolved_path.name}")
+def _baseline(specs,baseline):
+    _check(len(specs)>=2,'Comparison requires at least 2 distinct candidates (baseline and challenger)')
+    names = _names(specs)
+    _check(baseline is None or baseline in names,f"Baseline {baseline!r} is not in candidates: {', '.join(sorted(names))}")
+    return specs[0].name if baseline is None else baseline
+
+
+def load_candidate_matrix(path: str | Path) -> tuple[list[CandidateSpec], str | None, dict[str, Any]]:
+    source = Path(path).resolve()
+    _check(source.is_file(),f'Model matrix file not found: {source}')
+    suffix = source.suffix.lower()
     try:
-        payload = json.loads(resolved_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CompareConfigError(
-            f"Failed to parse baseline receipt {resolved_path.name}: {exc}"
-        ) from exc
-    if not isinstance(payload, Mapping):
-        raise CompareConfigError(
-            f"Baseline receipt {resolved_path.name} JSON root must be an object"
-        )
-    if payload.get("schema_version") != "1.0":
-        raise CompareConfigError(
-            f"Baseline receipt {resolved_path.name} has unsupported schema_version "
-            f"{payload.get('schema_version')!r}; expected '1.0'"
-        )
-
-    corpus_info = payload.get("corpus")
-    receipt_digest = (
-        str(corpus_info.get("digest") or "") if isinstance(corpus_info, Mapping) else ""
-    )
-    if not receipt_digest:
-        raise CompareConfigError(
-            f"Baseline receipt {resolved_path.name} is missing corpus.digest"
-        )
-    if receipt_digest != manifest.corpus_digest:
-        raise CompareConfigError(
-            f"Baseline receipt corpus.digest {receipt_digest[:12]} does not match "
-            f"manifest corpus_digest {manifest.corpus_digest[:12]}"
-        )
-
-    summary: Mapping[str, Any] | None = None
-    cases: list[Any] = []
-    profiles_map = payload.get("profiles")
-    if baseline_profile is not None:
-        target_prof = baseline_profile.strip()
-        if not target_prof:
-            raise CompareConfigError("baseline_profile cannot be empty")
-        if (
-            isinstance(profiles_map, Mapping)
-            and target_prof in profiles_map
-            and isinstance(profiles_map[target_prof], Mapping)
-        ):
-            prof_entry = profiles_map[target_prof]
-            raw_sel = prof_entry.get("selected_profile")
-            if isinstance(raw_sel, Mapping):
-                summary = raw_sel
-            raw_cases = prof_entry.get("cases")
-            if isinstance(raw_cases, list):
-                cases = list(raw_cases)
-        elif (
-            isinstance(payload.get("selected_profile"), Mapping)
-            and str(payload["selected_profile"].get("profile") or "") == target_prof
-        ):
-            summary = payload["selected_profile"]
-            raw_cases = payload.get("cases")
-            if isinstance(raw_cases, list):
-                cases = list(raw_cases)
-        if summary is None:
-            raise CompareConfigError(
-                f"Baseline receipt {resolved_path.name} does not contain profile {target_prof!r}"
-            )
-    else:
-        raw_sel = payload.get("selected_profile")
-        if not isinstance(raw_sel, Mapping):
-            raise CompareConfigError(
-                f"Baseline receipt {resolved_path.name} is missing selected_profile"
-            )
-        summary = raw_sel
-        prof_name = str(summary.get("profile") or "").strip()
-        if (
-            isinstance(profiles_map, Mapping)
-            and prof_name in profiles_map
-            and isinstance(profiles_map[prof_name], Mapping)
-            and isinstance(profiles_map[prof_name].get("cases"), list)
-        ):
-            cases = list(profiles_map[prof_name]["cases"])
-        elif isinstance(payload.get("cases"), list):
-            cases = list(payload["cases"])
-
-    harness_val = str(summary.get("harness") or "unknown").strip().lower()
-    model_val = summary.get("model")
-    model_str = str(model_val).strip() if isinstance(model_val, str) and model_val.strip() else None
-    prof_str = str(summary.get("profile") or baseline_profile or "standard").strip()
-
-    if baseline_name is not None:
-        resolved_name = _validate_candidate_name(baseline_name)
-    else:
-        if model_str:
-            sanitized_model = re.sub(r"[^A-Za-z0-9._-]+", "-", model_str).strip(".-_")
-            raw_name = f"{harness_val}-{sanitized_model}" if sanitized_model else harness_val
-        elif prof_str:
-            sanitized_prof = re.sub(r"[^A-Za-z0-9._-]+", "-", prof_str).strip(".-_")
-            raw_name = f"{harness_val}-{sanitized_prof}" if sanitized_prof else "baseline-receipt"
+        raw = source.read_bytes()
+        _check(suffix in ('.json','.toml'),f'Unsupported matrix format {suffix!r}; expected .toml or .json')
+        data = (tomllib if suffix=='.toml' else json).loads(raw.decode())
+    except (OSError,UnicodeDecodeError,tomllib.TOMLDecodeError,json.JSONDecodeError) as exc:
+        raise CompareConfigError(f'Failed to parse model matrix {source}: {exc}') from exc
+    _check(isinstance(data,Mapping),'Model matrix root must be a table or JSON object')
+    entries = data.get('candidates')
+    _check(isinstance(entries,list) and entries,"Model matrix must define a non-empty 'candidates' list")
+    names = _names(map(_candidate,entries),' in matrix')
+    meta = {}
+    if (raw:=data.get('baseline_receipt')) is not None:
+        _check(_text(raw),"Matrix 'baseline_receipt' must be a non-empty string path")
+        location = Path(raw.strip())
+        if not location.is_absolute():
+            neighbor = (source.parent/location).resolve()
+            location = location.resolve() if not neighbor.is_file() and location.resolve().is_file() else neighbor
+        meta['baseline_receipt'] = str(location)
+    if (profile:=data.get('baseline_profile')) is not None:
+        _check(_text(profile),"Matrix 'baseline_profile' must be a non-empty string")
+        meta['baseline_profile'] = profile.strip()
+    baseline = data.get('baseline')
+    if baseline is not None:
+        if 'baseline_receipt' in meta:
+            _check(_name(baseline) not in names,f'Matrix baseline {baseline!r} collides with challenger candidate name in matrix')
         else:
-            raw_name = "baseline-receipt"
-        resolved_name = _validate_candidate_name(raw_name[:64])
-
-    effort_val: str | None = None
-    if isinstance(summary.get("effort"), str) and summary["effort"].strip():
-        effort_val = summary["effort"].strip()
-    elif isinstance(summary.get("stage_efforts"), Mapping):
-        for v in summary["stage_efforts"].values():
-            if isinstance(v, str) and v.strip():
-                effort_val = v.strip()
-                break
-
-    degraded_cases = sum(
-        1
-        for c in cases
-        if isinstance(c, Mapping) and str(c.get("status") or "") not in {"completed", "skipped"}
-    )
-    adj_errs = summary.get("adjudication_errors") or []
-    adj_err_count = len(adj_errs) if isinstance(adj_errs, list) else int(adj_errs or 0)
-    summary_for_gate = dict(summary)
-    summary_for_gate["degraded_cases"] = degraded_cases
-    summary_for_gate["adjudication_errors"] = adj_err_count
-    gate_passed, gate_failures = _evaluate_candidate_gates(summary_for_gate, thresholds)
-
-    row = {
-        "name": resolved_name,
-        "source": "baseline_receipt",
-        "baseline_receipt_path": resolved_path.name,
-        "harness": harness_val,
-        "model": model_str,
-        "effort": effort_val,
-        "profile": prof_str,
-        "max_workers": None,
-        "timeout_s": None,
-        "precision_pct": int(summary["precision_pct"]),
-        "strict_precision_pct": int(summary["strict_precision_pct"]),
-        "recall_pct": int(summary["recall_pct"]),
-        "f1_pct": int(summary["f1_pct"]),
-        "clean_pr_fpr_pct": int(summary["clean_pr_fpr_pct"]),
-        "p50_latency_s": int(summary["p50_latency_s"]),
-        "p95_latency_s": int(summary["p95_latency_s"]),
-        "tp": int(summary["tp"]),
-        "adjudicated_valid_extra": int(summary.get("adjudicated_valid_extra", 0)),
-        "fp": int(summary["fp"]),
-        "raw_fp": int(summary.get("raw_fp", summary["fp"])),
-        "fn": int(summary["fn"]),
-        "failed_cases": int(summary.get("failed_cases", 0)),
-        "degraded_cases": degraded_cases,
-        "adjudication_errors": adj_err_count,
-        "stage_call_count": int(summary.get("stage_call_count", 0)),
-        "gate_passed": gate_passed,
-        "gate_failures": gate_failures,
-        "receipt_relpath": None,
-    }
-    receipt_status = str(payload.get("status") or "measured")
-    detail = {
-        "status": receipt_status,
-        "source": "baseline_receipt",
-        "baseline_receipt_path": resolved_path.name,
-        "selected_profile": dict(summary),
-        "cases": cases,
-    }
-    harness_versions = (
-        dict(payload.get("harness_versions") or {})
-        if isinstance(payload.get("harness_versions"), Mapping)
-        else {}
-    )
-    return row, detail, receipt_status, harness_versions
-
-
-def _spans_overlap(
-    a_start: int,
-    a_end: int,
-    b_start: int,
-    b_end: int,
-    tolerance: int,
-) -> bool:
-    return (a_start - tolerance) <= b_end and (b_start - tolerance) <= a_end
-
-
-def build_finding_overlap_matrix(
-    candidate_findings: Mapping[str, Sequence[Mapping[str, Any]]],
-    *,
-    baseline: str,
-    candidate_wall_times: Mapping[str, float] | None = None,
-    line_tolerance: int = DEFAULT_DIFF_OVERLAP_TOLERANCE,
-) -> dict[str, Any]:
-    """Cluster verified findings by location overlap and compute pairwise baseline stats."""
-    clusters: list[dict[str, Any]] = []
-    for cand_name, findings in candidate_findings.items():
-        for idx, item in enumerate(findings):
-            path = str(item.get("path") or "").strip()
-            side = str(item.get("side") or "RIGHT").strip().upper() or "RIGHT"
-            line_start = int(item.get("line_start") or 1)
-            line_end = int(item.get("line_end") or line_start)
-            if line_end < line_start:
-                line_end = line_start
-            severity = str(item.get("severity") or "nit").strip().lower()
-            title = redact_text(str(item.get("title") or "").strip())
-
-            matched_cluster: dict[str, Any] | None = None
-            for cluster in clusters:
-                if cluster["path"] == path and cluster["side"] == side and _spans_overlap(
-                    cluster["line_start"],
-                    cluster["line_end"],
-                    line_start,
-                    line_end,
-                    line_tolerance,
-                ):
-                    matched_cluster = cluster
-                    break
-
-            occ = {
-                "candidate": cand_name,
-                "finding_index": idx,
-                "finding_id": str(item.get("finding_id") or ""),
-                "severity": severity,
-                "title": title,
-                "line_start": line_start,
-                "line_end": line_end,
-            }
-            if matched_cluster is None:
-                clusters.append(
-                    {
-                        "cluster_id": f"C{len(clusters) + 1:02d}",
-                        "path": path,
-                        "side": side,
-                        "line_start": line_start,
-                        "line_end": line_end,
-                        "max_severity": severity,
-                        "candidates": {cand_name: occ},
-                    }
-                )
+            _check(_text(baseline) in names,f"Matrix baseline {baseline!r} must match one of: {', '.join(sorted(names))}")
+            baseline = baseline.strip()
+    if data.get('title') is not None:
+        meta['title'] = str(data['title']).strip()
+    for key in ('thresholds','judge'):
+        if (entry:=data.get(key)) is not None:
+            _check(isinstance(entry,Mapping),f'Matrix {key!r} must be a table/object')
+            if key=='judge':
+                reject_host_harness(entry.get('harness'),exc_type=CompareConfigError)
+                meta[key] = dict(entry)
             else:
-                matched_cluster["line_start"] = min(matched_cluster["line_start"], line_start)
-                matched_cluster["line_end"] = max(matched_cluster["line_end"], line_end)
-                if SEVERITY_RANK.get(severity, -1) > SEVERITY_RANK.get(
-                    matched_cluster["max_severity"], -1
-                ):
-                    matched_cluster["max_severity"] = severity
-                existing = matched_cluster["candidates"].get(cand_name)
-                if existing is None or SEVERITY_RANK.get(severity, -1) > SEVERITY_RANK.get(
-                    existing["severity"], -1
-                ):
-                    matched_cluster["candidates"][cand_name] = occ
-
-    clusters.sort(
-        key=lambda c: (
-            -SEVERITY_RANK.get(c["max_severity"], -1),
-            c["path"],
-            c["line_start"],
-            c["cluster_id"],
-        )
-    )
-    for idx, cluster in enumerate(clusters, start=1):
-        cluster["cluster_id"] = f"C{idx:02d}"
-        cluster["detected_by"] = sorted(cluster["candidates"].keys())
-        cluster["representative_title"] = next(
-            iter(cluster["candidates"].values())
-        )["title"]
-
-    baseline_clusters = {
-        c["cluster_id"] for c in clusters if baseline in c["candidates"]
-    }
-    baseline_actionable = {
-        c["cluster_id"]
-        for c in clusters
-        if baseline in c["candidates"]
-        and c["candidates"][baseline]["severity"] in {"blocker", "should_fix"}
-    }
-    wall_times = candidate_wall_times or {}
-    base_wall = float(wall_times.get(baseline, 0.0) or 0.0)
-
-    pairwise: dict[str, dict[str, Any]] = {}
-    for cand_name in candidate_findings:
-        cand_clusters = {
-            c["cluster_id"] for c in clusters if cand_name in c["candidates"]
-        }
-        overlap = baseline_clusters & cand_clusters
-        union = baseline_clusters | cand_clusters
-        actionable_overlap = baseline_actionable & cand_clusters
-        cand_wall = float(wall_times.get(cand_name, 0.0) or 0.0)
-        speed_ratio = round(cand_wall / base_wall, 3) if base_wall > 0 else None
-        pairwise[cand_name] = {
-            "baseline": baseline,
-            "overlap_count": len(overlap),
-            "baseline_only_count": len(baseline_clusters - cand_clusters),
-            "challenger_only_count": len(cand_clusters - baseline_clusters),
-            "jaccard_pct": _round_pct(len(overlap), len(union)) if union else 100,
-            "actionable_overlap_pct": (
-                _round_pct(len(actionable_overlap), len(baseline_actionable))
-                if baseline_actionable
-                else 100
-            ),
-            "wall_time_ratio_vs_baseline": speed_ratio,
-        }
-
-    return {
-        "line_tolerance": line_tolerance,
-        "total_clusters": len(clusters),
-        "clusters": clusters,
-        "pairwise_vs_baseline": pairwise,
-    }
+                meta[key] = ComparisonThresholds.from_mapping(entry)
+    return list(names.values()),baseline,meta
 
 
-def _validate_diff_adjudication_judge(
-    specs: Sequence[CandidateSpec],
-    *,
-    judge_harness: str | None,
-    judge_model: str | None,
-    judge_effort: str | None,
-    allow_default_model: bool,
-) -> tuple[str, str | None, str | None]:
-    clean_judge_harness = (judge_harness or "").strip().lower()
-    if not clean_judge_harness:
-        raise CompareConfigError(
-            "Cross-family adjudication requires --judge-harness"
-        )
-    if clean_judge_harness not in _KNOWN_HARNESSES:
-        raise CompareConfigError(f"Unknown judge_harness {judge_harness!r}")
+_METRICS = ('precision_pct','strict_precision_pct','recall_pct','f1_pct','clean_pr_fpr_pct','p50_latency_s','p95_latency_s')
+_TOTALS = ('tp','adjudicated_valid_extra','fp','raw_fp','fn','failed_cases')
+
+
+def _score_row(identity,summary,cases,thresholds,path=None):
+    degraded = sum(str(item.get('status') or '') not in ('completed','skipped') for item in cases if isinstance(item,Mapping))
+    errors = summary.get('adjudication_errors') or 0
+    row = dict(identity,**{key:int(summary[key]) for key in _METRICS+_TOTALS})
+    row.update(degraded_cases=degraded,adjudication_errors=len(errors) if isinstance(errors,list) else int(errors),
+               stage_call_count=int(summary['stage_call_count']))
+    failures = []
+    for key,minimum in [('precision_pct',thresholds.min_precision_pct),('recall_pct',thresholds.min_recall_pct)]:
+        if row[key]<minimum:
+            failures.append(f'{key}={row[key]} < {minimum}')
+    limits = dict(clean_pr_fpr_pct=thresholds.max_clean_fpr_pct,p50_latency_s=thresholds.max_p50_latency_s,
+                  failed_cases=thresholds.max_failed_cases)
+    if thresholds.require_no_degraded:
+        limits['degraded_cases'] = 0
+    limits['adjudication_errors'] = 0
+    failures.extend(f'{key}={row[key]} > {limit}' for key,limit in limits.items() if row[key]>limit)
+    return dict(row,gate_passed=not failures,gate_failures=failures,receipt_relpath=path)
+
+
+def load_baseline_receipt_row(receipt_path: str | Path, *, manifest: CorpusManifest, thresholds: ComparisonThresholds,
+    baseline_name: str | None=None, baseline_profile: str | None=None) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
+    path = Path(receipt_path).resolve()
+    label = 'Baseline receipt '+path.name
+    _check(path.is_file(),f'Baseline receipt file not found: {path.name}')
     try:
-        clean_judge_model = validate_model_name(judge_model, field_name="judge_model")
-        clean_judge_effort = validate_effort_name(judge_effort, field_name="judge_effort")
-    except ValueError as exc:
-        raise CompareConfigError(str(exc)) from exc
-    if clean_judge_harness != "mock" and not allow_default_model and clean_judge_model is None:
-        raise CompareConfigError(
-            "Cross-family adjudication requires explicit --judge-model "
-            "(or allow_default_model=True)"
-        )
+        receipt = json.loads(path.read_text('utf-8'))
+    except (OSError,UnicodeDecodeError,json.JSONDecodeError) as error:
+        raise CompareConfigError(f'Failed to parse baseline receipt {path.name}: {error}') from error
+    _check(isinstance(receipt,Mapping),label+' JSON root must be an object')
+    version = receipt.get('schema_version')
+    _check(version=='1.0',f"{label} has unsupported schema_version {version!r}; expected '1.0'")
+    digest = str(_mapping(receipt.get('corpus')).get('digest') or '')
+    _check(digest,label+' is missing corpus.digest')
+    _check(digest==manifest.corpus_digest,
+           f'Baseline receipt corpus.digest {digest[:12]} does not match manifest corpus_digest {manifest.corpus_digest[:12]}')
+    profiles = _mapping(receipt.get('profiles'))
+    summary = receipt.get('selected_profile')
+    cases = receipt.get('cases')
+    if baseline_profile is None:
+        _check(isinstance(summary,Mapping),label+' is missing selected_profile')
+        nested = _mapping(profiles.get(str(summary.get('profile') or '').strip())).get('cases')
+        if isinstance(nested,list):
+            cases = nested
+    else:
+        key = baseline_profile.strip()
+        _check(key,'baseline_profile cannot be empty')
+        entry = profiles.get(key)
+        if isinstance(entry,Mapping):
+            summary,cases = entry.get('selected_profile'),entry.get('cases')
+        elif str(_mapping(summary).get('profile') or '')!=key:
+            summary = None
+        _check(isinstance(summary,Mapping),f'{label} does not contain profile {key!r}')
+    cases = list(cases) if isinstance(cases,list) else []
+    harness = str(summary.get('harness') or 'unknown').lower().strip()
+    model = _text(summary.get('model')) or None
+    profile = str(summary.get('profile') or baseline_profile or 'standard').strip()
+    if baseline_name is None:
+        suffix = _slug(model or profile).strip('.-_')
+        generated = f'{harness}-{suffix}' if suffix else harness if model else 'baseline-receipt'
+        baseline_name = generated[:64]
+    effort = _text(summary.get('effort')) or next((v.strip() for v in _mapping(summary.get('stage_efforts')).values() if _text(v)),None)
+    origin = dict(source='baseline_receipt',baseline_receipt_path=path.name)
+    identity = dict(name=_name(baseline_name),**origin,harness=harness,model=model,effort=effort,profile=profile,max_workers=None,timeout_s=None)
+    values = dict(adjudicated_valid_extra=0,raw_fp=summary.get('fp'),failed_cases=0,stage_call_count=0)
+    values.update(summary)
+    row = _score_row(identity,values,cases,thresholds)
+    status = str(receipt.get('status') or 'measured')
+    detail = dict(status=status,**origin,selected_profile=dict(summary),cases=cases)
+    return row,detail,status,dict(_mapping(receipt.get('harness_versions')))
+
+
+def select_comparison_winner(rows: Sequence[Mapping[str, Any]], *, baseline: str, thresholds: ComparisonThresholds) -> dict[str, Any]:
+    def quality(item):
+        return (-int(item.get('f1_pct',0)),-int(item.get('precision_pct',0)),int(item.get('clean_pr_fpr_pct',100)),
+                -int(item.get('recall_pct',0)),int(item.get('p50_latency_s',1000000)))
+    passing = [r for r in rows if r.get('gate_passed')]
+    if not passing:
+        return dict(status='no_passing_candidate',recommended_candidate=None,baseline=baseline,gate_passed=False,
+                    reasons=['No candidate met all comparison gates.'])
+    best = min(map(quality,passing))
+    leaders = sorted((r for r in passing if quality(r)==best),key=lambda r:(r.get('name')!=baseline,str(r.get('name') or '')))
+    winner = leaders[0]
+    name = winner['name']
+    result = dict(recommended_candidate=name,baseline=baseline,gate_passed=True)
+    if len(leaders)>1:
+        tied = [r['name'] for r in leaders]
+        action = 'retaining baseline' if baseline==name else 'selected'
+        reason = f"Tie on quality and p50 latency among {', '.join(tied)}; {action} {name!r}."
+        return dict(status='tie',**result,tied_candidates=tied,reasons=[reason])
+    stats = (f"f1={winner['f1_pct']}%, precision={winner['precision_pct']}%, recall={winner['recall_pct']}%, "
+             f"fpr={winner['clean_pr_fpr_pct']}%, p50={winner['p50_latency_s']}s")
+    if name==baseline:
+        return dict(status='baseline_retains',**result,reasons=[f'Baseline {name!r} leads with {stats}.'])
+    for other in rows:
+        if other['name']==baseline:
+            stats += f" vs baseline f1={other['f1_pct']}%, p50={other['p50_latency_s']}s"
+            break
+    return dict(status='challenger_wins',**result,reasons=[f'Challenger {name!r} outperformed baseline {baseline!r} ({stats}).'])
+
+
+def _settings(spec):
+    return dict(effort=spec.effort,allow_default_model=spec.allow_default_model,sandbox_backend=spec.sandbox_backend,
+                timeout_s=spec.timeout_s,max_workers=spec.max_workers,**{k:dict(getattr(spec,k)) for k in _ROUTES})
+
+
+def _summary_fields(spec):
+    return dict(max_workers=spec.max_workers,concurrency_preset=spec.concurrency_preset,timeout_s=spec.timeout_s)
+
+
+def _warnings(rows):
+    return [str(warning) for row in rows for warning in row.get('warnings') or []]
+
+
+
+def run_corpus_comparison(manifest: str | Path, *,
+    candidates: Sequence[CandidateSpec],
+    baseline: str | None=None,
+    baseline_receipt: str | Path | None=None,
+    baseline_profile: str | None=None,
+    title: str='',
+    thresholds: ComparisonThresholds | None=None,
+    judge_harness: str | None=None,
+    judge_model: str | None=None,
+    judge_effort: str | None=None,
+    adjudicate_unmatched: bool=False,
+    judge_harness_instance: ReviewHarness | None=None,
+    independent_judge: bool=True,
+    line_tolerance: int=DEFAULT_LINE_TOLERANCE,
+    review_runner: Any=None,
+    harness_factory: Any=None,
+    harness_instances: Mapping[str, ReviewHarness] | None=None,
+    out_dir: str | Path | None=None,
+    probe_versions: bool | None=None,
+    harness_versions: Mapping[str, Any] | None=None) -> dict[str, Any]:
+    reject_host_harness(judge_harness,getattr(judge_harness_instance,'name',None),exc_type=CompareConfigError)
+    corpus = manifest if hasattr(manifest,'corpus_digest') else load_corpus_manifest(manifest)
+    limits = thresholds or ComparisonThresholds()
+    specs = list(candidates)
+    rows,details,versions,statuses = [],{},dict(harness_versions or {}),set()
+    def record(row,detail,status,observations):
+        rows.append(row)
+        details[row['name']] = detail
+        statuses.add(status)
+        for name,value in observations.items():
+            versions.setdefault(name,value)
+
+    if baseline_receipt is None:
+        baseline = _baseline(specs,baseline)
+    else:
+        _check(specs,'Corpus comparison with --baseline-receipt requires at least 1 challenger candidate')
+        names = _names(specs)
+        record(*load_baseline_receipt_row(baseline_receipt,manifest=corpus,thresholds=limits,
+                                          baseline_name=baseline,baseline_profile=baseline_profile))
+        baseline = str(rows[0]['name'])
+        _check(baseline not in names,f'Challenger candidate name {baseline!r} collides with frozen baseline')
+    root = Path(out_dir).resolve() if out_dir is not None else None
+    if root:
+        root.mkdir(exist_ok=True,parents=True)
+    for spec in specs:
+        directory = root/'candidates'/spec.name if root else None
+        result = run_evaluation(corpus,**_settings(spec),profile=spec.profile,review_harness=spec.harness,review_model=spec.model,
+            judge_harness=judge_harness,judge_model=judge_model,judge_effort=judge_effort,adjudicate_unmatched=adjudicate_unmatched,
+            judge_harness_instance=judge_harness_instance,independent_judge=independent_judge,line_tolerance=line_tolerance,
+            review_runner=review_runner,harness_factory=harness_factory,harness_instances=harness_instances,out_dir=directory,
+            probe_versions=probe_versions,harness_versions=harness_versions)
+        relpath = None
+        if directory:
+            output = directory/'eval-receipt.json'
+            _atomic_write_text(output,json.dumps(redact_data(result),indent=2)+'\n')
+            relpath = output.relative_to(root).as_posix()
+        summary,cases = dict(result['selected_profile']),list(result.get('cases') or [])
+        identity = dict(name=spec.name,source='live',harness=spec.harness,model=spec.model,effort=spec.effort,
+                        profile=spec.profile,**_summary_fields(spec),warnings=spec.warnings.copy())
+        record(_score_row(identity,summary,cases,limits,relpath),dict(status=result['status'],selected_profile=summary,cases=cases),
+               str(result.get('status') or 'measured'),result.get('harness_versions') or {})
+    reference = next(row for row in rows if row['name']==baseline)
+    for row in rows:
+        row['deltas_vs_baseline'] = {key:row[key]-reference[key] for key in _METRICS}
+    decision = select_comparison_winner(rows,baseline=baseline,thresholds=limits)
+    overall = next((s for s in ('mock','failed') if s in statuses),'measured')
+    receipt = dict(schema_version=COMPARE_SCHEMA_VERSION,kind='corpus_comparison',created_at=utc_now_iso(),status=overall,
+        title=title or f'Corpus comparison ({corpus.corpus_id})',independent_judge=independent_judge,harness_versions=versions,
+        corpus=corpus.summary_dict(),thresholds=limits.to_dict(),baseline=baseline,candidates=rows,warnings=_warnings(rows),
+        decision=decision,candidate_details=details)
+    if baseline_receipt is not None:
+        receipt['baseline_receipt'] = dict(path=Path(baseline_receipt).name,profile=reference['profile'],corpus_digest=corpus.corpus_digest)
+    return redact_data(receipt)
+
+
+
+def build_finding_overlap_matrix(candidate_findings: Mapping[str, Sequence[Mapping[str, Any]]], *,
+    baseline: str,
+    candidate_wall_times: Mapping[str, float] | None=None,
+    line_tolerance: int=DEFAULT_DIFF_OVERLAP_TOLERANCE) -> dict[str, Any]:
+    def rank(severity):
+        return SEVERITY_RANK.get(severity,-1)
+    groups,by_file = [],{}
+    for name,findings in candidate_findings.items():
+        for index,finding in enumerate(findings):
+            path = str(finding.get('path') or '').strip()
+            side = str(finding.get('side') or '').strip().upper() or 'RIGHT'
+            start = int(finding.get('line_start') or 1)
+            end = max(start,int(finding.get('line_end') or start))
+            level = str(finding.get('severity') or 'nit').strip().lower()
+            entry = dict(candidate=name,finding_index=index,finding_id=str(finding.get('finding_id') or ''),severity=level,
+                         title=redact_text(str(finding.get('title') or '').strip()),line_start=start,line_end=end)
+            nearby = by_file.setdefault((path,side),[])
+            for group in nearby:
+                if start<=group['line_end']+line_tolerance and end>=group['line_start']-line_tolerance:
+                    group['line_start'] = min(start,group['line_start'])
+                    group['line_end'] = max(end,group['line_end'])
+                    if rank(level)>rank(group['max_severity']):
+                        group['max_severity'] = level
+                    break
+            else:
+                group = dict(cluster_id=f'C{len(groups)+1:02d}',path=path,side=side,line_start=start,line_end=end,
+                             max_severity=level,candidates={})
+                groups.append(group)
+                nearby.append(group)
+            members = group['candidates']
+            if name not in members or rank(level)>rank(members[name]['severity']):
+                members[name] = entry
+
+    groups.sort(key=lambda g:(-rank(g['max_severity']),g['path'],g['line_start'],g['cluster_id']))
+    detected = {name:set() for name in candidate_findings}
+    actionable = set()
+    for number,group in enumerate(groups,1):
+        members = group['candidates']
+        group.update(cluster_id=f'C{number:02d}',detected_by=sorted(members),representative_title=next(iter(members.values()))['title'])
+        for name in members:
+            detected[name].add(number)
+        if members.get(baseline,{}).get('severity') in ('blocker','should_fix'):
+            actionable.add(number)
+    reference = detected.get(baseline,set())
+    def seconds(key):
+        return float((candidate_wall_times or {}).get(key) or 0)
+    elapsed = seconds(baseline)
+    pairs = {}
+    for name,found in detected.items():
+        shared,total = len(reference & found),len(reference | found)
+        pairs[name] = dict(baseline=baseline,overlap_count=shared,baseline_only_count=len(reference)-shared,
+            challenger_only_count=len(found)-shared,jaccard_pct=_percent(shared,total) if total else 100,
+            actionable_overlap_pct=_percent(len(found & actionable),len(actionable)) if actionable else 100,
+            wall_time_ratio_vs_baseline=round(seconds(name)/elapsed,3) if elapsed>0 else None)
+    return dict(line_tolerance=line_tolerance,total_clusters=len(groups),clusters=groups,pairwise_vs_baseline=pairs)
+
+
+_SEVERITIES = ('blockers','should_fix','subtract','nits')
+
+
+def _diff_row(spec,result,elapsed,relative):
+    verification = result.get('verification_report')
+    report = _mapping(verification) if isinstance(verification,Mapping) else _mapping(result.get('summary'))
+    raw = _mapping(report.get('counts')) if isinstance(verification,Mapping) else report
+    fields = (*_SEVERITIES,'verified','dropped','dropped_judge','dropped_deterministic','inline_selected')
+    findings = []
+    mode = 'none'
+    if isinstance(verification,Mapping):
+        findings = [dict(f) for f in report.get('findings') or [] if isinstance(f,Mapping)]
+        mode = str(report.get('parse_mode') or mode)
+    sandbox = result.get('sandbox_receipt') or {}
+    receipts = _mapping(_mapping(sandbox).get('stages'))
+    codes = result.get('stages') or {}
+    stages,timeouts,failed = {},[],[]
+    for name in dict.fromkeys([*codes.keys(),*receipts.keys()]):
+        evidence = _mapping(receipts.get(name))
+        code = int(evidence.get('exit_code',codes.get(name,0)) or 0)
+        timeout = code==124 or 'timed out' in str(evidence.get('stderr') or '').lower()
+        if timeout or code:
+            (timeouts if timeout else failed).append(name)
+        props = {key:str((result.get(route) or {}).get(name) or getattr(spec,key) or '')
+                 for key,route in zip(('harness','model','effort'),_ROUTES[1:])}
+        stages[name] = dict(props,exit_code=code,duration_s=round(float(evidence.get('duration_s') or 0),3),timed_out=timeout)
+    status = str(result.get('round_status') or result.get('status') or 'unknown')
+    row = dict(name=spec.name,harness=spec.harness,model=spec.model,effort=spec.effort,
+        tier=str(result.get('resolved_tier') or result.get('tier') or spec.tier),**_summary_fields(spec),
+        sandbox_backend=spec.sandbox_backend,notes=spec.notes,warnings=spec.warnings.copy(),round_status=status,
+        status_reason=str(result.get('status_reason') or ''),degraded=status!='completed',
+        recommendation=str(report.get('recommendation') or 'Comment'),parse_mode=mode,
+        custody_verified=bool(isinstance(sandbox,Mapping) and sandbox.get('custody_verified',True)),
+        teardown_status=str(_mapping(sandbox).get('teardown_status') or 'completed'),wall_time_s=round(elapsed,3),
+        counts={k:int(raw.get(k) or 0) for k in fields},timed_out_stages=timeouts,failed_stages=failed,stages=stages,case_relpath=relative)
+    return row,findings
+
+
+def _diff_judge(specs,name,model,effort,allow_default):
+    provider = (name or '').lower().strip()
+    _check(provider,'Cross-family adjudication requires --judge-harness')
+    _check(provider in _HARNESSES,f'Unknown judge_harness {name!r}')
+    try:
+        model = validate_model_name(model,field_name='judge_model')
+        effort = validate_effort_name(effort,field_name='judge_effort')
+    except ValueError as error:
+        raise CompareConfigError(str(error)) from error
+    _check(provider=='mock' or allow_default or model is not None,
+           'Cross-family adjudication requires explicit --judge-model (or allow_default_model=True)')
     for spec in specs:
         try:
-            validate_judge_independence(
-                review_harness=spec.harness,
-                review_model=spec.model,
-                harness_models=spec.harness_models,
-                stage_harnesses=spec.stage_harnesses,
-                stage_models=spec.stage_models,
-                judge_harness=clean_judge_harness,
-                judge_model=clean_judge_model,
-                independent_judge=True,
-                uses_llm_judge=True,
-            )
+            validate_judge_independence(review_harness=spec.harness,review_model=spec.model,harness_models=spec.harness_models,
+                stage_models=spec.stage_models,stage_harnesses=spec.stage_harnesses,judge_harness=provider,judge_model=model,
+                independent_judge=True,uses_llm_judge=True)
         except EvalConfigError as exc:
-            raise CompareConfigError(
-                f"Judge conflicts with candidate {spec.name!r}: {exc}"
-            ) from exc
-    return clean_judge_harness, clean_judge_model, clean_judge_effort
+            raise CompareConfigError(f'Judge conflicts with candidate {spec.name!r}: {exc}') from exc
+    return provider,model,effort
 
 
-def _adjudicate_diff_clusters(
-    *,
-    repo_path: Path,
-    base_ref: str,
-    head_ref: str,
-    title: str,
-    clusters: list[dict[str, Any]],
-    judge_harness: ReviewHarness,
-    judge_model: str | None,
-    judge_effort: str | None,
-    timeout_s: int,
-) -> tuple[str | None, list[str]]:
-    if not clusters:
-        return judge_model, []
-    synthetic_items: list[tuple[int, dict[str, Any]]] = []
-    for idx, cluster in enumerate(clusters):
-        first_occ = next(iter(cluster["candidates"].values()))
-        synthetic_items.append(
-            (
-                idx,
-                {
-                    "severity": cluster["max_severity"],
-                    "category": "bug",
-                    "path": cluster["path"],
-                    "line_start": cluster["line_start"],
-                    "line_end": cluster["line_end"],
-                    "title": cluster["representative_title"],
-                    "evidence": f"Detected by: {', '.join(cluster['detected_by'])}",
-                    "why_it_matters": f"Reported finding {first_occ.get('finding_id') or idx}.",
-                    "suggested_fix": "Verify cited behavior directly against the repository diff.",
-                },
-            )
-        )
-    # Reuse the three-dot diff adjudicator from eval_harness via EvalCase container.
-    synthetic_case = EvalCase(
-        case_id="diff-comparison",
-        is_clean_control=False,
-        expected_defects=[],
-        base_ref=base_ref,
-        head_ref=head_ref,
-        source="local",
-        title=title or "Diff Comparison Adjudication",
-    )
-    from .eval_harness import _adjudicate_unmatched_findings
-
-    verdicts, _valid_extra, resolved_model, errors = _adjudicate_unmatched_findings(
-        case=synthetic_case,
-        unmatched_items=synthetic_items,
-        repo_path=repo_path,
-        base_ref=base_ref,
-        head_ref=head_ref,
-        judge_harness=judge_harness,
-        judge_model=judge_model,
-        judge_effort=judge_effort,
-        timeout_s=timeout_s,
-    )
-    verdict_by_idx = {int(v["finding_index"]): v for v in verdicts}
-    for idx, cluster in enumerate(clusters):
-        entry = verdict_by_idx.get(idx, {})
-        cluster["adjudication"] = {
-            "verdict": str(entry.get("verdict") or "false_positive"),
-            "reason": str(entry.get("reason") or ""),
-        }
-    return resolved_model, errors
+def _judge_overlap(groups,repo,base,head,title,judge,model,effort,timeout):
+    if not groups:
+        return model,[]
+    items = []
+    for index,group in enumerate(groups):
+        first = next(iter(group['candidates'].values()))
+        items.append((index,dict(severity=group['max_severity'],category='bug',path=group['path'],
+                     line_start=group['line_start'],line_end=group['line_end'],title=group['representative_title'],
+                     evidence="Detected by: "+', '.join(group['detected_by']),
+                     why_it_matters=f"Reported finding {first.get('finding_id') or index}.",
+                     suggested_fix='Verify cited behavior directly against the repository diff.')))
+    # A non-clean comparison must pass the same expected-defect check as a corpus case.
+    case = EvalCase('diff-comparison',False,base_ref=base,head_ref=head,title=title or 'Diff Comparison Adjudication')
+    decisions,resolved,issues = _judge(case,items,repo,base,head,judge,model,effort,timeout)
+    for decision in decisions:
+        groups[decision['finding_index']]['adjudication'] = {k:decision[k] for k in ('verdict','reason')}
+    return resolved,issues
 
 
-def _summarize_diff_candidate(
-    spec: CandidateSpec,
-    result: Mapping[str, Any],
-    *,
-    wall_time_s: float,
-    case_relpath: str | None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    verification = result.get("verification_report")
-    findings: list[dict[str, Any]] = []
-    counts: dict[str, int] = {
-        "blockers": 0,
-        "should_fix": 0,
-        "subtract": 0,
-        "nits": 0,
-        "verified": 0,
-        "dropped": 0,
-        "dropped_judge": 0,
-        "dropped_deterministic": 0,
-        "inline_selected": 0,
-    }
-    recommendation = "Comment"
-    parse_mode = "none"
-    if isinstance(verification, Mapping):
-        raw_findings = verification.get("findings") or []
-        findings = [dict(f) for f in raw_findings if isinstance(f, Mapping)]
-        recommendation = str(verification.get("recommendation") or "Comment")
-        parse_mode = str(verification.get("parse_mode") or "none")
-        raw_counts = verification.get("counts")
-        if isinstance(raw_counts, Mapping):
-            for key in counts:
-                counts[key] = int(raw_counts.get(key, 0) or 0)
-    elif isinstance(result.get("summary"), Mapping):
-        summary = result["summary"]
-        recommendation = str(summary.get("recommendation") or "Comment")
-        for key in counts:
-            counts[key] = int(summary.get(key, 0) or 0)
 
-    sandbox_receipt = result.get("sandbox_receipt") or {}
-    receipt_stages = (
-        sandbox_receipt.get("stages")
-        if isinstance(sandbox_receipt, Mapping)
-        else {}
-    )
-    if not isinstance(receipt_stages, Mapping):
-        receipt_stages = {}
-
-    raw_stage_codes = result.get("stages") or {}
-    stage_models = result.get("stage_models") or {}
-    stage_efforts = result.get("stage_efforts") or {}
-    stage_harnesses = result.get("stage_harnesses") or {}
-
-    stage_details: dict[str, dict[str, Any]] = {}
-    timed_out_stages: list[str] = []
-    failed_stages: list[str] = []
-    all_stage_names = list(dict.fromkeys([*raw_stage_codes.keys(), *receipt_stages.keys()]))
-    for st_name in all_stage_names:
-        rc_info = receipt_stages.get(st_name)
-        rc_dict = rc_info if isinstance(rc_info, Mapping) else {}
-        exit_code = int(
-            rc_dict.get("exit_code", raw_stage_codes.get(st_name, 0)) or 0
-        )
-        duration_s = round(float(rc_dict.get("duration_s", 0.0) or 0.0), 3)
-        stderr_str = str(rc_dict.get("stderr") or "")
-        timed_out = exit_code == 124 or "timed out" in stderr_str.lower()
-        if timed_out:
-            timed_out_stages.append(st_name)
-        elif exit_code != 0:
-            failed_stages.append(st_name)
-        stage_details[st_name] = {
-            "harness": str(stage_harnesses.get(st_name) or spec.harness),
-            "model": str(stage_models.get(st_name) or spec.model or ""),
-            "effort": str(stage_efforts.get(st_name) or spec.effort or ""),
-            "exit_code": exit_code,
-            "duration_s": duration_s,
-            "timed_out": timed_out,
-        }
-
-    round_status = str(result.get("round_status") or result.get("status") or "unknown")
-    degraded = round_status != "completed"
-    row = {
-        "name": spec.name,
-        "harness": spec.harness,
-        "model": spec.model,
-        "effort": spec.effort,
-        "tier": str(result.get("resolved_tier") or result.get("tier") or spec.tier),
-        "max_workers": spec.max_workers,
-        "concurrency_preset": spec.concurrency_preset,
-        "timeout_s": spec.timeout_s,
-        "sandbox_backend": spec.sandbox_backend,
-        "notes": spec.notes,
-        "warnings": list(spec.warnings),
-        "round_status": round_status,
-        "status_reason": str(result.get("status_reason") or ""),
-        "degraded": degraded,
-        "recommendation": recommendation,
-        "parse_mode": parse_mode,
-        "custody_verified": bool(
-            isinstance(sandbox_receipt, Mapping)
-            and sandbox_receipt.get("custody_verified", True)
-        ),
-        "teardown_status": str(
-            sandbox_receipt.get("teardown_status") or "completed"
-            if isinstance(sandbox_receipt, Mapping)
-            else "completed"
-        ),
-        "wall_time_s": round(wall_time_s, 3),
-        "counts": counts,
-        "timed_out_stages": timed_out_stages,
-        "failed_stages": failed_stages,
-        "stages": stage_details,
-        "case_relpath": case_relpath,
-    }
-    return row, findings
-
-
-DiffReviewRunner = Callable[..., Mapping[str, Any]]
-
-
-def run_diff_comparison(
-    *,
+def run_diff_comparison(*,
     repo: str | Path,
     base_ref: str,
-    head_ref: str = "HEAD",
+    head_ref: str='HEAD',
     candidates: Sequence[CandidateSpec],
-    baseline: str | None = None,
-    title: str = "",
-    out_dir: str | Path | None = None,
-    line_tolerance: int = DEFAULT_DIFF_OVERLAP_TOLERANCE,
-    require_no_degraded: bool = True,
-    adjudicate: bool = False,
-    judge_harness: str | None = None,
-    judge_model: str | None = None,
-    judge_effort: str | None = None,
-    allow_default_model: bool = False,
-    judge_harness_instance: ReviewHarness | None = None,
-    harness_instances: Mapping[str, ReviewHarness] | None = None,
-    review_runner: DiffReviewRunner | None = None,
-    include_language_hints: bool = True,
-) -> dict[str, Any]:
-    """Run all candidates against the same git diff and produce a structured comparison."""
-    reject_host_harness(
-        judge_harness,
-        getattr(judge_harness_instance, "name", None),
-        exc_type=CompareConfigError,
-    )
-    specs, baseline_name = _validate_candidate_list(candidates, baseline=baseline)
-    repo_path = Path(repo).resolve()
-    if not repo_path.exists():
-        raise CompareConfigError(f"Repository path not found: {repo_path}")
-
-    diff_ctx = collect_diff_context(repo_path, base_ref, head_ref)
-    resolved_judge_name: str | None = None
-    resolved_judge_model: str | None = judge_model
-    resolved_judge_effort: str | None = judge_effort
-    active_judge_harness = judge_harness_instance
-
+    baseline: str | None=None,
+    title: str='',
+    out_dir: str | Path | None=None,
+    line_tolerance: int=DEFAULT_DIFF_OVERLAP_TOLERANCE,
+    require_no_degraded: bool=True,
+    adjudicate: bool=False,
+    judge_harness: str | None=None,
+    judge_model: str | None=None,
+    judge_effort: str | None=None,
+    allow_default_model: bool=False,
+    judge_harness_instance: ReviewHarness | None=None,
+    harness_instances: Mapping[str, ReviewHarness] | None=None,
+    review_runner: DiffReviewRunner | None=None,
+    include_language_hints: bool=True) -> dict[str, Any]:
+    instance_name = getattr(judge_harness_instance,'name',None)
+    reject_host_harness(judge_harness,instance_name,exc_type=CompareConfigError)
+    specs = list(candidates)
+    baseline = _baseline(specs,baseline)
+    source = Path(repo).resolve()
+    _check(source.exists(),f'Repository path not found: {source}')
+    context = collect_diff_context(source,base_ref,head_ref)
+    judge_name = None
     if adjudicate:
-        if judge_harness_instance is not None and not judge_harness:
-            judge_harness = getattr(judge_harness_instance, "name", None)
-        resolved_judge_name, resolved_judge_model, resolved_judge_effort = (
-            _validate_diff_adjudication_judge(
-                specs,
-                judge_harness=judge_harness,
-                judge_model=judge_model,
-                judge_effort=judge_effort,
-                allow_default_model=allow_default_model,
-            )
-        )
-        if active_judge_harness is None:
-            active_judge_harness = get_harness(resolved_judge_name)
-
-    uses_mock = review_runner is not None or any(
-        s.harness == "mock" for s in specs
-    ) or bool(
-        harness_instances
-        and any(getattr(h, "name", "") == "mock" for h in harness_instances.values())
-    )
-    status = "mock" if uses_mock else "measured"
-
-    resolved_out = Path(out_dir).resolve() if out_dir is not None else None
-    temp_ctx: tempfile.TemporaryDirectory[str] | None = None
-    if resolved_out is None:
-        temp_ctx = tempfile.TemporaryDirectory(prefix="anvil-compare-diff-")
-        work_root = Path(temp_ctx.name)
-    else:
-        resolved_out.mkdir(parents=True, exist_ok=True)
-        work_root = resolved_out
-
-    candidate_rows: list[dict[str, Any]] = []
-    candidate_findings: dict[str, list[dict[str, Any]]] = {}
-    wall_times: dict[str, float] = {}
-    try:
-        runner = review_runner or run_review_pipeline
+        judge_name,judge_model,judge_effort = _diff_judge(specs,judge_harness or instance_name,judge_model,judge_effort,allow_default_model)
+        if judge_harness_instance is None:
+            judge_harness_instance = get_harness(judge_name)
+    mock = review_runner is not None or any(s.harness=='mock' for s in specs) or any(
+        getattr(item,'name','')=='mock' for item in (harness_instances or {}).values())
+    rows,findings = [],{}
+    runner = review_runner or run_review_pipeline
+    with (nullcontext(Path(out_dir).resolve()) if out_dir is not None else tempfile.TemporaryDirectory(prefix='anvil-compare-diff-')) as root:
         for spec in specs:
-            cand_out = work_root / "candidates" / spec.name
-            cand_out.mkdir(parents=True, exist_ok=True)
-            relpath = (
-                f"candidates/{spec.name}" if resolved_out is not None else None
-            )
-            started = time.monotonic()
-            res = runner(
-                repo=repo_path,
-                base_ref=base_ref,
-                head_ref=head_ref,
-                out_dir=cand_out,
-                harness_name=spec.harness,
-                stage_harnesses=dict(spec.stage_harnesses),
-                model=spec.model,
-                effort=spec.effort,
-                harness_models=dict(spec.harness_models),
-                stage_models=dict(spec.stage_models),
-                stage_efforts=dict(spec.stage_efforts),
-                allow_default_model=spec.allow_default_model,
-                title=title or f"Compare: {spec.name}",
-                timeout_s=spec.timeout_s,
-                max_workers=spec.max_workers,
-                specialists=spec.stages,
-                run_explorer=spec.run_explorer,
-                harness_instances=(
-                    dict(harness_instances) if harness_instances else None
-                ),
-                tier=spec.tier,
-                sandbox_backend=spec.sandbox_backend,
-                diff_ctx=diff_ctx,
-                include_language_hints=include_language_hints,
-            )
-            elapsed = time.monotonic() - started
-            row, findings = _summarize_diff_candidate(
-                spec,
-                res,
-                wall_time_s=elapsed,
-                case_relpath=relpath,
-            )
-            candidate_rows.append(row)
-            candidate_findings[spec.name] = findings
-            wall_times[spec.name] = row["wall_time_s"]
-    finally:
-        if temp_ctx is not None:
-            temp_ctx.cleanup()
-
-    overlap = build_finding_overlap_matrix(
-        candidate_findings,
-        baseline=baseline_name,
-        candidate_wall_times=wall_times,
-        line_tolerance=line_tolerance,
-    )
-    adjudication_errors: list[str] = []
-    adjudicated_model_used: str | None = None
-    if adjudicate and active_judge_harness is not None:
-        adjudicated_model_used, adjudication_errors = _adjudicate_diff_clusters(
-            repo_path=repo_path,
-            base_ref=base_ref,
-            head_ref=head_ref,
-            title=title,
-            clusters=overlap["clusters"],
-            judge_harness=active_judge_harness,
-            judge_model=resolved_judge_model,
-            judge_effort=resolved_judge_effort,
-            timeout_s=max(spec.timeout_s for spec in specs),
-        )
-        for row in candidate_rows:
-            name = row["name"]
-            matched_clusters = [
-                c for c in overlap["clusters"] if name in c["candidates"]
-            ]
-            valid_cnt = sum(
-                1
-                for c in matched_clusters
-                if c.get("adjudication", {}).get("verdict") == "valid_unannotated_defect"
-            )
-            fp_cnt = len(matched_clusters) - valid_cnt
-            row["adjudication"] = {
-                "confirmed_defects": valid_cnt,
-                "confirmed_fp": fp_cnt,
-                "estimated_precision_pct": (
-                    _round_pct(valid_cnt, len(matched_clusters))
-                    if matched_clusters
-                    else 100
-                ),
-            }
-
-    for row in candidate_rows:
-        row["pairwise_vs_baseline"] = overlap["pairwise_vs_baseline"][row["name"]]
-
-    clean_candidates = [r["name"] for r in candidate_rows if not r["degraded"]]
-    degraded_candidates = [r["name"] for r in candidate_rows if r["degraded"]]
-    failed_candidates = [
-        r["name"] for r in candidate_rows if r["round_status"] == "failed"
-    ]
-    if failed_candidates or adjudication_errors:
-        gate_passed = False
-    elif require_no_degraded and degraded_candidates:
-        gate_passed = False
-    else:
-        gate_passed = True
-
-    decision_status = "completed" if not degraded_candidates else "degraded_candidates"
-    if failed_candidates:
-        decision_status = "failed_candidates"
-
-    notes: list[str] = []
-    warnings: list[str] = []
-    for row in candidate_rows:
-        for warn in row.get("warnings") or ():
-            warnings.append(str(warn))
-        if row["timed_out_stages"]:
-            notes.append(
-                f"{row['name']}: timed out in {', '.join(row['timed_out_stages'])}"
-            )
-        elif row["failed_stages"]:
-            notes.append(
-                f"{row['name']}: failed in {', '.join(row['failed_stages'])}"
-            )
-
-    receipt: dict[str, Any] = {
-        "schema_version": COMPARE_SCHEMA_VERSION,
-        "kind": "diff_comparison",
-        "created_at": utc_now_iso(),
-        "status": status,
-        "title": title or f"Diff comparison ({base_ref}..{head_ref})",
-        "target": {
-            "repo_name": repo_path.name,
-            "base_ref": base_ref,
-            "head_ref": head_ref,
-            "base_sha": diff_ctx.base_sha,
-            "head_sha": diff_ctx.head_sha,
-            "merge_base_sha": diff_ctx.merge_base_sha,
-            "changed_files": len(diff_ctx.file_diffs),
-        },
-        "baseline": baseline_name,
-        "adjudication": {
-            "enabled": bool(adjudicate),
-            "judge_harness": resolved_judge_name,
-            "judge_model": resolved_judge_model,
-            "resolved_judge_model": adjudicated_model_used,
-            "errors": adjudication_errors,
-        },
-        "candidates": candidate_rows,
-        "finding_overlap": overlap,
-        "warnings": warnings,
-        "decision": {
-            "status": decision_status,
-            "baseline": baseline_name,
-            "clean_candidates": clean_candidates,
-            "degraded_candidates": degraded_candidates,
-            "failed_candidates": failed_candidates,
-            "gate_passed": gate_passed,
-            "notes": notes,
-        },
-    }
-    return redact_data(receipt)
+            relative = 'candidates/'+spec.name
+            directory = Path(root)/relative
+            directory.mkdir(exist_ok=True,parents=True)
+            start = time.monotonic()
+            result = runner(repo=source,base_ref=base_ref,head_ref=head_ref,out_dir=directory,harness_name=spec.harness,
+                model=spec.model,**_settings(spec),title=title or f'Compare: {spec.name}',specialists=spec.stages,
+                run_explorer=spec.run_explorer,harness_instances=dict(harness_instances) if harness_instances else None,
+                tier=spec.tier,diff_ctx=context,include_language_hints=include_language_hints)
+            row,findings[spec.name] = _diff_row(spec,result,time.monotonic()-start,relative if out_dir is not None else None)
+            rows.append(row)
+    overlap = build_finding_overlap_matrix(findings,baseline=baseline,line_tolerance=line_tolerance,
+                                            candidate_wall_times={r['name']:r['wall_time_s'] for r in rows})
+    observed,errors = None,[]
+    if adjudicate and judge_harness_instance is not None:
+        groups = overlap['clusters']
+        observed,errors = _judge_overlap(groups,source,base_ref,head_ref,title,judge_harness_instance,judge_model,judge_effort,
+                                         max(s.timeout_s for s in specs))
+        for row in rows:
+            matched = [g for g in groups if row['name'] in g['candidates']]
+            valid = sum(g.get('adjudication',{}).get('verdict')=='valid_unannotated_defect' for g in matched)
+            row['adjudication'] = dict(confirmed_defects=valid,confirmed_fp=len(matched)-valid,
+                                       estimated_precision_pct=_percent(valid,len(matched)) if matched else 100)
+    clean,degraded,failed,notes = [],[],[],[]
+    for row in rows:
+        name = row['name']
+        row['pairwise_vs_baseline'] = overlap['pairwise_vs_baseline'][name]
+        (degraded if row['degraded'] else clean).append(name)
+        if row['round_status']=='failed':
+            failed.append(name)
+        for key,reason in [('timed_out_stages','timed out'),('failed_stages','failed')]:
+            if row[key]:
+                notes.append(f"{name}: {reason} in {', '.join(row[key])}")
+                break
+    status = 'failed_candidates' if failed else 'degraded_candidates' if degraded else 'completed'
+    decision = dict(status=status,baseline=baseline,clean_candidates=clean,degraded_candidates=degraded,failed_candidates=failed,
+                    gate_passed=not (failed or errors or (require_no_degraded and degraded)),notes=notes)
+    target = dict(repo_name=source.name,base_ref=base_ref,head_ref=head_ref,base_sha=context.base_sha,head_sha=context.head_sha,
+                  merge_base_sha=context.merge_base_sha,changed_files=len(context.file_diffs))
+    return redact_data(dict(schema_version=COMPARE_SCHEMA_VERSION,kind='diff_comparison',created_at=utc_now_iso(),
+        status='mock' if mock else 'measured',title=title or f'Diff comparison ({base_ref}..{head_ref})',target=target,baseline=baseline,
+        adjudication=dict(enabled=bool(adjudicate),judge_harness=judge_name,judge_model=judge_model,resolved_judge_model=observed,errors=errors),
+        candidates=rows,finding_overlap=overlap,warnings=_warnings(rows),decision=decision))
 
 
-def _evaluate_candidate_gates(
-    summary: Mapping[str, Any],
-    thresholds: ComparisonThresholds,
-) -> tuple[bool, list[str]]:
-    failures: list[str] = []
-    prec = int(summary.get("precision_pct", 0))
-    rec = int(summary.get("recall_pct", 0))
-    fpr = int(summary.get("clean_pr_fpr_pct", 100))
-    p50 = int(summary.get("p50_latency_s", 1_000_000))
-    failed_cases = int(summary.get("failed_cases", 0))
-    if prec < thresholds.min_precision_pct:
-        failures.append(f"precision_pct={prec} < {thresholds.min_precision_pct}")
-    if rec < thresholds.min_recall_pct:
-        failures.append(f"recall_pct={rec} < {thresholds.min_recall_pct}")
-    if fpr > thresholds.max_clean_fpr_pct:
-        failures.append(f"clean_pr_fpr_pct={fpr} > {thresholds.max_clean_fpr_pct}")
-    if p50 > thresholds.max_p50_latency_s:
-        failures.append(f"p50_latency_s={p50} > {thresholds.max_p50_latency_s}")
-    if failed_cases > thresholds.max_failed_cases:
-        failures.append(f"failed_cases={failed_cases} > {thresholds.max_failed_cases}")
-    if thresholds.require_no_degraded and int(summary.get("degraded_cases", 0)) > 0:
-        failures.append(f"degraded_cases={summary['degraded_cases']} > 0")
-    if int(summary.get("adjudication_errors", 0)) > 0:
-        failures.append(f"adjudication_errors={summary['adjudication_errors']} > 0")
-    return not failures, failures
+def _gate(item):
+    return 'PASS' if item.get('gate_passed') else 'FAIL'
 
 
-def select_comparison_winner(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    baseline: str,
-    thresholds: ComparisonThresholds,
-) -> dict[str, Any]:
-    """Deterministically rank evaluated candidates against baseline and thresholds."""
-    passing = [r for r in rows if r.get("gate_passed")]
-    if not passing:
-        return {
-            "status": "no_passing_candidate",
-            "recommended_candidate": None,
-            "baseline": baseline,
-            "gate_passed": False,
-            "reasons": ["No candidate met all comparison gates."],
-        }
-
-    def rank_key(row: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
-        return (
-            int(row.get("f1_pct", 0)),
-            int(row.get("precision_pct", 0)),
-            -int(row.get("clean_pr_fpr_pct", 100)),
-            int(row.get("recall_pct", 0)),
-            -int(row.get("p50_latency_s", 1_000_000)),
-        )
-
-    ordered = sorted(
-        passing,
-        key=lambda r: (
-            -int(r.get("f1_pct", 0)),
-            -int(r.get("precision_pct", 0)),
-            int(r.get("clean_pr_fpr_pct", 100)),
-            -int(r.get("recall_pct", 0)),
-            int(r.get("p50_latency_s", 1_000_000)),
-            0 if r.get("name") == baseline else 1,
-            str(r.get("name") or ""),
-        ),
-    )
-    top = ordered[0]
-    top_key = rank_key(top)
-    tied = [r["name"] for r in ordered if rank_key(r) == top_key]
-
-    if len(tied) > 1 and baseline in tied:
-        return {
-            "status": "tie",
-            "recommended_candidate": baseline,
-            "baseline": baseline,
-            "gate_passed": True,
-            "tied_candidates": tied,
-            "reasons": [
-                f"Tie on quality and p50 latency among {', '.join(tied)}; retaining baseline {baseline!r}."
-            ],
-        }
-    if len(tied) > 1:
-        return {
-            "status": "tie",
-            "recommended_candidate": top["name"],
-            "baseline": baseline,
-            "gate_passed": True,
-            "tied_candidates": tied,
-            "reasons": [
-                f"Tie on quality and p50 latency among {', '.join(tied)}; selected {top['name']!r}."
-            ],
-        }
-
-    if top["name"] == baseline:
-        return {
-            "status": "baseline_retains",
-            "recommended_candidate": baseline,
-            "baseline": baseline,
-            "gate_passed": True,
-            "reasons": [
-                (
-                    f"Baseline {baseline!r} leads with f1={top['f1_pct']}%, "
-                    f"precision={top['precision_pct']}%, recall={top['recall_pct']}%, "
-                    f"fpr={top['clean_pr_fpr_pct']}%, p50={top['p50_latency_s']}s."
-                )
-            ],
-        }
-
-    base_row = next((r for r in rows if r["name"] == baseline), None)
-    reason = (
-        f"Challenger {top['name']!r} outperformed baseline {baseline!r} "
-        f"(f1={top['f1_pct']}%, precision={top['precision_pct']}%, "
-        f"recall={top['recall_pct']}%, fpr={top['clean_pr_fpr_pct']}%, p50={top['p50_latency_s']}s"
-    )
-    if base_row is not None:
-        reason += f" vs baseline f1={base_row['f1_pct']}%, p50={base_row['p50_latency_s']}s"
-    reason += ")."
-    return {
-        "status": "challenger_wins",
-        "recommended_candidate": top["name"],
-        "baseline": baseline,
-        "gate_passed": True,
-        "reasons": [reason],
-    }
+def _diff_cells(row,markup):
+    counts = row.get('counts') or {}
+    pair = row.get('pairwise_vs_baseline') or {}
+    cast = int if markup else str
+    values = ('/' if markup else ' / ').join(str(cast(counts.get(key,0))) for key in _SEVERITIES)
+    overlap = f"{cast(pair.get('overlap_count',0))} ({cast(pair.get('jaccard_pct',0))}%)"
+    return values,overlap
 
 
-def run_corpus_comparison(
-    manifest: str | Path,
-    *,
-    candidates: Sequence[CandidateSpec],
-    baseline: str | None = None,
-    baseline_receipt: str | Path | None = None,
-    baseline_profile: str | None = None,
-    title: str = "",
-    thresholds: ComparisonThresholds | None = None,
-    judge_harness: str | None = None,
-    judge_model: str | None = None,
-    judge_effort: str | None = None,
-    adjudicate_unmatched: bool = False,
-    judge_harness_instance: ReviewHarness | None = None,
-    independent_judge: bool = True,
-    line_tolerance: int = DEFAULT_LINE_TOLERANCE,
-    review_runner: Any = None,
-    harness_factory: Any = None,
-    harness_instances: Mapping[str, ReviewHarness] | None = None,
-    out_dir: str | Path | None = None,
-    probe_versions: bool | None = None,
-    harness_versions: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Evaluate all candidate models across a frozen corpus manifest and compare."""
-    reject_host_harness(
-        judge_harness,
-        getattr(judge_harness_instance, "name", None),
-        exc_type=CompareConfigError,
-    )
-    resolved_manifest = (
-        load_corpus_manifest(manifest)
-        if not hasattr(manifest, "corpus_digest")
-        else manifest
-    )
-    active_thresholds = thresholds or ComparisonThresholds()
-
-    candidate_rows: list[dict[str, Any]] = []
-    candidate_receipts: dict[str, dict[str, Any]] = {}
-    statuses: set[str] = set()
-    versions: dict[str, Any] = dict(harness_versions or {})
-    baseline_receipt_meta: dict[str, Any] | None = None
-
-    if baseline_receipt is not None:
-        specs = list(candidates)
-        if not specs:
-            raise CompareConfigError(
-                "Corpus comparison with --baseline-receipt requires at least 1 challenger candidate"
-            )
-        seen_names: set[str] = set()
-        for spec in specs:
-            if spec.name in seen_names:
-                raise CompareConfigError(f"Duplicate candidate name {spec.name!r}")
-            seen_names.add(spec.name)
-        base_row, base_detail, base_status, base_versions = load_baseline_receipt_row(
-            baseline_receipt,
-            manifest=resolved_manifest,
-            thresholds=active_thresholds,
-            baseline_name=baseline,
-            baseline_profile=baseline_profile,
-        )
-        baseline_name = str(base_row["name"])
-        if baseline_name in seen_names:
-            raise CompareConfigError(
-                f"Challenger candidate name {baseline_name!r} collides with frozen baseline"
-            )
-        candidate_rows.append(base_row)
-        candidate_receipts[baseline_name] = base_detail
-        statuses.add(base_status)
-        for k, v in base_versions.items():
-            versions.setdefault(k, v)
-        baseline_receipt_meta = {
-            "path": Path(baseline_receipt).name,
-            "profile": base_row["profile"],
-            "corpus_digest": resolved_manifest.corpus_digest,
-        }
-    else:
-        specs, baseline_name = _validate_candidate_list(candidates, baseline=baseline)
-
-    resolved_out = Path(out_dir).resolve() if out_dir is not None else None
-    if resolved_out is not None:
-        resolved_out.mkdir(parents=True, exist_ok=True)
-
-    for spec in specs:
-        cand_dir = (resolved_out / "candidates" / spec.name) if resolved_out is not None else None
-        eval_res = run_evaluation(
-            resolved_manifest,
-            profile=spec.profile,
-            review_harness=spec.harness,
-            review_model=spec.model,
-            effort=spec.effort,
-            harness_models=dict(spec.harness_models),
-            stage_harnesses=dict(spec.stage_harnesses),
-            stage_models=dict(spec.stage_models),
-            stage_efforts=dict(spec.stage_efforts),
-            allow_default_model=spec.allow_default_model,
-            judge_harness=judge_harness,
-            judge_model=judge_model,
-            judge_effort=judge_effort,
-            adjudicate_unmatched=adjudicate_unmatched,
-            judge_harness_instance=judge_harness_instance,
-            independent_judge=independent_judge,
-            line_tolerance=line_tolerance,
-            review_runner=review_runner,
-            harness_factory=harness_factory,
-            harness_instances=harness_instances,
-            out_dir=cand_dir,
-            sandbox_backend=spec.sandbox_backend,
-            timeout_s=spec.timeout_s,
-            max_workers=spec.max_workers,
-            probe_versions=probe_versions,
-            harness_versions=harness_versions,
-        )
-        statuses.add(str(eval_res.get("status") or "measured"))
-        for k, v in (eval_res.get("harness_versions") or {}).items():
-            versions.setdefault(k, v)
-        if cand_dir is not None:
-            _atomic_write_text(
-                cand_dir / "eval-receipt.json",
-                json.dumps(redact_data(eval_res), indent=2) + "\n",
-            )
-        summary = dict(eval_res["selected_profile"])
-        cases = list(eval_res.get("cases") or [])
-        degraded_cases = sum(
-            1 for c in cases if str(c.get("status") or "") not in {"completed", "skipped"}
-        )
-        adj_errs = summary.get("adjudication_errors") or []
-        adj_err_count = len(adj_errs) if isinstance(adj_errs, list) else int(adj_errs or 0)
-        summary_for_gate = dict(summary)
-        summary_for_gate["degraded_cases"] = degraded_cases
-        summary_for_gate["adjudication_errors"] = adj_err_count
-        gate_passed, gate_failures = _evaluate_candidate_gates(
-            summary_for_gate, active_thresholds
-        )
-        row = {
-            "name": spec.name,
-            "source": "live",
-            "harness": spec.harness,
-            "model": spec.model,
-            "effort": spec.effort,
-            "profile": spec.profile,
-            "max_workers": spec.max_workers,
-            "concurrency_preset": spec.concurrency_preset,
-            "timeout_s": spec.timeout_s,
-            "warnings": list(spec.warnings),
-            "precision_pct": int(summary["precision_pct"]),
-            "strict_precision_pct": int(summary["strict_precision_pct"]),
-            "recall_pct": int(summary["recall_pct"]),
-            "f1_pct": int(summary["f1_pct"]),
-            "clean_pr_fpr_pct": int(summary["clean_pr_fpr_pct"]),
-            "p50_latency_s": int(summary["p50_latency_s"]),
-            "p95_latency_s": int(summary["p95_latency_s"]),
-            "tp": int(summary["tp"]),
-            "adjudicated_valid_extra": int(summary["adjudicated_valid_extra"]),
-            "fp": int(summary["fp"]),
-            "raw_fp": int(summary["raw_fp"]),
-            "fn": int(summary["fn"]),
-            "failed_cases": int(summary["failed_cases"]),
-            "degraded_cases": degraded_cases,
-            "adjudication_errors": adj_err_count,
-            "stage_call_count": int(summary["stage_call_count"]),
-            "gate_passed": gate_passed,
-            "gate_failures": gate_failures,
-            "receipt_relpath": (
-                f"candidates/{spec.name}/eval-receipt.json"
-                if resolved_out is not None
-                else None
-            ),
-        }
-        candidate_rows.append(row)
-        candidate_receipts[spec.name] = {
-            "status": eval_res["status"],
-            "selected_profile": summary,
-            "cases": cases,
-        }
-
-    base_row = next(r for r in candidate_rows if r["name"] == baseline_name)
-    for row in candidate_rows:
-        row["deltas_vs_baseline"] = {
-            "precision_pct": row["precision_pct"] - base_row["precision_pct"],
-            "strict_precision_pct": row["strict_precision_pct"] - base_row["strict_precision_pct"],
-            "recall_pct": row["recall_pct"] - base_row["recall_pct"],
-            "f1_pct": row["f1_pct"] - base_row["f1_pct"],
-            "clean_pr_fpr_pct": row["clean_pr_fpr_pct"] - base_row["clean_pr_fpr_pct"],
-            "p50_latency_s": row["p50_latency_s"] - base_row["p50_latency_s"],
-            "p95_latency_s": row["p95_latency_s"] - base_row["p95_latency_s"],
-        }
-
-    decision = select_comparison_winner(
-        candidate_rows,
-        baseline=baseline_name,
-        thresholds=active_thresholds,
-    )
-    if "mock" in statuses:
-        overall_status = "mock"
-    elif "failed" in statuses:
-        overall_status = "failed"
-    else:
-        overall_status = "measured"
-
-    warnings = [
-        str(w)
-        for row in candidate_rows
-        for w in (row.get("warnings") or ())
-    ]
-    receipt: dict[str, Any] = {
-        "schema_version": COMPARE_SCHEMA_VERSION,
-        "kind": "corpus_comparison",
-        "created_at": utc_now_iso(),
-        "status": overall_status,
-        "title": title or f"Corpus comparison ({resolved_manifest.corpus_id})",
-        "independent_judge": independent_judge,
-        "harness_versions": versions,
-        "corpus": resolved_manifest.summary_dict(),
-        "thresholds": active_thresholds.to_dict(),
-        "baseline": baseline_name,
-        "candidates": candidate_rows,
-        "warnings": warnings,
-        "decision": decision,
-        "candidate_details": candidate_receipts,
-    }
-    if baseline_receipt_meta is not None:
-        receipt["baseline_receipt"] = baseline_receipt_meta
-    return redact_data(receipt)
+def _md(value):
+    return f"`{value}`"
 
 
-def _signed_delta(val: int, suffix: str = "") -> str:
-    if val == 0:
-        return f"0{suffix}"
-    sign = "+" if val > 0 else ""
-    return f"{sign}{val}{suffix}"
+def _table_line(*cells):
+    return '| '+' | '.join(map(str,cells))+' |'
 
 
-def _render_diff_markdown(receipt: Mapping[str, Any]) -> str:
-    target = receipt.get("target") or {}
-    decision = receipt.get("decision") or {}
-    lines = [
-        f"# {receipt.get('title') or 'Model Diff Comparison'}",
-        "",
-        f"- **Kind:** `diff_comparison` · **Status:** `{receipt.get('status')}` · **Decision:** `{decision.get('status')}`",
-        f"- **Diff:** `{target.get('repo_name', '')}` (`{target.get('base_ref', '')}` `{str(target.get('base_sha', ''))[:12]}` .. `{target.get('head_ref', '')}` `{str(target.get('head_sha', ''))[:12]}`)",
-        f"- **Baseline:** `{receipt.get('baseline')}` · **Gate Passed:** `{decision.get('gate_passed')}`",
-        "",
-        "## Candidate Summary",
-        "",
-        "| Candidate | Harness / Model | Effort | Status | Verdict | B / SF / Sub / Nits | Dropped | Wall (s) | Overlap vs Base |",
-        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |",
-    ]
-    for row in receipt.get("candidates") or []:
-        c = row.get("counts") or {}
-        pw = row.get("pairwise_vs_baseline") or {}
-        model_label = row.get("model") or "(default)"
-        counts_str = f"{c.get('blockers', 0)} / {c.get('should_fix', 0)} / {c.get('subtract', 0)} / {c.get('nits', 0)}"
-        ov_str = f"{pw.get('overlap_count', 0)} ({pw.get('jaccard_pct', 0)}%)"
-        lines.append(
-            f"| `{row.get('name')}` | `{row.get('harness')}` / `{model_label}` | `{row.get('effort') or '-'}` "
-            f"| `{row.get('round_status')}` | `{row.get('recommendation')}` | {counts_str} "
-            f"| {c.get('dropped', 0)} | {row.get('wall_time_s', 0.0):.2f} | {ov_str} |"
-        )
-
-    lines.extend(["", "## Per-Stage Latency (s) & Exit Codes", ""])
-    lines.append("| Candidate | Stage | Exit | Duration (s) | Model | Effort |")
-    lines.append("| --- | --- | ---: | ---: | --- | --- |")
-    for row in receipt.get("candidates") or []:
-        for st_name, st_info in (row.get("stages") or {}).items():
-            lines.append(
-                f"| `{row.get('name')}` | `{st_name}` | {st_info.get('exit_code', 0)} "
-                f"| {float(st_info.get('duration_s', 0.0)):.2f} | `{st_info.get('model') or '-'}` "
-                f"| `{st_info.get('effort') or '-'}` |"
-            )
-
-    overlap = receipt.get("finding_overlap") or {}
-    clusters = overlap.get("clusters") or []
-    lines.extend(["", "## Finding Overlap Matrix", ""])
-    if not clusters:
-        lines.append("No verified findings emitted by any candidate.")
-    else:
-        lines.append("| Cluster | Max Severity | Location | Detected By | Title |")
-        lines.append("| --- | --- | --- | --- | --- |")
-        for cl in clusters:
-            loc = f"`{cl.get('path')}:{cl.get('line_start')}-{cl.get('line_end')}`"
-            detected = ", ".join(f"`{name}`" for name in (cl.get("detected_by") or []))
-            lines.append(
-                f"| `{cl.get('cluster_id')}` | `{cl.get('max_severity')}` | {loc} | {detected} | {cl.get('representative_title', '')} |"
-            )
-    return "\n".join(lines) + "\n"
+def _leading(row,format_cell):
+    return (format_cell(row.get('name')),format_cell(row.get('harness'))+' / '+format_cell(row.get('model') or '(default)'))
 
 
-def _render_corpus_markdown(receipt: Mapping[str, Any]) -> str:
-    corpus = receipt.get("corpus") or {}
-    decision = receipt.get("decision") or {}
-    base_rec = receipt.get("baseline_receipt")
-    lines = [
-        f"# {receipt.get('title') or 'Model Corpus Comparison'}",
-        "",
-        f"- **Kind:** `corpus_comparison` · **Status:** `{receipt.get('status')}` · **Decision:** `{decision.get('status')}`",
-        f"- **Corpus:** `{corpus.get('corpus_id')}` v`{corpus.get('version')}` (`{corpus.get('defect_pr_count')}` defect / `{corpus.get('clean_control_count')}` clean)",
-        f"- **Baseline:** `{receipt.get('baseline')}` · **Recommended:** `{decision.get('recommended_candidate')}` · **Gate Passed:** `{decision.get('gate_passed')}`",
-    ]
-    if isinstance(base_rec, Mapping):
-        lines.append(
-            f"- **Baseline Receipt:** `{base_rec.get('path')}` (`profile={base_rec.get('profile')}`)"
-        )
-    lines.extend([
-        "",
-        "## Metrics Comparison",
-        "",
-        "| Candidate | Harness / Model | Effort | Prec (%) | Strict (%) | Recall (%) | F1 (%) | Clean FPR (%) | p50 (s) | p95 (s) | Delta F1 | Delta p50 | Gate |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
-    ])
-    for row in receipt.get("candidates") or []:
-        deltas = row.get("deltas_vs_baseline") or {}
-        gate_str = "PASS" if row.get("gate_passed") else "FAIL"
-        lines.append(
-            f"| `{row.get('name')}` | `{row.get('harness')}` / `{row.get('model') or '(default)'}` | `{row.get('effort') or '-'}` "
-            f"| {row.get('precision_pct', 0)} | {row.get('strict_precision_pct', 0)} | {row.get('recall_pct', 0)} "
-            f"| {row.get('f1_pct', 0)} | {row.get('clean_pr_fpr_pct', 0)} | {row.get('p50_latency_s', 0)} "
-            f"| {row.get('p95_latency_s', 0)} | {_signed_delta(int(deltas.get('f1_pct', 0)), '%')} "
-            f"| {_signed_delta(int(deltas.get('p50_latency_s', 0)), 's')} | `{gate_str}` |"
-        )
-    if decision.get("reasons"):
-        lines.extend(["", "## Decision Rationale", ""])
-        for reason in decision["reasons"]:
-            lines.append(f"- {reason}")
-    return "\n".join(lines) + "\n"
+def _delta(value):
+    return f"{int(value):+d}" if int(value) else '0'
 
 
 def render_comparison_markdown(receipt: Mapping[str, Any]) -> str:
-    """Render a diff or corpus comparison receipt as Markdown."""
-    kind = receipt.get("kind")
-    if kind == "diff_comparison":
-        text = _render_diff_markdown(receipt)
-    elif kind == "corpus_comparison":
-        text = _render_corpus_markdown(receipt)
+    kind = receipt.get('kind')
+    _check(kind in ('diff_comparison','corpus_comparison'),f'Unsupported comparison receipt kind: {kind!r}')
+    diff = kind=='diff_comparison'
+    decision = receipt.get('decision') or {}
+    rows = receipt.get('candidates') or []
+    title = receipt.get('title') or ('Model Diff Comparison' if diff else 'Model Corpus Comparison')
+    lines = ['# '+str(title),'',f"- **Kind:** {_md(kind)} · **Status:** {_md(receipt.get('status'))} · **Decision:** {_md(decision.get('status'))}"]
+    baseline = f"- **Baseline:** {_md(receipt.get('baseline'))}"
+    if diff:
+        target = receipt.get('target') or {}
+        refs = ' .. '.join(_md(target.get(k+'_ref',''))+' '+_md(str(target.get(k+'_sha',''))[:12]) for k in ('base','head'))
+        lines.append(f"- **Diff:** {_md(target.get('repo_name',''))} ({refs})")
     else:
-        raise CompareConfigError(f"Unsupported comparison receipt kind: {kind!r}")
-    return redact_text(text)
+        corpus = receipt.get('corpus') or {}
+        lines.append(f"- **Corpus:** {_md(corpus.get('corpus_id'))} v{_md(corpus.get('version'))} "
+                     f"({_md(corpus.get('defect_pr_count'))} defect / {_md(corpus.get('clean_control_count'))} clean)")
+        baseline += f" · **Recommended:** {_md(decision.get('recommended_candidate'))}"
+    lines.append(baseline+f" · **Gate Passed:** {_md(decision.get('gate_passed'))}")
+    frozen = receipt.get('baseline_receipt')
+    if not diff and isinstance(frozen,Mapping):
+        lines.append(f"- **Baseline Receipt:** {_md(frozen.get('path'))} ({_md('profile='+str(frozen.get('profile')))})")
+    def section(name):
+        lines.extend(['','## '+name,''])
+    section('Candidate Summary' if diff else 'Metrics Comparison')
+    heading = '| Candidate | Harness / Model | Effort | '
+    if diff:
+        lines.extend([heading+'Status | Verdict | B / SF / Sub / Nits | Dropped | Wall (s) | Overlap vs Base |',
+                      '|'+' --- |'*6+' ---: |'*3])
+    else:
+        lines.extend([heading+'Prec (%) | Strict (%) | Recall (%) | F1 (%) | Clean FPR (%) | p50 (s) | p95 (s) | Delta F1 | Delta p50 | Gate |',
+                      '|'+' --- |'*3+' ---: |'*9+' --- |'])
+    for row in rows:
+        prefix = (*_leading(row,_md),_md(row.get('effort') or '-'))
+        if diff:
+            counts,overlap = _diff_cells(row,False)
+            lines.append(_table_line(*prefix,_md(row.get('round_status')),_md(row.get('recommendation')),counts,
+                                     (row.get('counts') or {}).get('dropped',0),f"{row.get('wall_time_s',0.):.2f}",overlap))
+        else:
+            changes = row.get('deltas_vs_baseline') or {}
+            lines.append(_table_line(*prefix,*(row.get(k,0) for k in _METRICS),_delta(changes.get('f1_pct',0))+'%',
+                                     _delta(changes.get('p50_latency_s',0))+'s',_md(_gate(row))))
+    if diff:
+        section('Per-Stage Latency (s) & Exit Codes')
+        lines.extend(['| Candidate | Stage | Exit | Duration (s) | Model | Effort |','| --- | --- | ---: | ---: | --- | --- |'])
+        for row in rows:
+            for key,stage in (row.get('stages') or {}).items():
+                lines.append(_table_line(_md(row.get('name')),_md(key),stage.get('exit_code',0),
+                    f"{float(stage.get('duration_s',0)):.2f}",_md(stage.get('model') or '-'),_md(stage.get('effort') or '-')))
+        section('Finding Overlap Matrix')
+        groups = (receipt.get('finding_overlap') or {}).get('clusters') or []
+        if groups:
+            lines.extend(['| Cluster | Max Severity | Location | Detected By | Title |','|'+' --- |'*5])
+        else:
+            lines.append('No verified findings emitted by any candidate.')
+        for group in groups:
+            span = f"{group.get('path')}:{group.get('line_start')}-{group.get('line_end')}"
+            lines.append(_table_line(_md(group.get('cluster_id')),_md(group.get('max_severity')),_md(span),
+                         ', '.join(map(_md,group.get('detected_by') or [])),group.get('representative_title','')))
+    elif decision.get('reasons'):
+        section('Decision Rationale')
+        lines.extend(f'- {message}' for message in decision['reasons'])
+    return redact_text('\n'.join(lines)+'\n')
+
+
+def _code(value):
+    return '<code>'+html.escape(str(value))+'</code>'
+
+
+def _badge(item,prefix=''):
+    color = 'ok' if item.get('gate_passed') else 'bad'
+    return f"<span class='badge {color}'>{prefix}{_gate(item)}</span>"
 
 
 def render_comparison_html(receipt: Mapping[str, Any]) -> str:
-    """Render a standalone, secret-redacted HTML report for a comparison receipt."""
-    redacted = redact_data(dict(receipt))
-    kind = str(redacted.get("kind") or "")
-    title = html.escape(str(redacted.get("title") or "Anvil Review Model Comparison"))
-    decision = redacted.get("decision") or {}
-    decision_status = html.escape(str(decision.get("status") or ""))
-    baseline = html.escape(str(redacted.get("baseline") or ""))
-    status = html.escape(str(redacted.get("status") or ""))
-    gate_badge = "PASS" if decision.get("gate_passed") else "FAIL"
-    gate_cls = "ok" if decision.get("gate_passed") else "bad"
-
-    rows_html: list[str] = []
-    if kind == "diff_comparison":
-        headers = "<tr><th>Candidate</th><th>Harness / Model</th><th>Status</th><th>Verdict</th><th>Findings (B/SF/Sub/Nit)</th><th>Wall (s)</th><th>Overlap</th></tr>"
-        for row in redacted.get("candidates") or []:
-            c = row.get("counts") or {}
-            pw = row.get("pairwise_vs_baseline") or {}
-            rows_html.append(
-                "<tr>"
-                f"<td><code>{html.escape(str(row.get('name')))}</code></td>"
-                f"<td><code>{html.escape(str(row.get('harness')))}</code> / <code>{html.escape(str(row.get('model') or '(default)'))}</code></td>"
-                f"<td><code>{html.escape(str(row.get('round_status')))}</code></td>"
-                f"<td><code>{html.escape(str(row.get('recommendation')))}</code></td>"
-                f"<td>{int(c.get('blockers', 0))}/{int(c.get('should_fix', 0))}/{int(c.get('subtract', 0))}/{int(c.get('nits', 0))}</td>"
-                f"<td>{float(row.get('wall_time_s', 0.0)):.2f}</td>"
-                f"<td>{int(pw.get('overlap_count', 0))} ({int(pw.get('jaccard_pct', 0))}%)</td>"
-                "</tr>"
-            )
-    else:
-        headers = "<tr><th>Candidate</th><th>Harness / Model</th><th>Precision</th><th>Recall</th><th>F1</th><th>Clean FPR</th><th>p50 (s)</th><th>Gate</th></tr>"
-        for row in redacted.get("candidates") or []:
-            c_cls = "ok" if row.get("gate_passed") else "bad"
-            c_lbl = "PASS" if row.get("gate_passed") else "FAIL"
-            rows_html.append(
-                "<tr>"
-                f"<td><code>{html.escape(str(row.get('name')))}</code></td>"
-                f"<td><code>{html.escape(str(row.get('harness')))}</code> / <code>{html.escape(str(row.get('model') or '(default)'))}</code></td>"
-                f"<td>{int(row.get('precision_pct', 0))}%</td>"
-                f"<td>{int(row.get('recall_pct', 0))}%</td>"
-                f"<td>{int(row.get('f1_pct', 0))}%</td>"
-                f"<td>{int(row.get('clean_pr_fpr_pct', 0))}%</td>"
-                f"<td>{int(row.get('p50_latency_s', 0))}s</td>"
-                f"<td><span class='badge {c_cls}'>{c_lbl}</span></td>"
-                "</tr>"
-            )
-
-    base_rec = redacted.get("baseline_receipt")
-    base_rec_html = ""
-    if isinstance(base_rec, Mapping):
-        base_rec_html = (
-            f" &middot; <strong>Baseline Receipt:</strong> <code>{html.escape(str(base_rec.get('path') or ''))}</code> "
-            f"(<code>{html.escape(str(base_rec.get('profile') or ''))}</code>)"
-        )
-
-    md_preview = html.escape(render_comparison_markdown(redacted))
-    return (
-        "<!doctype html>\n<html lang='en'>\n<head>\n"
-        "<meta charset='utf-8'>\n"
-        f"<title>{title}</title>\n"
-        f"<style>\n{_CSS}\n.badge {{ padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 0.85em; }}\n"
-        ".ok { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }\n"
-        ".bad { background: color-mix(in srgb, var(--bad) 20%, transparent); color: var(--bad); }\n"
-        "table { width: 100%; border-collapse: collapse; margin: 1rem 0; }\n"
-        "th, td { border: 1px solid var(--border); padding: 0.5rem 0.65rem; text-align: left; }\n"
-        "</style>\n</head>\n<body>\n"
-        f"<h1>{title}</h1>\n"
-        f"<p><strong>Kind:</strong> <code>{html.escape(kind)}</code> &middot; "
-        f"<strong>Status:</strong> <code>{status}</code> &middot; "
-        f"<strong>Decision:</strong> <code>{decision_status}</code> &middot; "
-        f"<strong>Baseline:</strong> <code>{baseline}</code>{base_rec_html} &middot; "
-        f"<span class='badge {gate_cls}'>Gate: {gate_badge}</span></p>\n"
-        f"<table><thead>{headers}</thead><tbody>{''.join(rows_html)}</tbody></table>\n"
-        "<h2>Markdown Report</h2>\n"
-        f"<pre>{md_preview}</pre>\n"
-        "</body>\n</html>\n"
-    )
+    data = redact_data(dict(receipt))
+    title = html.escape(str(data.get('title') or 'Anvil Review Model Comparison'))
+    decision = data.get('decision') or {}
+    labels = [('Kind',data.get('kind')),('Status',data.get('status')),('Decision',decision.get('status')),('Baseline',data.get('baseline'))]
+    info = [f'<strong>{label}:</strong> {_code(value or "")}' for label,value in labels]
+    frozen = data.get('baseline_receipt')
+    if isinstance(frozen,Mapping):
+        info.append(f"<strong>Baseline Receipt:</strong> {_code(frozen.get('path') or '')} ({_code(frozen.get('profile') or '')})")
+    info.append(_badge(decision,'Gate: '))
+    diff = data.get('kind')=='diff_comparison'
+    columns = ['Candidate','Harness / Model']
+    columns += (['Status','Verdict','Findings (B/SF/Sub/Nit)','Wall (s)','Overlap'] if diff
+                else ['Precision','Recall','F1','Clean FPR','p50 (s)','Gate'])
+    def tr(cells,tag='td'):
+        return '<tr>'+''.join(f'<{tag}>{cell}</{tag}>' for cell in cells)+'</tr>'
+    rows = []
+    for row in data.get('candidates') or []:
+        cells = list(_leading(row,_code))
+        if diff:
+            counts,overlap = _diff_cells(row,True)
+            cells.extend([_code(row.get('round_status')),_code(row.get('recommendation')),counts,
+                          f"{float(row.get('wall_time_s',0)):.2f}",overlap])
+        else:
+            cells.extend(str(int(row.get(k,0)))+'%' for k in ('precision_pct','recall_pct','f1_pct','clean_pr_fpr_pct'))
+            cells.extend([str(int(row.get('p50_latency_s',0)))+'s',_badge(row)])
+        rows.append(tr(cells))
+    styles = [_CSS,'.badge { padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 0.85em; }']
+    styles.extend(f'.{key} {{ background: color-mix(in srgb, var(--{key}) 20%, transparent); color: var(--{key}); }}' for key in ('ok','bad'))
+    styles.extend(['table { width: 100%; border-collapse: collapse; margin: 1rem 0; }',
+                   'th, td { border: 1px solid var(--border); padding: 0.5rem 0.65rem; text-align: left; }'])
+    return '\n'.join(['<!doctype html>',"<html lang='en'>",'<head>',"<meta charset='utf-8'>",f'<title>{title}</title>',
+        '<style>',*styles,'</style>','</head>','<body>',f'<h1>{title}</h1>',"<p>"+' &middot; '.join(info)+'</p>',
+        f"<table><thead>{tr(columns,'th')}</thead><tbody>{''.join(rows)}</tbody></table>",'<h2>Markdown Report</h2>',
+        '<pre>'+html.escape(render_comparison_markdown(data))+'</pre>','</body>','</html>',''])
 
 
-def write_comparison_bundle(
-    receipt: Mapping[str, Any],
-    *,
-    out_dir: str | Path | None = None,
-    json_path: str | Path | None = None,
-    markdown_path: str | Path | None = None,
-    html_path: str | Path | None = None,
-) -> dict[str, str]:
-    """Atomically persist redacted comparison JSON, Markdown, and HTML outputs."""
-    redacted = redact_data(dict(receipt))
-    json_text = json.dumps(redacted, indent=2) + "\n"
-    md_text = render_comparison_markdown(redacted)
-    html_text = render_comparison_html(redacted)
-    written: dict[str, str] = {}
-
+def write_comparison_bundle(receipt: Mapping[str, Any], *, out_dir: str | Path | None=None, json_path: str | Path | None=None,
+                            markdown_path: str | Path | None=None, html_path: str | Path | None=None) -> dict[str, str]:
+    data = redact_data(dict(receipt))
+    documents = dict(json=json.dumps(data,indent=2)+'\n',markdown=render_comparison_markdown(data),html=render_comparison_html(data))
+    written = {}
     if out_dir is not None:
-        root = Path(out_dir).resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        j_p = root / "comparison.json"
-        m_p = root / "comparison.md"
-        h_p = root / "comparison.html"
-        _atomic_write_text(j_p, json_text)
-        _atomic_write_text(m_p, md_text)
-        _atomic_write_text(h_p, html_text)
-        written["json"] = str(j_p)
-        written["markdown"] = str(m_p)
-        written["html"] = str(h_p)
-
-    if json_path is not None:
-        target = Path(json_path).resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(target, json_text)
-        written["json_out"] = str(target)
-    if markdown_path is not None:
-        target = Path(markdown_path).resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(target, md_text)
-        written["markdown_out"] = str(target)
-    if html_path is not None:
-        target = Path(html_path).resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(target, html_text)
-        written["html_out"] = str(target)
-
+        directory = Path(out_dir).resolve()
+        for name,extension in zip(documents,('json','md','html')):
+            path = directory/f'comparison.{extension}'
+            _atomic_write_text(path,documents[name])
+            written[name] = str(path)
+    for name,explicit in zip(documents,(json_path,markdown_path,html_path)):
+        if explicit is not None:
+            path = Path(explicit).resolve()
+            _atomic_write_text(path,documents[name])
+            written[name+'_out'] = str(path)
     return written

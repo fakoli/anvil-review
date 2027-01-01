@@ -5454,3 +5454,15 @@ def test_pipeline_no_tools_reaches_pi_harness_across_local_executor_prepare(
         assert "--no-tools" in cmd
         assert "--tools" not in cmd
 
+
+
+def test_pi_reserve_rejects_unavailable_hook_and_conflicting_configuration(tmp_path: Path) -> None:
+    from anvil_review.harnesses import PiHarness
+
+    params = dict(repo=tmp_path, base_ref="HEAD", out_dir=tmp_path / "case",
+                  harness_name="pi", model="anvil/llm.primary", pi_answer_reserve=42)
+    with pytest.raises(ValueError, match="local execution"):
+        run_review_pipeline(**params, sandbox_backend="openshell")
+    with pytest.raises(ValueError, match="supplied Pi harness"):
+        run_review_pipeline(**params, harness_instances={"pi": PiHarness()})
+    assert not (tmp_path / "case").exists()

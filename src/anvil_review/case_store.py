@@ -1,375 +1,234 @@
-"""Persistent, locked, atomic, secret-redacted multi-round Case File storage."""
-
 from __future__ import annotations
 
-from contextlib import contextmanager
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, nullcontext, suppress
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Iterator
-import uuid
+from uuid import uuid4
+
+from .models import CaseRecord, RoundRecord, ReviewTarget, SCHEMA_VERSION
+from .redact import redact_data, redact_text
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    fcntl = None  # type: ignore[assignment]
-
+except ImportError:
+    fcntl = None
 try:
     import msvcrt
-except ImportError:  # pragma: no cover - POSIX primary path
-    msvcrt = None  # type: ignore[assignment]
-
-from .models import CaseRecord, ReviewTarget, RoundRecord, SCHEMA_VERSION
-from .redact import redact_data, redact_text
+except ImportError:
+    msvcrt = None
 
 
-_LOCK_FILENAME = ".case.lock"
-_SAFE_STAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-
-_LOCKS_GUARD = threading.Lock()
-_THREAD_LOCKS: dict[Path, threading.RLock] = {}
-_THREAD_STATE = threading.local()
+_locks = {}
+_guard = threading.Lock()
+_active = threading.local()
 
 
-def _get_thread_lock(root: Path) -> threading.RLock:
-    with _LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(root)
-        if lock is None:
-            lock = threading.RLock()
-            _THREAD_LOCKS[root] = lock
-        return lock
-
-
-def _get_thread_depths() -> dict[Path, int]:
-    depths = getattr(_THREAD_STATE, "depths", None)
-    if depths is None:
-        depths = {}
-        _THREAD_STATE.depths = depths
-    return depths
-
-
-def _lock_fd(fd: int) -> None:
-    if fcntl is not None:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return
-    if msvcrt is not None:  # pragma: no cover - Windows fallback
-        deadline = time.monotonic() + 30.0
-        while True:
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.01)
-
-
-def _unlock_fd(fd: int) -> None:
-    if fcntl is not None:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return
-    if msvcrt is not None:  # pragma: no cover - Windows fallback
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+def _windows_lock(handle, release):
+    limit = time.monotonic() + 30
+    while True:
+        os.lseek(handle, 0, 0)
+        try:
+            msvcrt.locking(handle, msvcrt.LK_UNLCK if release else msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            if release or time.monotonic() >= limit:
+                raise
+            time.sleep(.01)
 
 
 @contextmanager
 def case_lock(case_dir: str | Path) -> Iterator[Path]:
-    """Acquire a reentrant thread-safe and cross-process advisory lock for ``case_dir``."""
-    root = Path(case_dir).resolve()
-    rlock = _get_thread_lock(root)
-    rlock.acquire()
-    depths = _get_thread_depths()
-    depth = depths.get(root, 0)
-    fd: int | None = None
-    locked = False
-    entered = False
-    try:
-        if depth == 0:
-            root.mkdir(parents=True, exist_ok=True)
-            lock_path = root / _LOCK_FILENAME
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(lock_path, flags, 0o644)
-            _lock_fd(fd)
-            locked = True
-        depths[root] = depth + 1
-        entered = True
-        yield root
-    finally:
+    directory = Path(case_dir).resolve()
+    with _guard:
+        mutex = _locks.setdefault(directory, threading.RLock())
+    held = vars(_active).setdefault('paths', set())
+    with mutex:
+        if directory in held:
+            yield directory
+            return
+        directory.mkdir(exist_ok=True, parents=True)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
+        handle = os.open(directory / '.case.lock', flags, 0o644)
         try:
-            if entered:
-                remaining = depths.get(root, 1) - 1
-                if remaining <= 0:
-                    depths.pop(root, None)
-                else:
-                    depths[root] = remaining
-            if fd is not None:
-                try:
-                    if locked:
-                        _unlock_fd(fd)
-                finally:
-                    os.close(fd)
+            if fcntl:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            elif msvcrt:
+                _windows_lock(handle, False)
+            held.add(directory)
+            try:
+                yield directory
+            finally:
+                held.remove(directory)
+                if fcntl:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                elif msvcrt:
+                    _windows_lock(handle, True)
         finally:
-            rlock.release()
+            os.close(handle)
 
 
 def _atomic_write_text(target: Path, text: str) -> Path:
-    """Write ``text`` to a same-directory temp file, fsync, chmod, and atomically replace."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    tmp_file = None
+    directory = target.parent
+    directory.mkdir(exist_ok=True, parents=True)
+    stream = tempfile.NamedTemporaryFile('w', dir=directory, delete=False, encoding='utf-8',
+                                         prefix='.' + target.name + '.', suffix='.tmp')
+    temporary = Path(stream.name)
     try:
-        tmp_file = tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        )
-        tmp_path = Path(tmp_file.name)
-        tmp_file.write(text)
-        tmp_file.flush()
-        try:
-            os.fsync(tmp_file.fileno())
-        except OSError:
-            pass
-        tmp_file.close()
-        tmp_file = None
-        try:
-            os.chmod(tmp_path, 0o644)
-        except OSError:
-            pass
-        os.replace(tmp_path, target)
-        tmp_path = None
-        return target
-    finally:
-        if tmp_file is not None and not tmp_file.closed:
-            tmp_file.close()
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
-
-def _validate_round_number(round_number: int) -> int:
-    if isinstance(round_number, bool) or not isinstance(round_number, int):
-        raise ValueError("round_number must be an integer")
-    if round_number < 1:
-        raise ValueError(f"round_number must be >= 1, got {round_number}")
-    return round_number
+        with stream:
+            stream.write(text)
+            stream.flush()
+            with suppress(OSError):
+                os.fsync(stream.fileno())
+        with suppress(OSError):
+            os.chmod(temporary, 0o644)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _validate_stage_name(stage: str) -> str:
-    if not isinstance(stage, str) or not stage:
-        raise ValueError("stage must be a non-empty string")
-    if "/" in stage or "\\" in stage or "\x00" in stage or ".." in stage:
-        raise ValueError(f"Unsafe stage name (path traversal rejected): {stage!r}")
-    if not _SAFE_STAGE_RE.fullmatch(stage):
-        raise ValueError(f"Invalid stage name: {stage!r}")
-    return stage
+    if not stage or not isinstance(stage, str):
+        raise ValueError('stage must be a non-empty string')
+    if any(part in stage for part in ('..', '/', '\\', '\0')):
+        raise ValueError(f'Unsafe stage name (path traversal rejected): {stage!r}')
+    if re.fullmatch(r'[a-zA-Z0-9][\w.-]*', stage, re.ASCII):
+        return stage
+    raise ValueError(f'Invalid stage name: {stage!r}')
 
 
 def _resolve_contained_path(root: Path, relpath: str) -> Path:
-    raw = Path(relpath)
-    if raw.is_absolute():
-        raise ValueError(f"Absolute path rejected inside case directory: {relpath!r}")
-    candidate = (root / raw).resolve()
-    if not candidate.is_relative_to(root) or candidate == root:
-        raise ValueError(f"Path escapes case directory: {relpath!r}")
-    return candidate
+    if Path(relpath).is_absolute():
+        raise ValueError(f'Absolute path rejected inside case directory: {relpath!r}')
+    path = (root / relpath).resolve()
+    if root not in path.parents:
+        raise ValueError(f'Path escapes case directory: {relpath!r}')
+    return path
 
 
-def _parse_versioned_json(path: Path, *, label: str) -> dict[str, object]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{label} root must be a JSON object: {path}")
-    version = data.get("schema_version", SCHEMA_VERSION)
-    if version != SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported {label} schema_version {version!r}; expected {SCHEMA_VERSION!r}"
-        )
-    if label == "case.json":
-        rounds = data.get("rounds")
-        if isinstance(rounds, list):
-            for idx, item in enumerate(rounds):
-                if isinstance(item, dict):
-                    rnd_version = item.get("schema_version", SCHEMA_VERSION)
-                    if rnd_version != SCHEMA_VERSION:
-                        raise ValueError(
-                            f"Unsupported rounds[{idx}].schema_version {rnd_version!r}; "
-                            f"expected {SCHEMA_VERSION!r}"
-                        )
-    return data
-
-
-def _normalize_repo_label(repo: str, root: Path) -> str:
-    if not repo:
-        return str(root)
-    if repo.startswith(("http://", "https://", "ssh://", "git://")):
-        return redact_text(repo)
-    repo_path = Path(repo)
-    if repo_path.is_absolute() or repo_path.exists():
-        return str(repo_path.resolve())
-    if "/" in repo and repo.count("/") == 1 and not repo.startswith("."):
-        return repo
-    return str(repo_path.resolve())
+def _round_folder(number):
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise ValueError('round_number must be an integer')
+    if number <= 0:
+        raise ValueError(f'round_number must be >= 1, got {number}')
+    return f'rounds/round-{number:02d}/'
 
 
 def utc_now_iso() -> str:
-    """Return an ISO-8601 UTC timestamp without microseconds."""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def _version(record, label):
+    version = record.get('schema_version', SCHEMA_VERSION)
+    if version != SCHEMA_VERSION:
+        raise ValueError(f'Unsupported {label}schema_version {version!r}; expected {SCHEMA_VERSION!r}')
+
+
+def _read(directory, relative='case.json', lock=True, initializing=False):
+    root = Path(directory).resolve()
+    is_case = relative == 'case.json'
+    label = Path(relative).name
+    missing = 'Case file not found: ' if is_case else 'Round record not found: '
+    if not root.is_dir():
+        raise FileNotFoundError(missing + str(root / relative))
+    with case_lock(root) if lock else nullcontext():
+        path = _resolve_contained_path(root, relative)
+        if not initializing and not path.is_file():
+            raise FileNotFoundError(missing + str(path))
+        payload = json.loads(path.read_text('utf-8'))
+        if not isinstance(payload, dict):
+            raise ValueError(f'{label} root must be a JSON object: {path}')
+        _version(payload, label + ' ')
+        if is_case and isinstance(payload.get('rounds'), list):
+            for index, item in enumerate(payload['rounds']):
+                if isinstance(item, dict):
+                    _version(item, f'rounds[{index}].')
+        return (CaseRecord if is_case else RoundRecord).from_dict(payload)
 
 
 def read_case(case_dir: str | Path) -> CaseRecord:
-    """Read an existing ``case.json`` without acquiring or creating ``.case.lock``."""
-    root = Path(case_dir).resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Case file not found: {root / 'case.json'}")
-    case_file = _resolve_contained_path(root, "case.json")
-    if not case_file.is_file():
-        raise FileNotFoundError(f"Case file not found: {case_file}")
-    data = _parse_versioned_json(case_file, label="case.json")
-    return CaseRecord.from_dict(data)
+    return _read(case_dir, lock=False)
 
 
 def load_case(case_dir: str | Path) -> CaseRecord:
-    """Load an existing ``case.json`` under advisory case lock."""
-    root = Path(case_dir).resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Case file not found: {root / 'case.json'}")
-    with case_lock(root):
-        return read_case(root)
-
-
-def load_or_create_case(
-    case_dir: str | Path,
-    *,
-    repo: str = "",
-    base_ref: str = "HEAD",
-    title: str = "",
-    case_id: str | None = None,
-    pr_number: int | None = None,
-    target: ReviewTarget | None = None,
-) -> CaseRecord:
-    """Load an existing ``case.json`` or initialize a new ``CaseRecord``."""
-    if target is not None:
-        repo = repo or target.repo
-        if base_ref == "HEAD" and target.base_ref:
-            base_ref = target.base_ref
-        title = title or target.title
-
-    root = Path(case_dir).resolve()
-    with case_lock(root):
-        case_file = _resolve_contained_path(root, "case.json")
-        if case_file.exists():
-            data = _parse_versioned_json(case_file, label="case.json")
-            case = CaseRecord.from_dict(data)
-            if title and not case.title:
-                case.title = title
-            return case
-
-        repo_value = _normalize_repo_label(repo, root)
-        if title:
-            resolved_title = title
-        elif repo:
-            base_name = Path(repo).name
-            resolved_title = (
-                f"Review {base_name} PR #{pr_number}"
-                if pr_number is not None
-                else f"Review {base_name}"
-            )
-        elif pr_number is not None:
-            resolved_title = f"Review PR #{pr_number}"
-        else:
-            resolved_title = f"Review {root.name}"
-
-        return CaseRecord(
-            case_id=case_id or str(uuid.uuid4()),
-            title=resolved_title,
-            repo=repo_value,
-            base_ref=base_ref,
-            created_at=utc_now_iso(),
-            rounds=[],
-            schema_version=SCHEMA_VERSION,
-        )
-
-
-def save_case(case_dir: str | Path, case: CaseRecord) -> Path:
-    """Redact secrets and atomically persist ``case.json`` under case lock."""
-    root = Path(case_dir).resolve()
-    payload = redact_data(case.to_dict())
-    payload.setdefault("schema_version", SCHEMA_VERSION)
-    serialized = json.dumps(payload, indent=2) + "\n"
-    with case_lock(root):
-        case_file = _resolve_contained_path(root, "case.json")
-        return _atomic_write_text(case_file, serialized)
-
-
-def save_round_artifact(
-    case_dir: str | Path,
-    round_number: int,
-    stage: str,
-    content: str,
-) -> tuple[str, Path]:
-    """Redact secrets and atomically write ``rounds/round-NN/<stage>.md``."""
-    rnd_num = _validate_round_number(round_number)
-    safe_stage = _validate_stage_name(stage)
-    root = Path(case_dir).resolve()
-    relpath = f"rounds/round-{rnd_num:02d}/{safe_stage}.md"
-    redacted_body = redact_text(content).rstrip() + "\n"
-    with case_lock(root):
-        target = _resolve_contained_path(root, relpath)
-        _atomic_write_text(target, redacted_body)
-    return relpath, target
-
-
-def save_round_record(case_dir: str | Path, round_record: RoundRecord) -> Path:
-    """Redact secrets and atomically persist ``rounds/round-NN/round.json``."""
-    rnd_num = _validate_round_number(round_record.round_number)
-    root = Path(case_dir).resolve()
-    relpath = f"rounds/round-{rnd_num:02d}/round.json"
-    payload = redact_data(round_record.to_dict())
-    payload.setdefault("schema_version", SCHEMA_VERSION)
-    serialized = json.dumps(payload, indent=2) + "\n"
-    with case_lock(root):
-        target = _resolve_contained_path(root, relpath)
-        return _atomic_write_text(target, serialized)
+    return _read(case_dir)
 
 
 def load_round_record(case_dir: str | Path, round_number: int) -> RoundRecord:
-    """Load ``rounds/round-NN/round.json`` under advisory case lock."""
-    rnd_num = _validate_round_number(round_number)
-    root = Path(case_dir).resolve()
-    relpath = f"rounds/round-{rnd_num:02d}/round.json"
-    if not root.is_dir():
-        raise FileNotFoundError(f"Round record not found: {root / relpath}")
-    with case_lock(root):
-        target = _resolve_contained_path(root, relpath)
-        if not target.is_file():
-            raise FileNotFoundError(f"Round record not found: {target}")
-        data = _parse_versioned_json(target, label="round.json")
-        return RoundRecord.from_dict(data)
+    return _read(case_dir, _round_folder(round_number) + 'round.json')
+
+
+def load_or_create_case(case_dir: str | Path, *, repo: str = '', base_ref: str = 'HEAD',
+                        title: str = '', case_id: str | None = None, pr_number: int | None = None,
+                        target: ReviewTarget | None = None) -> CaseRecord:
+    if target is not None:
+        repo, title = repo or target.repo, title or target.title
+        if base_ref == 'HEAD':
+            base_ref = target.base_ref or base_ref
+    with case_lock(case_dir) as directory:
+        if _resolve_contained_path(directory, 'case.json').exists():
+            existing = _read(directory, lock=False, initializing=True)
+            if not existing.title and title:
+                existing.title = title
+            return existing
+        path = Path(repo or directory)
+        if repo.startswith(('ssh://','git://','http://','https://')):
+            label = redact_text(repo)
+        elif repo.count('/') == 1 and not repo.startswith('.') and not path.is_absolute() and not path.exists():
+            label = repo
+        else:
+            label = str(path.resolve())
+        if not title:
+            title = 'Review'
+            if repo or pr_number is None:
+                title += ' ' + path.name
+            if pr_number is not None:
+                title += f' PR #{pr_number}'
+        return CaseRecord(case_id or str(uuid4()), title, label, base_ref, utc_now_iso())
+
+
+def _write(directory, relative, body):
+    with case_lock(directory) as root:
+        return _atomic_write_text(_resolve_contained_path(root, relative), body + '\n')
+
+
+def _serialize(record):
+    data = redact_data(record.to_dict())
+    data.setdefault('schema_version', SCHEMA_VERSION)
+    return json.dumps(data, indent=2)
+
+
+def save_case(case_dir: str | Path, case: CaseRecord) -> Path:
+    return _write(case_dir, 'case.json', _serialize(case))
+
+
+def save_round_record(case_dir: str | Path, round_record: RoundRecord) -> Path:
+    return _write(case_dir, _round_folder(round_record.round_number) + 'round.json', _serialize(round_record))
+
+
+def save_round_artifact(case_dir: str | Path, round_number: int, stage: str, content: str) -> tuple[str, Path]:
+    relative = _round_folder(round_number) + _validate_stage_name(stage) + '.md'
+    return relative, _write(case_dir, relative, redact_text(content).rstrip())
 
 
 def read_prior_explorer(case_dir: str | Path, case: CaseRecord) -> tuple[str | None, str | None]:
-    """Return ``(prior_head_sha, prior_explorer_markdown)`` from the latest round."""
     if not case.rounds:
-        return None, None
-    last = case.rounds[-1]
-    explorer = last.stages.get("explorer")
-    if explorer is None or not explorer.report_relpath:
-        return last.head_sha, None
-    root = Path(case_dir).resolve()
-    if not root.is_dir():
-        _resolve_contained_path(root, explorer.report_relpath)
-        return last.head_sha, None
-    with case_lock(root):
-        path = _resolve_contained_path(root, explorer.report_relpath)
-        if not path.is_file():
-            return last.head_sha, None
-        return last.head_sha, path.read_text(encoding="utf-8")
+        return (None, None)
+    latest = case.rounds[-1]
+    relative = getattr(latest.stages.get('explorer'), 'report_relpath', None)
+    body = None
+    if relative:
+        root = Path(case_dir).resolve()
+        with case_lock(root) if root.is_dir() else nullcontext():
+            path = _resolve_contained_path(root, relative)
+            if path.is_file():
+                body = path.read_text('utf-8')
+    return latest.head_sha, body

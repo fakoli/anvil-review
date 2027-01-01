@@ -26,7 +26,7 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
      --harness pi \
      --model anvil/llm.primary \
      --effort low \
-     --concurrency-preset local-serialized \
+     --concurrency-preset parallel \
      --no-tools \
      --fallback-harness agy \
      --fallback-model gemini-helium-medium \
@@ -40,9 +40,10 @@ Choose **Mode A (Direct CLI)** when `anvil-review` can shell out to an installed
      --max-cost-usd 0.50 \
      --json
    ```
-   When `~/.config/anvil-review/config.toml` and/or `base_sha:.anvil-review.toml` set `[defaults]` (`harness`, `model`, `effort`, `concurrency_preset`, `no_tools`, `fallback_*`, `adjudicator_*`, `adjudicator_fallback_*`, `max_cost_usd`, and operator-only `sandbox_backend` / `disabled_harnesses`), you can run `anvil-review run --repo . --base origin/main --head HEAD --json` directly without repeating flags (use `--no-user-config` or `--no-repo-config` only when explicitly needed). Recommended cost-optimized stack (`v0.2.5-beta.1+`): primary reviewer `pi` (`anvil/llm.primary`, `effort = "low"`, `no_tools = true`, `local-serialized`), reviewer fallback `agy` (`gemini-helium-medium`), adjudicator `agy` (`gemini-4-neon-medium`), adjudicator fallback `codex` (`gpt-6.3-astra`, `medium`), and cost cap `max_cost_usd = 0.50` (`1.00` on `deep`). After editing `config.toml`, verify it parses cleanly with `load_user_review_defaults()` and `anvil-review harnesses --json` (on Windows PowerShell, always write `config.toml` as UTF-8 **without BOM** via `[System.Text.UTF8Encoding]::new($false)` so `tomllib` does not fail).
+   When `~/.config/anvil-review/config.toml` and/or `base_sha:.anvil-review.toml` set `[defaults]` (`harness`, `model`, `effort`, `concurrency_preset`, `no_tools`, `fallback_*`, `adjudicator_*`, `adjudicator_fallback_*`, `max_cost_usd`, and operator-only `sandbox_backend` / `disabled_harnesses`), you can run `anvil-review run --repo . --base origin/main --head HEAD --json` directly without repeating flags (use `--no-user-config` or `--no-repo-config` only when explicitly needed). Recommended cost-optimized stack (`v0.2.5-beta.1+`): primary reviewer `pi` (`anvil/llm.primary`, `effort = "low"`, `no_tools = true`, `parallel`), reviewer fallback `agy` (`gemini-helium-medium`), adjudicator `agy` (`gemini-4-neon-medium`), adjudicator fallback `codex` (`gpt-6.3-astra`, `medium`), and cost cap `max_cost_usd = 0.50` (`1.00` on `deep`). After editing `config.toml`, verify it parses cleanly with `load_user_review_defaults()` and `anvil-review harnesses --json` (on Windows PowerShell, always write `config.toml` as UTF-8 **without BOM** via `[System.Text.UTF8Encoding]::new($false)` so `tomllib` does not fail).
    **Always reuse the same `--out` directory (or omit `--out`) across follow-up rounds of a PR** so Round 2+ delta review and the Convergence Guard engage; do not delete or wipe `--out` between rounds unless `--fresh` is intentionally requested.
 3. Useful flags:
+   - `--concurrency-preset parallel` runs independent specialists together. The judge waits for every specialist. Use `--max-workers 2` to limit parallel requests on a shared endpoint.
    - `--tier auto|skip|light|standard|deep`: control specialist breadth.
    - `--adjudicator-harness <harness>` / `--adjudicator-model <model>` / `--adjudicator-effort <effort>`: route Stage 3 `verifier_judge` to an independent frontier adjudicator.
    - `--fallback-harness <harness>` / `--fallback-model <model>` / `--fallback-effort <effort>`: fail over primary reviewer stages when the default harness fails (for example `agy` / `gemini-helium-medium` / `medium`).
@@ -97,7 +98,7 @@ Branch on exit code:
 
 ### 3. Executing Pending Stages (`exit 3`)
 
-Pending stages in the same group (such as parallel Stage 2 specialists) may run concurrently:
+Run independent stages in the same pending group concurrently, up to the worker limit. Wait for every answer in the group before resuming the review.
 
 1. Read `tasks/<stage>.json` (`prompt_abs_path`, `prompt_lines`, `prompt_bytes`, `prompt_sha256`, `required_model`, `effort`, `answer_abs_path`, `answer_meta_abs_path`).
 2. Spawn a **fresh, non-forked**, read-only `anvil-reviewer` subagent (`.claude/agents/anvil-reviewer.md` / `.codex/agents/anvil-reviewer.toml`) pinned to `required_model`:

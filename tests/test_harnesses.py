@@ -1209,3 +1209,191 @@ def test_pi_harness_no_tools_flag_and_get_harness(tmp_path: Path) -> None:
     assert "--tools" not in cmd_notools
     assert "read,grep,ls" not in cmd_notools
 
+
+
+@pytest.mark.parametrize(
+    ("reason", "text", "expected"),
+    [
+        ("length", "", "budget exhausted before a final answer"),
+        ("length", '{"recommendation":"Approve"}', "budget exhausted during the final answer"),
+        ("max_tokens", "", "budget exhausted"),
+        ("error", "", "assistant error"),
+        ("aborted", "partial", "stopReason=aborted"),
+        ("toolUse", "checking files", "stopReason=toolUse"),
+        ("stop", "", "empty output"),
+        ("stop", "final", None),
+    ],
+)
+def test_pi_uses_terminal_assistant_only(
+    tmp_path: Path, reason: str, text: str, expected: str | None,
+) -> None:
+    prior = {"role": "assistant", "content": "stale", "stopReason": "toolUse", "usage": {"output": 9}}
+    final = {
+        "role": "assistant", "stopReason": reason, "errorMessage": "private detail",
+        "content": [{"type": "thinking", "thinking": "private\u2028thought"}, {"type": "text", "text": text}],
+        "usage": {"output": 65536, "reasoning": 65536 if not text else 65530},
+    }
+    stream = "\n".join(json.dumps({"type": "message_end", "message": msg}, ensure_ascii=False)
+                       for msg in (prior, final, {"role": "toolResult", "content": "ignore"}))
+    result = PiHarness().run(prompt="p", system_prompt="s", cwd=tmp_path, executor=lambda *_: (0, stream, ""))
+    assert result.telemetry is not None
+    assert result.telemetry.output_tokens == 65545
+    assert result.telemetry.last_output_tokens == 65536
+    assert result.telemetry.last_reasoning_tokens == final["usage"]["reasoning"]
+    assert result.telemetry.output_chars == (0 if expected else len(text))
+    assert result.stdout == ("" if expected else text)
+    assert "private" not in str(result.to_dict())
+    if expected:
+        assert result.exit_code != 0
+        assert expected in result.stderr
+    else:
+        assert result.exit_code == 0
+    if reason in {"length", "max_tokens"}:
+        assert "output=65536" in result.stderr and "reasoning=" in result.stderr
+    else:
+        assert "exhausted" not in result.stderr
+
+
+def test_pi_missing_usage_retry_abort_and_timeout(tmp_path: Path) -> None:
+    def invoke(stream: str, code: int = 0, error: str = "") -> HarnessResult:
+        return PiHarness().run(prompt="p", system_prompt="s", cwd=tmp_path,
+                               executor=lambda *_: (code, stream, error))
+
+    first = json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "error", "usage": {"output": 20, "reasoning": 19},
+    }})
+    last = json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "stop", "content": "answer",
+    }})
+    recovered = invoke(first + "\n" + last)
+    assert recovered.exit_code == 0 and recovered.stdout == "answer"
+    assert recovered.telemetry.last_output_tokens is None
+    assert recovered.telemetry.last_reasoning_tokens is None
+    assert invoke(last + '\n{"type":"agent_settled","aborted":true}').exit_code == 1
+    assert invoke('{"type":"agent_start"}').exit_code == 1
+    timed_out = invoke(first, 124, "timed out")
+    assert timed_out.exit_code == 124 and timed_out.stderr == "timed out"
+
+
+def test_pi_reserve_only_loads_the_packaged_hook_for_the_local_model(tmp_path: Path, monkeypatch) -> None:
+    import anvil_review.harnesses as adapters
+
+    with pytest.raises(ValueError):
+        PiHarness(answer_reserve=-1)
+    pi = PiHarness(answer_reserve=4096)
+    params = dict(prompt="p", system_prompt="s", cwd=tmp_path, model="anvil/llm.primary")
+    command = pi.build_command(**params)
+    hook = Path(command[command.index("--extension") + 1])
+    assert hook.parent == Path(adapters.__file__).resolve().parent
+    assert hook.is_file() and hook.name == "pi_answer_reserve.mjs"
+    assert "--no-extensions" in command and "read,grep,ls" in command
+    assert "--extension" not in pi.build_command(**params, effort="off")
+    assert "--extension" not in pi.build_command(**{**params, "model": "another/model"})
+    assert "--extension" not in PiHarness(answer_reserve=0).build_command(**params)
+    monkeypatch.setattr(adapters, "_PI_RESERVE_HOOK", tmp_path / "missing.mjs")
+    with pytest.raises(HarnessError, match="missing"):
+        pi.build_command(**params)
+
+
+@pytest.mark.parametrize(
+    ("marker", "reasoning", "error"),
+    [("", 10, "did not confirm"), ("thinking_budget=99 max_tokens=100", 1, "reserve enough"),
+     ("thinking_budget=80 max_tokens=100", 81, "exceeded"), ("thinking_budget=80 max_tokens=100", 80, None)],
+)
+def test_pi_checks_the_request_and_measured_usage(tmp_path: Path, marker, reasoning, error) -> None:
+    event = json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "content": "done", "stopReason": "stop",
+        "usage": {"completion_tokens": reasoning + 1, "completion_tokens_details": {"reasoning_tokens": reasoning}},
+    }})
+    result = PiHarness(answer_reserve=20).run(
+        prompt="p", system_prompt="s", cwd=tmp_path, model="anvil/llm.primary",
+        executor=lambda *_: (0, event, f"anvil-review: {marker}" if marker else ""),
+    )
+    assert result.telemetry.last_reasoning_tokens == reasoning
+    if error:
+        assert result.exit_code == 1 and error in result.stderr and not result.stdout
+    else:
+        assert result.exit_code == 0 and result.stdout == "done" and not result.stderr
+        assert result.telemetry.thinking_budget == 80 and result.telemetry.answer_reserve == 20
+
+
+def test_pi_request_hook_preserves_total_and_guards_every_turn(tmp_path: Path) -> None:
+    import shutil
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is needed to execute the Pi extension fixture")
+    cmd = PiHarness(answer_reserve=4096).build_command(
+        prompt="", system_prompt="", model="anvil/llm.primary", cwd=tmp_path,
+    )
+    script = """
+        import { pathToFileURL } from "node:url";
+        const { default: install } = await import(pathToFileURL(process.argv[1]));
+        let handle;
+        install({registerFlag() {}, getFlag: () => "4096", on: (_, fn) => { handle = fn; }});
+        const model = {provider: "anvil", id: "llm.primary", api: "openai-completions"};
+        for (const settings of JSON.parse(process.argv[2])) {
+            const payload = {model: model.id, reasoning_effort: "low", ...settings};
+            console.log(JSON.stringify(handle({payload}, {model})));
+        }
+    """
+
+    def run_hook(payloads):
+        return subprocess.run(
+            [node, "--input-type=module", "-e", script, cmd[cmd.index("--extension") + 1], json.dumps(payloads)],
+            capture_output=True, text=True, cwd=tmp_path, env=build_sanitized_env(),
+        )
+
+    requests = [{"max_tokens": 65536}, {"max_completion_tokens": 16384},
+                {"max_tokens": 8192, "thinking_budget": 1024}]
+    result = run_hook(requests)
+    assert result.returncode == 0, result.stderr
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+        {**request, "model": "llm.primary", "reasoning_effort": "low", "thinking_budget": budget}
+        for request, budget in zip(requests, [61440, 12288, 1024])
+    ]
+    for invalid in [{}, {"max_tokens": 4096}, {"max_tokens": 8200.5}, {"max_tokens": False},
+                    {"max_tokens": 9000, "max_completion_tokens": 9000},
+                    {"max_tokens": 8192, "thinking_token_budget": 7000},
+                    {"max_tokens": 8192, "thinking_budget": -1}, {"max_tokens": 8192, "model": "other"}]:
+        rejected = run_hook([invalid])
+        assert rejected.returncode == 78 and not rejected.stdout
+
+
+def test_pi_reserve_requires_evidence_across_tool_turns(tmp_path: Path) -> None:
+    messages = [
+        {"role": "assistant", "content": "checking", "stopReason": "toolUse"},
+        {"role": "assistant", "content": "done", "stopReason": "stop"},
+    ]
+    stream = "\n".join(
+        json.dumps(event) for message in messages for event in
+        ({"type": "turn_start"}, {"type": "message_end", "message": message})
+    )
+    marker = "anvil-review: thinking_budget=80 max_tokens=100"
+
+    def invoke(markers):
+        return PiHarness(answer_reserve=20).run(
+            prompt="p", system_prompt="s", cwd=tmp_path, model="anvil/llm.primary",
+            executor=lambda *_: (0, stream, "\n".join(markers)),
+        )
+
+    assert "every turn" in invoke([marker]).stderr
+    assert "reserve enough" in invoke([marker.replace("80", "99"), marker]).stderr
+    assert invoke([marker, marker]).stdout == "done"
+    assert invoke([marker] * 3).stdout == "done"  # A retry adds a request inside a turn.
+
+
+def test_pi_native_limit_and_incomplete_retry_cannot_reuse_prior_answer(tmp_path: Path) -> None:
+    pi = PiHarness()
+    native = json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "stop", "rawStopReason": "max_output_tokens",
+        "content": "partial",
+    }})
+    result = pi.run(prompt="p", system_prompt="s", cwd=tmp_path,
+                    executor=lambda *_: (1, native, "no answer"))
+    assert result.exit_code == 1 and "budget exhausted" in result.stderr
+    assert result.telemetry.last_reasoning_tokens is None
+    assert not pi._extract_stdout(native)
+    complete = native.replace("max_output_tokens", "stop")
+    assert pi._extract_stdout(complete) == "partial"
+    assert not pi._extract_stdout(complete + '\n{"type":"turn_start"}')

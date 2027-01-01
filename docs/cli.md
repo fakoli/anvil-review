@@ -140,6 +140,7 @@ Run adversarial review and render Case File.
 | `--openshell-memory OPENSHELL_MEMORY` | `None` | Optional OpenShell memory allocation. |
 | `--public-base-url PUBLIC_BASE_URL` | `None` | Optional public HTTP/HTTPS base URL for Case File links. |
 | `--no-language-hints` | `False` | Disable language-specific review hint overlays. |
+| `--pi-answer-reserve TOKENS` | `4096` locally | Reserve part of each local Pi `anvil/llm.primary` response for the answer. Set `0` to disable the reserve. |
 | `--no-tools` | `False` | Disable interactive tools for Pi (`--no-tools`), keeping review single-shot from the diff and Stage 0 Context Pack. |
 | `--evidence-provenance` | `False` | Enable opt-in isolated `evidence_provenance` pass comparing `pr_body` against `diff_ctx` facts (blind stages still exclude `pr_body`). |
 | `--escalation-stage-model MODEL` | `None` | Optional escalated model for Stage 3 `verifier_judge` on `medium_high` risk rounds (`high_risk_files`, `total_changed_lines >= 400`, `active_files >= 10`, `subsystems >= 3` non-root directories, or `prefilter_blockers > 0`) when `verifier_judge` uses the default `--harness`. |
@@ -150,6 +151,20 @@ Run adversarial review and render Case File.
 | `--no-user-config` | `False` | Ignore operator defaults from `~/.config/anvil-review/config.toml` (`ANVIL_REVIEW_NO_USER_CONFIG=1`). |
 | `--no-repo-config` | `False` | Ignore repository `[defaults]` execution settings from `base_sha:.anvil-review.toml` (`ANVIL_REVIEW_NO_REPO_CONFIG=1`). |
 | `--json` | `False` | Emit JSON summary. |
+
+#### Pi answer limits and failures
+
+With a 65,536-token output limit, the default reserve leaves at most 61,440 tokens for reasoning.
+The total stays at 65,536. The route must support `thinking_budget`.
+The reserve applies to each request, including calls after tool use.
+Other models, `--effort off`, and OpenShell skip the hook.
+An explicit positive reserve with OpenShell is an error.
+
+If Pi stops for length, the stage fails even when it returned partial text.
+The terminal shows the failed stage and the available token counts.
+Use `run --json` or inspect `case.json` for `diff_summary.stage_failures`.
+Each failed attempt keeps its reason and telemetry, even if a fallback completes the stage.
+An unexpected CLI failure exits with code `1` and writes a JSON error with `error_code` set to `internal_error` on standard error.
 
 ### `anvil-review render`
 
@@ -356,7 +371,7 @@ Zero-LLM profiling of critical-path latency, Stage 2 straggler skew, token/cache
 | `--eval-receipt PATH` | `None` | Evaluation or ablation receipt JSON to profile. |
 | `--profile PROFILE` | `None` | Specific ablation profile name inside `--eval-receipt`. |
 | `--top N` | `5` | Number of slowest cases to include per evaluation profile. |
-| `--check-regressions` | `False` | Exit `1` (`"ok": false`) if any pre-turn CLI/MCP startup stall, stage timeout/fallback, parallel cold-cache stampede, unpriced cloud stage, or evaluation latency/failure regression is detected. |
+| `--check-regressions` | `False` | Exit `1` (`"ok": false`) on a startup stall, stage timeout or fallback, output budget exhaustion, internal stage failure, parallel cold-cache stampede, unpriced cloud stage, or evaluation regression. |
 | `--out OUT` | `None` | Optional output profile report JSON path. |
 | `--json` | `False` | Emit JSON output. |
 

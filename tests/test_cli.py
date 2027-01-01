@@ -4215,3 +4215,121 @@ def test_cli_disabled_harnesses_from_user_config_enforced(
     assert rc_host_fb_fresh == 2
     assert "cannot be combined with --fallback-harness" in json.loads(capsys.readouterr().err)["error"]
     assert (keep_case / "case.json").is_file()
+
+
+@pytest.mark.parametrize("mode", [
+    "exhausted", "fallback", "internal", "judge", "disabled", "strict", "degraded", "timeout",
+])
+def test_run_surfaces_pi_and_internal_failures(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from anvil_review.case_store import read_case
+    from anvil_review.harnesses import MockHarness
+    from anvil_review.profile import profile_case_dir
+    from anvil_review.sandbox import LocalExecutor, SandboxReceipt
+
+    repo, base = _init_sample_repo(tmp_path)
+    out = tmp_path / "results"
+    commands = []
+
+    def execute(self, cmd, **kwargs):
+        commands.append(cmd)
+        if mode == "internal":
+            raise AttributeError("private exception contents")
+        judge = "Verification Judge" in kwargs["stdin_text"]
+        failed = judge == (mode == "judge")
+        stream = json.dumps({"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "length" if failed else "stop",
+            "content": [{"type": "thinking", "thinking": "private thought"}] if failed else "No findings.",
+            "usage": {"output": 65536, "reasoning": 65536} if failed else {"output": 7, "reasoning": 2},
+        }})
+        return SandboxReceipt(
+            backend="local", sandbox_name=None, custody_verified=True, exit_code=124 if mode == "timeout" else 0,
+            duration_s=0.01, stdout=stream,
+            stderr={"disabled": "", "timeout": "timeout"}.get(
+                mode, "anvil-review: thinking_budget=61440 max_tokens=65536"
+            ),
+        )
+
+    monkeypatch.setattr(LocalExecutor, "execute", execute)
+    verdict = json.dumps({
+        "schema_version": "1.0", "recommendation": "Approve", "summary_markdown": "Checked.",
+        "findings": [], "dropped_findings": [],
+    })
+    monkeypatch.setattr(MockHarness, "_default_response", lambda self, prompt, **kw:
+                        verdict if "Verification Judge" in prompt else "No findings.")
+    args = ["run", "--repo", str(repo), "--base", base, "--out", str(out), "--tier", "light",
+            "--stages", "contracts_hygiene", "--harness", "pi", "--model", "anvil/llm.primary", "--no-tools"]
+    if mode in {"fallback", "internal"}:
+        args.extend(["--fallback-harness", "mock", "--adjudicator-harness", "mock"])
+    if mode in {"strict", "degraded"}:
+        args[args.index("--stages") + 1] += ",correctness_invariants"
+        args.extend(["--stage-harness", "correctness_invariants=mock", "--adjudicator-harness", "mock"])
+    if mode == "strict":
+        args.append("--strict-specialists")
+    if mode == "disabled":
+        args.extend(["--pi-answer-reserve", "0"])
+    if mode == "judge":
+        args.append("--json")
+    rc = main(args)
+    captured = capsys.readouterr()
+    assert rc == (0 if mode in {"fallback", "degraded"} else 1), captured
+    assert commands and all("--no-extensions" in cmd and "--no-tools" in cmd for cmd in commands)
+    assert all(("--extension" in cmd) == (mode != "disabled") for cmd in commands)
+    case_text = (out / "case.json").read_text()
+    assert "private thought" not in case_text + captured.out + captured.err
+    assert "private exception" not in case_text + captured.out + captured.err
+    record = read_case(out).rounds[-1]
+    profile = profile_case_dir(out)
+    ids = [item["id"] for item in profile["regressions"]["items"]]
+    assert main(["profile", "--case-dir", str(out), "--check-regressions", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    if mode == "timeout":
+        assert "stage_timeout" in ids and "output_budget_exhausted" not in ids
+        assert "budget exhausted" not in captured.err
+        return
+    if mode == "internal":
+        assert not record.diff_summary.get("fallback_activated")
+        assert "internal_error" in ids
+        for detail in ("internal failure", "contracts_hygiene", "AttributeError", "test_cli.py:"):
+            assert detail in record.status_reason and detail in captured.err
+        return
+    assert "output_budget_exhausted" in ids
+    failure, = record.diff_summary["stage_failures"]
+    stage = "verifier_judge" if mode == "judge" else "contracts_hygiene"
+    assert failure["stage"] == stage
+    assert failure["model"] == "anvil/llm.primary"
+    assert failure["error_code"] == "output_budget_exhausted"
+    assert failure["telemetry"]["last_reasoning_tokens"] == 65536
+    assert failure["telemetry"]["thinking_budget"] == (None if mode == "disabled" else 61440)
+    assert "budget exhausted" in failure["reason"]
+    assert "empty output" not in case_text
+    if mode == "judge":
+        assert "budget exhausted" in json.loads(captured.out)["status_reason"]
+    else:
+        assert "budget exhausted" in captured.err
+    if mode == "fallback":
+        assert record.stages[stage].harness == "mock"
+        assert "budget exhausted" in record.diff_summary["fallback_reason"]
+    else:
+        assert "budget exhausted" in record.status_reason
+        assert record.stages[stage].telemetry.stop_reason == "length"
+        assert record.summary.recommendation == ("Comment" if mode == "degraded" else "Error")
+        assert "budget exhausted" in (out / record.stages[stage].report_relpath).read_text()
+
+
+def test_cli_entrypoint_reports_unexpected_errors_without_private_details(monkeypatch, capsys):
+    import runpy
+
+    def crash():
+        raise KeyError("private data")
+
+    monkeypatch.setattr(cli, "main", crash)
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_module("anvil_review", run_name="__main__")
+    assert stopped.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out and "private data" not in captured.err
+    result = json.loads(captured.err)
+    assert result["error_code"] == "internal_error"
+    assert "KeyError" in result["error"] and "crash" in result["error"]

@@ -69,7 +69,7 @@ docs = ["docs/**", "*.md"]
 harness = "pi"
 model = "anvil/llm.primary"
 effort = "low"
-concurrency_preset = "local-serialized"
+concurrency_preset = "parallel"
 adjudicator_harness = "agy"
 adjudicator_model = "gemini-4-neon-medium"
 adjudicator_effort = "medium"
@@ -160,7 +160,7 @@ Operator-wide CLI defaults live outside any target repository in `~/.config/anvi
 harness = "pi"
 model = "anvil/llm.primary"
 effort = "low"
-concurrency_preset = "local-serialized"
+concurrency_preset = "parallel"
 sandbox_backend = "local"
 adjudicator_harness = "agy"
 adjudicator_model = "gemini-4-neon-medium"
@@ -233,7 +233,8 @@ Model, harness, and reasoning-effort bindings come from operator CLI flags, envi
 - **Operator-declared primary-harness fallback:** Set `--fallback-harness`, `--fallback-model`, and optional `--fallback-effort` (or `[defaults].fallback_*` in operator config) to fail over stages assigned to the default primary harness when that harness fails (nonzero exit, empty output, or harness error). Fallback requires an explicit model pin for non-`mock` harnesses unless `--allow-default-model` is set, rejects `host`, leaves overridden stages (such as Stage 3 `verifier_judge` on `agy`) untouched, never masks `SandboxError`, `HostProtocolError`, or cancellation, and becomes sticky for the remainder of the round. `round.json` records actual executed `stage_harnesses`, `stage_models`, `stage_efforts`, and `diff_summary.fallback_activated`.
 - **Asymmetric allocation & verification independence:** Consistent with two-stage verification systems (ByteDance BitsAI-CR, Anthropic Code Review, SWR-Bench), operators can run fast/medium models on Stage 2 specialists and route Stage 3 `verifier_judge` to an independent frontier adjudicator via `--adjudicator-harness`, `--adjudicator-model`, and `--adjudicator-effort` (shorthand for `--stage-harness verifier_judge=...`, `--stage-model verifier_judge=...`, `--stage-effort verifier_judge=...`; see [`benchmarks/asymmetric-speed-matrix.example.toml`](../benchmarks/asymmetric-speed-matrix.example.toml)), while capturing runtime-reported `resolved_model` and `adjudicator_independent` telemetry in `round.json`, `diff_summary`, and Case File HTML/Markdown tables.
 - **Persistent Round 2+ case directory:** Omitting `--out` on `anvil-review run` uses a deterministic per-branch directory under the OS temp dir so successive commits preserve prior Case File history and activate Round 2+ delta review and the Convergence Guard (pass `--fresh` to restart cleanly at Round 1).
-- **Local-endpoint concurrency presets:** Pass `--concurrency-preset local-serialized` (or set `concurrency_preset = "local-serialized"` in a comparison matrix / `--candidate`) when targeting single-GPU local inference endpoints (`anvil/`, `local/`, `ollama/`, `vllm/`, `sglang/`, `llamacpp/`, `llama.cpp/`, `lmstudio/`, `mlx/`, `127.0.0.1`, `::1`) to serialize Stage 2 (`max_workers = 1`); omitted `max_workers` in matrix candidates auto-serializes when Stage 2 targets a local endpoint, and running local endpoints with `max_workers > 2` emits a concurrency warning.
+- **Parallel reviews.** Set `concurrency_preset = "parallel"` to run independent Stage 2 specialists together. The judge waits for the group to finish. The CLI reads repository defaults from the base commit. Use `--concurrency-preset parallel` for a review whose base still specifies `local-serialized`.
+- **Local endpoints.** Use `--max-workers 2` to limit concurrent specialists or `--concurrency-preset local-serialized` to run one at a time. Anvil Review warns when a local endpoint has more than two workers. Comparison matrix candidates with local endpoints default to one worker under `auto` when `max_workers` is omitted.
 - **Host-delegated pinning (`run --harness host`):** `host` follows the exact same per-stage CLI/explicit model and effort pinning rules (`--model`, `--harness-model host=...`, `--stage-model`, `--stage-effort`) and requires `--trust trusted` (default) without `--sandbox-backend openshell`.
 - **Input hygiene:** Model and effort tokens reject empty strings, leading `-` (CLI flag injection), whitespace, and control characters.
 
