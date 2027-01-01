@@ -75,12 +75,19 @@ summary: dict[str, object] = run_review_pipeline(
     concurrency_preset: str = "auto",
     sandbox_backend: str = "local",
     no_tools: bool = False,
+    pi_answer_reserve: int = 0,
     host_dir: str | Path | None = None,
     trust: str = "trusted",
 )
 ```
 
 The returned dictionary includes `summary` (`recommendation`, `blockers`, `should_fix`, `subtract`, `nits`, `dropped`), `verification_report` (`verified_findings`, `inline_findings`, `dropped_deterministic`, `dropped_judge`, and optional `verification_plan`), `status`, `status_reason`, `execution_mode` (`"cli"`, `"host"`, or `"mixed"`), `fallback_activated`, `diff_summary` (`risk_level`, `risk_reasons`, `labels`, `security_audit`, `fallback_activated`), `prefilter_report`, `clean_pr_fast_path`, and `timings`.
+
+For local Pi reviews on `anvil/llm.primary`, pass `pi_answer_reserve=4096` to match the [CLI default](cli.md#pi-answer-limits-and-failures).
+If you supply a Pi instance in `harness_instances`, set `PiHarness(answer_reserve=4096)` on that instance instead.
+Check `diff_summary.stage_failures` for failed attempts, including those recovered by fallback.
+An attempt with `error_code="output_budget_exhausted"` hit the provider's output limit.
+An internal adapter exception sets `diff_summary.error_code="internal_error"` and fails the round.
 
 ---
 
@@ -251,7 +258,7 @@ Every `validate_*` function returns one scorecard dictionary (multiple targets c
 
 ### Offline profiler output (`profile_case_dir`)
 
-Calling `profile_case_dir` returns `waterfall`, `tokens`, `cost`, `judge_efficiency`, `regressions`, and `stages`:
+Calling `profile_case_dir` returns `status_reason`, `stage_failures`, `waterfall`, `tokens`, `cost`, `judge_efficiency`, `regressions`, and `stages`.
 
 | Waterfall key | Meaning |
 | --- | --- |

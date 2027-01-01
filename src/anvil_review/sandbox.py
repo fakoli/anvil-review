@@ -1,13 +1,8 @@
-"""Pluggable execution isolation and disposable NVIDIA OpenShell sandbox backend."""
-
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shutil
@@ -17,202 +12,91 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
+from abc import ABC, abstractmethod
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from .harnesses import _ENV
 
-DEFAULT_PROTECTED_SANDBOXES: tuple[str, ...] = (
-    "default",
-    "main",
-    "prod",
-    "production",
-    "durable",
-    "shared",
-)
-
-DEFAULT_LOCAL_ENV_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TERM",
-        "SHELL",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "REQUESTS_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-        "CLAUDE_CONFIG_DIR",
-        "CODEX_HOME",
-        "PI_CODING_AGENT_DIR",
-    }
-)
-
-_PROTECTED_KEYWORDS: frozenset[str] = frozenset(
-    {
-        "default",
-        "main",
-        "prod",
-        "production",
-        "durable",
-        "shared",
-        "primary",
-        "live",
-    }
-)
-
+DEFAULT_PROTECTED_SANDBOXES = ('default','main','prod','production','durable','shared')
+DEFAULT_LOCAL_ENV_ALLOWLIST = frozenset(_ENV-{'PI_OFFLINE'} | {
+    'LC_ALL','LC_CTYPE','XDG_RUNTIME_DIR','REQUESTS_CA_BUNDLE','NODE_EXTRA_CA_CERTS'})
 MAX_SANDBOX_NAME_LENGTH = 19
-_SAFE_SANDBOX_NAME_RE = re.compile(
-    rf"^[a-z0-9][a-z0-9._-]{{1,{MAX_SANDBOX_NAME_LENGTH - 1}}}\Z"
-)
-_STOPPED_STATES: frozenset[str] = frozenset(
-    {"stopped", "terminated", "deleted", "not_found", "exited", "completed"}
-)
-_NOT_FOUND_HINTS: tuple[str, ...] = (
-    "not found",
-    "not_found",
-    "no sandbox",
-    "does not exist",
-)
-_SECRET_KEY_SUBSTRINGS: tuple[str, ...] = (
-    "API_KEY",
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "CREDENTIAL",
-)
-_EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-_KV_STATUS_RE = re.compile(r"(?im)^(?:status|state|phase)\s*[:=]\s*([a-z_]+)\b")
+RunnerCallable = Callable[...,Any]
+_ERRORS = (OSError,subprocess.SubprocessError)
+_INVALID = r'[\s\x00-\x1f\x7f]|^-'
 
 
 class SandboxError(RuntimeError):
-    """Raised when sandbox configuration, preflight, staging, or teardown fails."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        sandbox_setup_s: float | None = None,
-        sandbox_teardown_s: float | None = None,
-    ) -> None:
+    def __init__(self, message: str, *, sandbox_setup_s: float | None=None, sandbox_teardown_s: float | None=None) -> None:
+        self.sandbox_setup_s,self.sandbox_teardown_s = sandbox_setup_s,sandbox_teardown_s
         super().__init__(message)
-        self.sandbox_setup_s = sandbox_setup_s
-        self.sandbox_teardown_s = sandbox_teardown_s
 
 
-def _clean_sandbox_token(value: str | None, *, field_name: str) -> str | None:
+def _option(name,value):
     if value is None:
-        return None
-    if not isinstance(value, str) or not value.strip():
-        raise SandboxError(f"SandboxConfig.{field_name} must be a non-empty string.")
-    cleaned = value.strip()
-    if cleaned.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", cleaned):
-        raise SandboxError(f"Invalid SandboxConfig.{field_name} {value!r}.")
-    return cleaned
+        return
+    if not isinstance(value,str) or not value.strip():
+        raise SandboxError(f'SandboxConfig.{name} must be a non-empty string.')
+    pattern = r'[\x00-\x1f\x7f]|^-' if name == 'policy_path' else _INVALID
+    if re.search(pattern,value.strip()):
+        raise SandboxError(f'Invalid SandboxConfig.{name} {value!r}.')
+    return value.strip()
 
 
 @dataclass(slots=True)
 class SandboxConfig:
-    """Configuration for local or disposable OpenShell execution isolation."""
-
-    backend: str = "local"
-    openshell_binary: str = "openshell"
+    backend: str = 'local'
+    openshell_binary: str = 'openshell'
     gateway: str | None = None
     template: str | None = None
     from_image: str | None = None
     policy_path: str | None = None
-    providers: tuple[str, ...] = ()
-    protected_sandboxes: tuple[str, ...] = DEFAULT_PROTECTED_SANDBOXES
+    providers: tuple[str,...] = ()
+    protected_sandboxes: tuple[str,...] = DEFAULT_PROTECTED_SANDBOXES
     cpu: str | None = None
     memory: str | None = None
-    workspace_dir: str = "/sandbox/workspace"
+    workspace_dir: str = '/sandbox/workspace'
 
     def __post_init__(self) -> None:
-        if self.backend not in {"local", "openshell"}:
-            raise SandboxError(
-                f"Unsupported sandbox backend {self.backend!r}; expected 'local' or 'openshell'."
-            )
-        if (
-            not isinstance(self.workspace_dir, str)
-            or not self.workspace_dir.startswith("/")
-            or "\\" in self.workspace_dir
-            or re.search(r"[\x00-\x1f\x7f]", self.workspace_dir)
-        ):
-            raise SandboxError(
-                f"Sandbox workspace_dir must be an absolute POSIX path without control chars, got {self.workspace_dir!r}."
-            )
-        if ".." in PurePosixPath(self.workspace_dir).parts:
-            raise SandboxError(
-                f"Sandbox workspace_dir must not contain '..' segments, got {self.workspace_dir!r}."
-            )
-        norm_workspace = posixpath.normpath(self.workspace_dir)
-        if norm_workspace.startswith("//"):
-            norm_workspace = "/" + norm_workspace.lstrip("/")
-        if norm_workspace == "/":
-            raise SandboxError(
-                "Sandbox workspace_dir cannot be '/'; specify a subdirectory such as '/sandbox/workspace'."
-            )
-        if PurePosixPath(norm_workspace).name == ".git":
+        if self.backend not in ('local','openshell'):
+            raise SandboxError(f"Unsupported sandbox backend {self.backend!r}; expected 'local' or 'openshell'.")
+        root = self.workspace_dir
+        if not isinstance(root,str) or not root.startswith('/') or re.search(r'[\\\x00-\x1f\x7f]',root):
+            raise SandboxError(f'Sandbox workspace_dir must be an absolute POSIX path without control chars, got {root!r}.')
+        path = PurePosixPath('/'+root.lstrip('/'))
+        if '..' in path.parts:
+            raise SandboxError(f"Sandbox workspace_dir must not contain '..' segments, got {root!r}.")
+        if not path.name:
+            raise SandboxError("Sandbox workspace_dir cannot be '/'; specify a subdirectory such as '/sandbox/workspace'.")
+        if path.name == '.git':
             raise SandboxError("Sandbox workspace_dir cannot end in '.git'.")
-        self.workspace_dir = norm_workspace
-        self.gateway = _clean_sandbox_token(self.gateway, field_name="gateway")
-        self.template = _clean_sandbox_token(self.template, field_name="template")
-        self.from_image = _clean_sandbox_token(self.from_image, field_name="from_image")
-        if self.policy_path is not None:
-            if not isinstance(self.policy_path, str) or not self.policy_path.strip():
-                raise SandboxError("SandboxConfig.policy_path must be a non-empty string.")
-            cleaned_policy = self.policy_path.strip()
-            if cleaned_policy.startswith("-") or re.search(r"[\x00-\x1f\x7f]", cleaned_policy):
-                raise SandboxError(f"Invalid SandboxConfig.policy_path {self.policy_path!r}.")
-            self.policy_path = cleaned_policy
-        self.cpu = _clean_sandbox_token(self.cpu, field_name="cpu")
-        self.memory = _clean_sandbox_token(self.memory, field_name="memory")
+        self.workspace_dir = posixpath.normpath('/'+root.lstrip('/'))
+        for key in ('gateway','template','from_image','policy_path','cpu','memory'):
+            setattr(self,key,_option(key,getattr(self,key)))
         if self.template and self.from_image:
             raise SandboxError("SandboxConfig cannot combine 'template' and 'from_image'.")
-        if self.template and (self.cpu is not None or self.memory is not None):
-            raise SandboxError(
-                "SandboxConfig cannot combine 'template' with inline 'cpu' or 'memory' flags."
-            )
-        if isinstance(self.providers, (str, bytes)):
-            raise SandboxError(
-                "SandboxConfig.providers must be a sequence of provider names, not str/bytes."
-            )
-        cleaned_providers: list[str] = []
-        for raw_provider in self.providers:
-            cleaned_provider = _clean_sandbox_token(raw_provider, field_name="providers")
-            if cleaned_provider is None:
-                raise SandboxError("SandboxConfig.providers must contain non-empty strings.")
-            cleaned_providers.append(cleaned_provider)
-        self.providers = tuple(cleaned_providers)
-        if isinstance(self.protected_sandboxes, (str, bytes)):
-            raise SandboxError(
-                "SandboxConfig.protected_sandboxes must be a sequence of sandbox names, not str/bytes."
-            )
-        cleaned_protected: list[str] = []
-        for raw_name in self.protected_sandboxes:
-            if not isinstance(raw_name, str) or not raw_name.strip():
-                raise SandboxError(
-                    "SandboxConfig.protected_sandboxes must contain non-empty strings."
-                )
-            cleaned_protected.append(raw_name.strip())
-        self.protected_sandboxes = tuple(cleaned_protected)
+        if self.template and (self.cpu or self.memory):
+            raise SandboxError("SandboxConfig cannot combine 'template' with inline 'cpu' or 'memory' flags.")
+        for attr,kind in [('providers','provider'),('protected_sandboxes','sandbox')]:
+            values = getattr(self,attr)
+            if isinstance(values,(str,bytes)):
+                raise SandboxError(f'SandboxConfig.{attr} must be a sequence of {kind} names, not str/bytes.')
+            names = []
+            for item in values:
+                if kind == 'provider':
+                    item = _option(attr,item)
+                if not isinstance(item,str) or not item.strip():
+                    raise SandboxError(f'SandboxConfig.{attr} must contain non-empty strings.')
+                names.append(item.strip())
+            setattr(self,attr,tuple(names))
 
 
 @dataclass(slots=True)
 class SandboxReceipt:
-    """Execution outcome and custody verification record from a sandbox backend."""
-
     backend: str
     sandbox_name: str | None
     exit_code: int
@@ -221,14 +105,28 @@ class SandboxReceipt:
     duration_s: float
     cancelled: bool = False
     custody_verified: bool = False
-    teardown_status: str = "not_applicable"
+    teardown_status: str = 'not_applicable'
     staged_archive_sha256: str | None = None
     sandbox_setup_s: float | None = None
     sandbox_teardown_s: float | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize the receipt to a JSON-friendly dictionary."""
+    def to_dict(self) -> dict[str,Any]:
         return asdict(self)
+
+
+def _elapsed(start):
+    return round(time.monotonic()-start,3)
+
+
+def _cancelled(token):
+    check = getattr(token,'is_set',None)
+    if callable(check):
+        return bool(check())
+    return bool(token() if callable(token) else getattr(token,'cancelled',False))
+
+
+def _text(value):
+    return value.decode(errors='replace') if isinstance(value,bytes) else '' if value is None else value
 
 
 @dataclass(slots=True)
@@ -240,1712 +138,728 @@ class _ProcessOutcome:
     timed_out: bool = False
     terminated_cleanly: bool = True
 
+    def detail(self):
+        return self.stderr.strip() or self.stdout.strip() or f'exit {self.exit_code}'
 
-RunnerCallable = Callable[..., Any]
+    @classmethod
+    def interrupted(cls,when='start'):
+        return cls(130,'',f'Execution cancelled before {when}.',True)
 
-
-def _is_cancelled(cancel_token: Any) -> bool:
-    if cancel_token is None:
-        return False
-    is_set = getattr(cancel_token, "is_set", None)
-    if callable(is_set):
-        return bool(is_set())
-    if callable(cancel_token):
-        return bool(cancel_token())
-    return bool(getattr(cancel_token, "cancelled", False))
+    @classmethod
+    def expired(cls,exc,seconds,stdout='',stderr=''):
+        error = (_text(exc.stderr)+_text(stderr)).rstrip()
+        return cls(124,_text(exc.stdout)+_text(stdout),f'{error}\n[timed out after {seconds}s]'.strip(),timed_out=True)
 
 
-def _decode_stream(data: str | bytes | None) -> str:
-    if data is None:
-        return ""
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
-
-
-def _format_failure_detail(exit_code: int, stdout: str, stderr: str) -> str:
-    return stderr.strip() or stdout.strip() or f"exit {exit_code}"
-
-
-def _format_timeout_stderr(stderr: str, timeout_s: float) -> str:
-    note = f"[timed out after {timeout_s}s]"
-    stripped = stderr.rstrip()
-    return f"{stripped}\n{note}".strip() if stripped else note
-
-
-def _close_pipes(proc: subprocess.Popen[str]) -> None:
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-
+@dataclass(eq=False)
 class _ManagedProcess:
-    """Per-execution process-group handle guarded against post-reap PGID reuse."""
+    proc: subprocess.Popen
+    lock: Any = field(default_factory=threading.Lock,init=False)
+    reaped: bool = field(default=False,init=False)
 
-    def __init__(self, proc: subprocess.Popen[str]) -> None:
-        self.proc = proc
-        self.pgid = proc.pid
-        self.lock = threading.Lock()
-        self.reaped = False
+    def __post_init__(self):
+        self.pgid = self.proc.pid
 
-    def mark_reaped(self) -> None:
+    def mark_reaped(self):
         with self.lock:
             self.reaped = True
 
-    def _signal_pg(self, sig: int) -> bool:
-        with self.lock:
-            if self.reaped:
-                return False
-            try:
-                os.killpg(self.pgid, sig)
+    def _signal_pg(self,sig):
+        # A delayed cancellation must not reach a reused process group ID.
+        with self.lock, suppress(OSError):
+            if not self.reaped:
+                os.killpg(self.pgid,sig)
                 return True
-            except OSError:
-                return False
+        return False
 
-    def group_alive(self) -> bool:
-        """Probe whether any process remains in this process group before reap."""
+    def group_alive(self):
         return self._signal_pg(0)
 
-    def terminate_group(self, *, grace_period_s: float = 1.0) -> None:
-        """Send SIGTERM then SIGKILL to ``self.pgid`` (even if the leader exited)."""
-        if not self._signal_pg(signal.SIGTERM):
-            return
+    def terminate_group(self,*,grace_period_s=1.0):
+        if self._signal_pg(signal.SIGTERM):
+            until = time.monotonic()+grace_period_s
+            while self.group_alive():
+                if time.monotonic() >= until:
+                    self._signal_pg(signal.SIGKILL)
+                    break
+                time.sleep(.02)
 
-        deadline = time.monotonic() + max(0.0, grace_period_s)
-        while time.monotonic() < deadline:
-            if not self.group_alive():
+
+def _launch(cmd,cwd,payload,env,timeout,stop,grace,owner,watch_token):
+    if stop():
+        return _ProcessOutcome.interrupted()
+    try:
+        process = subprocess.Popen(list(cmd),env=env,cwd=str(cwd) if cwd else None,start_new_session=True,
+                stdin=subprocess.DEVNULL if payload is None else subprocess.PIPE,text=True,
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    except (FileNotFoundError,PermissionError) as error:
+        return _ProcessOutcome(126 if isinstance(error,PermissionError) else 127,'',str(error))
+    except (OSError,ValueError) as error:
+        raise SandboxError(f'Failed to launch command {cmd[0]!r}: {error}') from error
+
+    group = _ManagedProcess(process)
+    with owner._mutex:
+        owner._active_procs.add(group)
+    done = threading.Event()
+    watcher = None
+    reaped = False
+
+    def terminate():
+        group.terminate_group(grace_period_s=grace)
+
+    def close_streams():
+        for pipe in (process.stdin,process.stdout,process.stderr):
+            if pipe is not None:
+                with suppress(OSError):
+                    pipe.close()
+
+    def watch():
+        while not done.wait(.03):
+            if stop():
+                terminate()
                 return
-            time.sleep(0.02)
 
-        if self.group_alive():
-            self._signal_pg(signal.SIGKILL)
-
-
-class _ProcessGroupTracker:
-    """Thread-safe tracker enabling deterministic cancellation of active processes."""
-
-    def __init__(self, *, grace_period_s: float = 1.0) -> None:
-        self._lock = threading.Lock()
-        self._active_procs: set[_ManagedProcess] = set()
-        self._active_cancels: set[threading.Event] = set()
-        self._grace_period_s = grace_period_s
-
-    def cancel_all(self) -> None:
-        """Signal all active executions and terminate their process groups."""
-        with self._lock:
-            cancels = list(self._active_cancels)
-            procs = list(self._active_procs)
-        for ev in cancels:
-            ev.set()
-        for managed in procs:
-            managed.terminate_group(grace_period_s=self._grace_period_s)
-
-    def run(
-        self,
-        cmd: Sequence[str],
-        *,
-        cwd: Path | None,
-        env: Mapping[str, str] | None,
-        stdin_text: str | None,
-        timeout_s: float,
-        cancel_token: Any = None,
-        external_cancel_event: threading.Event | None = None,
-    ) -> _ProcessOutcome:
-        """Run ``cmd`` in a new session with timeout and cancellation support."""
-        cancel_event = external_cancel_event or threading.Event()
-        with self._lock:
-            self._active_cancels.add(cancel_event)
-
-        if cancel_event.is_set() or _is_cancelled(cancel_token):
-            cancel_event.set()
-            with self._lock:
-                self._active_cancels.discard(cancel_event)
-            return _ProcessOutcome(
-                exit_code=130,
-                stdout="",
-                stderr="Execution cancelled before start.",
-                cancelled=True,
-                terminated_cleanly=True,
-            )
-
-        proc: subprocess.Popen[str] | None = None
-        managed: _ManagedProcess | None = None
-        done_event = threading.Event()
-        watcher: threading.Thread | None = None
-        reaped = False
-
+    try:
+        if stop():
+            terminate()
+        elif watch_token:
+            watcher = threading.Thread(target=watch,daemon=True)
+            watcher.start()
         try:
+            out,err = process.communicate(input=payload,timeout=timeout if timeout>0 else None)
+            reaped = True
+            result = _ProcessOutcome(process.returncode if process.returncode is not None else 1,out,err)
+        except subprocess.TimeoutExpired as error:
+            terminate()
             try:
-                proc = subprocess.Popen(
-                    list(cmd),
-                    cwd=str(cwd) if cwd is not None else None,
-                    env=dict(env) if env is not None else None,
-                    stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    start_new_session=True,
-                )
-            except FileNotFoundError as exc:
-                return _ProcessOutcome(
-                    exit_code=127,
-                    stdout="",
-                    stderr=str(exc),
-                    terminated_cleanly=True,
-                )
-            except PermissionError as exc:
-                return _ProcessOutcome(
-                    exit_code=126,
-                    stdout="",
-                    stderr=str(exc),
-                    terminated_cleanly=True,
-                )
-            except (OSError, ValueError) as exc:
-                raise SandboxError(f"Failed to launch command {cmd[0]!r}: {exc}") from exc
-
-            managed = _ManagedProcess(proc)
-            with self._lock:
-                self._active_procs.add(managed)
-                already_cancelled = cancel_event.is_set() or _is_cancelled(cancel_token)
-
-            if already_cancelled:
-                cancel_event.set()
-                managed.terminate_group(grace_period_s=self._grace_period_s)
-
-            if cancel_token is not None and not cancel_event.is_set():
-                def _watch_cancel_token() -> None:
-                    while not done_event.wait(0.03):
-                        if cancel_event.is_set() or _is_cancelled(cancel_token):
-                            cancel_event.set()
-                            managed.terminate_group(grace_period_s=self._grace_period_s)
-                            return
-
-                watcher = threading.Thread(target=_watch_cancel_token, daemon=True)
-                watcher.start()
-
-            timed_out = False
-            try:
-                stdout, stderr = proc.communicate(
-                    input=stdin_text,
-                    timeout=timeout_s if timeout_s > 0 else None,
-                )
+                out,err = process.communicate(timeout=1+max(0,grace))
                 reaped = True
-            except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                managed.terminate_group(grace_period_s=self._grace_period_s)
-                drain_timeout = max(1.0, self._grace_period_s + 1.0)
-                try:
-                    rem_out, rem_err = proc.communicate(timeout=drain_timeout)
-                    reaped = True
-                except subprocess.TimeoutExpired as drain_exc:
-                    rem_out, rem_err = drain_exc.stdout, drain_exc.stderr
-                    _close_pipes(proc)
-                    reaped = proc.poll() is not None
-                stdout = _decode_stream(exc.stdout) + _decode_stream(rem_out)
-                stderr = _format_timeout_stderr(
-                    _decode_stream(exc.stderr) + _decode_stream(rem_err),
-                    timeout_s,
-                )
-
-            if managed.group_alive():
-                managed.terminate_group(grace_period_s=self._grace_period_s)
-
-            was_cancelled = cancel_event.is_set() or _is_cancelled(cancel_token)
-            terminated_cleanly = reaped and not managed.group_alive()
-            if timed_out and not was_cancelled:
-                exit_code = 124
-            elif was_cancelled and (proc.returncode is None or proc.returncode == 0):
-                exit_code = 130
-            else:
-                exit_code = int(proc.returncode if proc.returncode is not None else 1)
-
-            return _ProcessOutcome(
-                exit_code=exit_code,
-                stdout=stdout,
-                stderr=stderr,
-                cancelled=was_cancelled,
-                timed_out=timed_out,
-                terminated_cleanly=terminated_cleanly,
-            )
-        finally:
-            done_event.set()
-            if watcher is not None:
-                watcher.join(timeout=1.0)
-            if managed is not None and proc is not None:
-                if not reaped or managed.group_alive():
-                    managed.terminate_group(grace_period_s=self._grace_period_s)
-                    if not reaped:
-                        _close_pipes(proc)
-                        try:
-                            proc.wait(timeout=1.0)
-                            reaped = True
-                        except subprocess.TimeoutExpired:
-                            reaped = proc.poll() is not None
-                if reaped:
-                    managed.mark_reaped()
-                with self._lock:
-                    self._active_procs.discard(managed)
-            with self._lock:
-                self._active_cancels.discard(cancel_event)
+            except subprocess.TimeoutExpired as drain:
+                out,err = drain.stdout,drain.stderr
+                close_streams()
+                reaped = process.poll() is not None
+            result = _ProcessOutcome.expired(error,timeout,out,err)
+        if group.group_alive():
+            terminate()
+        if stop():
+            result.cancelled,result.exit_code = True,process.returncode or 130
+        result.terminated_cleanly = reaped and not group.group_alive()
+        return result
+    finally:
+        done.set()
+        if watcher is not None:
+            watcher.join(timeout=1.)
+        if not reaped or group.group_alive():
+            terminate()
+        if not reaped:
+            close_streams()
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=1)
+                reaped = True
+        if reaped or process.poll() is not None:
+            group.mark_reaped()
+        with owner._mutex:
+            owner._active_procs.discard(group)
 
 
 class SandboxExecutor(ABC):
-    """Abstract execution backend for running review harness commands."""
-
     @abstractmethod
-    def execute(
-        self,
-        cmd: Sequence[str],
-        *,
-        cwd: str | Path,
-        stdin_text: str | None = None,
-        env: Mapping[str, str] | None = None,
-        timeout_s: int = 300,
-        head_sha: str | None = None,
-        cancel_token: Any = None,
-    ) -> SandboxReceipt:
-        """Execute ``cmd`` in the configured isolation boundary."""
+    def execute(self, cmd: Sequence[str], *, cwd: str | Path, stdin_text: str | None=None,
+                env: Mapping[str,str] | None=None, timeout_s: int=300, head_sha: str | None=None,
+                cancel_token: Any=None) -> SandboxReceipt:
+        raise NotImplementedError
 
     @abstractmethod
     def cancel(self) -> None:
-        """Cancel any active execution and clean up owned resources."""
+        raise NotImplementedError
+
+    def _configure(self,backend,config,grace):
+        self.config = config or SandboxConfig(backend=backend)
+        if self.config.backend != backend:
+            raise SandboxError(f'{type(self).__name__} requires backend={backend!r}, got {self.config.backend!r}.')
+        self._tracker = _ProcessGroupTracker(grace_period_s=grace)
+        self._mutex = threading.Lock()
+
+
+class _ProcessGroupTracker:
+    def __init__(self,*,grace_period_s=1.0):
+        self._grace = grace_period_s
+        self._mutex = threading.Lock()
+        self._active_procs = set()
+        self._active_cancels = set()
+
+    def cancel_all(self):
+        with self._mutex:
+            pending = tuple(self._active_cancels)
+            groups = tuple(self._active_procs)
+        for event in pending:
+            event.set()
+        for group in groups:
+            group.terminate_group(grace_period_s=self._grace)
+
+    def run(self,cmd,*,cwd,env,stdin_text,timeout_s,cancel_token=None,external_cancel_event=None):
+        event = external_cancel_event or threading.Event()
+
+        def stop():
+            if not event.is_set() and _cancelled(cancel_token):
+                event.set()
+            return event.is_set()
+
+        with self._mutex:
+            self._active_cancels.add(event)
+        try:
+            return _launch(cmd,cwd,stdin_text,env,timeout_s,stop,self._grace,self,cancel_token is not None)
+        finally:
+            with self._mutex:
+                self._active_cancels.discard(event)
+
+
+def _git(directory,*arguments,timeout=15):
+    options = {} if timeout is None else dict(timeout=timeout)
+    return subprocess.run(['git','-C',str(directory),*arguments],text=True,capture_output=True,**options)
 
 
 class LocalExecutor(SandboxExecutor):
-    """Local isolated process-group executor with allowlisted environment and optional worktree staging."""
-
-    def __init__(
-        self,
-        config: SandboxConfig | None = None,
-        *,
-        allowed_env_keys: Iterable[str] | None = None,
-        grace_period_s: float = 1.0,
-    ) -> None:
-        self.config = config or SandboxConfig(backend="local")
-        if self.config.backend != "local":
-            raise SandboxError(
-                f"LocalExecutor requires backend='local', got {self.config.backend!r}."
-            )
-        self._allowlist = frozenset(
-            DEFAULT_LOCAL_ENV_ALLOWLIST if allowed_env_keys is None else allowed_env_keys
-        )
-        self._tracker = _ProcessGroupTracker(grace_period_s=grace_period_s)
-        self._worktree_lock = threading.Lock()
-        self._source_repo: Path | None = None
-        self._staged_worktree: Path | None = None
-        self._staged_temp_parent: Path | None = None
-        self._staged_head_sha: str | None = None
-        self._setup_s: float | None = None
+    def __init__(self, config: SandboxConfig | None=None, *, allowed_env_keys: Iterable[str] | None=None,
+                 grace_period_s: float=1.0) -> None:
+        self._configure('local',config,grace_period_s)
+        self._allowed = DEFAULT_LOCAL_ENV_ALLOWLIST if allowed_env_keys is None else set(allowed_env_keys)
+        self._tree = None
+        self._staging = threading.Lock()
 
     @property
     def staged_worktree_path(self) -> Path | None:
-        """Return the active detached worktree directory when staged for a non-HEAD commit."""
-        with self._worktree_lock:
-            return self._staged_worktree
+        with self._mutex:
+            return self._tree[2] if self._tree else None
 
-    def prepare(
-        self,
-        *,
-        cwd: str | Path | None = None,
-        head_sha: str | None = None,
-        cancel_token: Any = None,
-    ) -> SandboxReceipt | None:
-        """Stage a temporary detached git worktree when ``head_sha`` differs from checked-out ``HEAD``."""
-        if cwd is None or head_sha is None:
-            return None
-        clean_sha = str(head_sha).strip()
-        if not clean_sha or clean_sha == "WORKTREE" or _is_cancelled(cancel_token):
-            return None
-        if clean_sha.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", clean_sha):
-            raise SandboxError(f"Invalid head_sha for local worktree staging: {head_sha!r}.")
+    def prepare(self, *, cwd: str | Path | None=None, head_sha: str | None=None,
+                cancel_token: Any=None) -> SandboxReceipt | None:
+        ref = str(head_sha).strip() if head_sha is not None else ''
+        if cwd is None or ref in ('','WORKTREE') or _cancelled(cancel_token):
+            return
+        if re.search(_INVALID,ref):
+            raise SandboxError(f'Invalid head_sha for local worktree staging: {head_sha!r}.')
+        source = Path(cwd).resolve()
+        if not source.is_dir():
+            return
 
-        repo_path = Path(cwd).resolve()
-        if not repo_path.is_dir():
-            return None
-        with self._worktree_lock:
-            if self._staged_worktree is not None:
-                if self._source_repo == repo_path and self._staged_head_sha == clean_sha:
-                    return None
-                raise SandboxError(
-                    "LocalExecutor already holds an active staged worktree; clean up before preparing another."
-                )
+        def already_staged(commit):
+            with self._mutex:
+                tree = self._tree
+            if tree and tree[:2] != (source,commit):
+                raise SandboxError('LocalExecutor already holds an active staged worktree; clean up before preparing another.')
+            return bool(tree)
 
+        if already_staged(ref):
+            return
         try:
-            git_dir_proc = subprocess.run(
-                ["git", "-C", str(repo_path), "rev-parse", "--git-dir"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if git_dir_proc.returncode != 0:
-            return None
+            if _git(source,'rev-parse','--git-dir').returncode:
+                return
+        except _ERRORS:
+            return
 
-        try:
-            head_proc = subprocess.run(
-                ["git", "-C", str(repo_path), "rev-parse", "--verify", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return SandboxReceipt(
-                backend="local",
-                sandbox_name=None,
-                exit_code=1,
-                stdout="",
-                stderr=f"Failed to resolve checked-out HEAD in git repo: {exc}",
-                duration_s=0.0,
-                custody_verified=True,
-                teardown_status="failed",
-                sandbox_setup_s=0.0,
-            )
-        if head_proc.returncode != 0:
-            err = (head_proc.stderr or head_proc.stdout or "").strip()
-            return SandboxReceipt(
-                backend="local",
-                sandbox_name=None,
-                exit_code=head_proc.returncode or 1,
-                stdout="",
-                stderr=err or "Failed to resolve checked-out HEAD for local worktree staging.",
-                duration_s=0.0,
-                custody_verified=True,
-                teardown_status="failed",
-                sandbox_setup_s=0.0,
-            )
-        checked_out_sha = (head_proc.stdout or "").strip()
+        def failed(message,code=1,duration=0.,cancel=False):
+            return SandboxReceipt('local',None,code,'',message,duration,cancel,True,
+                                  'cancelled' if cancel else 'failed',sandbox_setup_s=duration)
 
-        try:
-            target_proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repo_path),
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    f"{clean_sha}^{{commit}}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return SandboxReceipt(
-                backend="local",
-                sandbox_name=None,
-                exit_code=1,
-                stdout="",
-                stderr=f"Failed to resolve target ref {clean_sha!r}: {exc}",
-                duration_s=0.0,
-                custody_verified=True,
-                teardown_status="failed",
-                sandbox_setup_s=0.0,
-            )
-        if target_proc.returncode != 0:
-            err = (target_proc.stderr or target_proc.stdout or "").strip()
-            return SandboxReceipt(
-                backend="local",
-                sandbox_name=None,
-                exit_code=target_proc.returncode or 1,
-                stdout="",
-                stderr=err or f"Failed to resolve target commit {clean_sha!r} for local worktree staging.",
-                duration_s=0.0,
-                custody_verified=True,
-                teardown_status="failed",
-                sandbox_setup_s=0.0,
-            )
-        resolved_target_sha = (target_proc.stdout or "").strip() or clean_sha
-        if checked_out_sha == resolved_target_sha:
-            return None
-
-        if _is_cancelled(cancel_token):
-            return SandboxReceipt(
-                backend="local",
-                sandbox_name=None,
-                exit_code=130,
-                stdout="",
-                stderr="Review run cancelled during local worktree setup.",
-                duration_s=0.0,
-                cancelled=True,
-                custody_verified=True,
-                teardown_status="cancelled",
-                sandbox_setup_s=0.0,
-            )
-
-        started = time.monotonic()
-        temp_parent = Path(tempfile.mkdtemp(prefix="anvil-review-local-"))
-        wt_dir = temp_parent / "workspace"
-        try:
-            wt_proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repo_path),
-                    "worktree",
-                    "add",
-                    "--detach",
-                    "--quiet",
-                    str(wt_dir),
-                    resolved_target_sha,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            setup_s = round(time.monotonic() - started, 3)
-            shutil.rmtree(temp_parent, ignore_errors=True)
-            return SandboxReceipt(
-                backend="local",
-                sandbox_name=None,
-                exit_code=1,
-                stdout="",
-                stderr=str(exc) or "Failed to stage detached local git worktree.",
-                duration_s=setup_s,
-                custody_verified=True,
-                teardown_status="failed",
-                sandbox_setup_s=setup_s,
-            )
-
-        setup_s = round(time.monotonic() - started, 3)
-        if wt_proc.returncode != 0 or not wt_dir.is_dir():
-            shutil.rmtree(temp_parent, ignore_errors=True)
-            err = (wt_proc.stderr or wt_proc.stdout or "").strip()
-            return SandboxReceipt(
-                backend="local",
-                sandbox_name=None,
-                exit_code=wt_proc.returncode or 1,
-                stdout="",
-                stderr=err or "Failed to stage detached local git worktree.",
-                duration_s=setup_s,
-                custody_verified=True,
-                teardown_status="failed",
-                sandbox_setup_s=setup_s,
-            )
-
-        with self._worktree_lock:
-            self._source_repo = repo_path
-            self._staged_worktree = wt_dir
-            self._staged_temp_parent = temp_parent
-            self._staged_head_sha = resolved_target_sha
-            self._setup_s = setup_s
-        return None
+        commits = []
+        for args,label,detail in [
+                (['HEAD'],'checked-out HEAD','checked-out HEAD in git repo'),
+                (['--end-of-options',ref+'^{commit}'],f'target commit {ref!r}',f'target ref {ref!r}')]:
+            try:
+                proc = _git(source,'rev-parse','--verify',*args)
+            except _ERRORS as error:
+                return failed(f'Failed to resolve {detail}: {error}')
+            if proc.returncode:
+                return failed((proc.stderr or proc.stdout or '').strip() or
+                              f'Failed to resolve {label} for local worktree staging.',proc.returncode)
+            commits.append((proc.stdout or '').strip())
+        target = commits[1] or ref
+        if commits[0] == target:
+            return
+        if _cancelled(cancel_token):
+            return failed('Review run cancelled during local worktree setup.',130,cancel=True)
+        with self._staging:
+            if already_staged(target):
+                return
+            start = time.monotonic()
+            work = Path(tempfile.mkdtemp(prefix='anvil-review-local-'))/'workspace'
+            try:
+                proc = _git(source,'worktree','add','--detach','--quiet',str(work),target,timeout=60)
+                if not proc.returncode and work.is_dir():
+                    with self._mutex:
+                        self._tree = source,target,work,_elapsed(start)
+                    return
+                message,code = (proc.stderr or proc.stdout or '').strip(),proc.returncode or 1
+            except _ERRORS as error:
+                message,code = str(error),1
+            elapsed = _elapsed(start)
+            shutil.rmtree(work.parent,ignore_errors=True)
+            return failed(message or 'Failed to stage detached local git worktree.',code,elapsed)
 
     def cleanup(self) -> SandboxReceipt | None:
-        """Remove any temporary detached worktree created by :meth:`prepare`."""
-        with self._worktree_lock:
-            wt_dir = self._staged_worktree
-            temp_parent = self._staged_temp_parent
-            source_repo = self._source_repo
-            setup_s = self._setup_s
-            self._staged_worktree = None
-            self._staged_temp_parent = None
-            self._source_repo = None
-            self._staged_head_sha = None
-            self._setup_s = None
+        with self._staging, self._mutex:
+            if not self._tree:
+                return
+            source,_,work,setup = self._tree
+            self._tree = None
+        start = time.monotonic()
+        try:
+            proc = _git(source,'worktree','remove','--force',str(work),timeout=30)
+            message = proc.stderr.strip() if proc.returncode else ''
+        except _ERRORS as error:
+            message = str(error)
+        shutil.rmtree(work.parent,ignore_errors=True)
+        with suppress(*_ERRORS):
+            _git(source,'worktree','prune')
+        gone = not (work.exists() or work.parent.exists())
+        seconds = _elapsed(start)
+        return SandboxReceipt('local',None,int(not gone),'',message,seconds,False,gone,
+                              'completed' if gone else 'failed',None,setup,seconds)
 
-        if wt_dir is None and temp_parent is None:
-            return None
+    def build_env(self, extra_env: Mapping[str,str] | None=None) -> dict[str,str]:
+        return {key:os.environ[key] for key in self._allowed if key in os.environ} | {
+            str(key):str(value) for key,value in (extra_env or {}).items()}
 
-        started = time.monotonic()
-        errors: list[str] = []
-        if source_repo is not None and wt_dir is not None:
-            try:
-                rm_proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(source_repo),
-                        "worktree",
-                        "remove",
-                        "--force",
-                        str(wt_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if rm_proc.returncode != 0 and rm_proc.stderr.strip():
-                    errors.append(rm_proc.stderr.strip())
-            except (OSError, subprocess.SubprocessError) as exc:
-                errors.append(str(exc))
-
-        if temp_parent is not None and temp_parent.exists():
-            shutil.rmtree(temp_parent, ignore_errors=True)
-        if source_repo is not None:
-            try:
-                subprocess.run(
-                    ["git", "-C", str(source_repo), "worktree", "prune"],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-
-        teardown_s = round(time.monotonic() - started, 3)
-        wt_gone = wt_dir is None or not wt_dir.exists()
-        parent_gone = temp_parent is None or not temp_parent.exists()
-        custody_verified = wt_gone and parent_gone
-        return SandboxReceipt(
-            backend="local",
-            sandbox_name=None,
-            exit_code=0 if custody_verified else 1,
-            stdout="",
-            stderr="; ".join(errors),
-            duration_s=teardown_s,
-            custody_verified=custody_verified,
-            teardown_status="completed" if custody_verified else "failed",
-            sandbox_setup_s=setup_s,
-            sandbox_teardown_s=teardown_s,
-        )
-
-    def build_env(self, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
-        """Build an allowlisted subprocess environment merged with explicit overrides."""
-        sanitized = {k: v for k, v in os.environ.items() if k in self._allowlist}
-        if extra_env:
-            for k, v in extra_env.items():
-                sanitized[str(k)] = str(v)
-        return sanitized
-
-    def execute(
-        self,
-        cmd: Sequence[str],
-        *,
-        cwd: str | Path,
-        stdin_text: str | None = None,
-        env: Mapping[str, str] | None = None,
-        timeout_s: int = 300,
-        head_sha: str | None = None,
-        cancel_token: Any = None,
-    ) -> SandboxReceipt:
-        """Run ``cmd`` locally in an isolated process group with allowlisted env."""
-        del head_sha  # Target ref alignment is handled by optional prepare() worktree staging.
+    def execute(self, cmd: Sequence[str], *, cwd: str | Path, stdin_text: str | None=None,
+                env: Mapping[str,str] | None=None, timeout_s: int=300, head_sha: str | None=None,
+                cancel_token: Any=None) -> SandboxReceipt:
         if not cmd:
-            raise SandboxError("Command cannot be empty.")
-
-        started = time.monotonic()
-        cwd_path = Path(cwd).resolve()
-        with self._worktree_lock:
-            if (
-                self._staged_worktree is not None
-                and self._source_repo is not None
-                and cwd_path == self._source_repo
-            ):
-                cwd_path = self._staged_worktree
-        outcome = self._tracker.run(
-            cmd,
-            cwd=cwd_path,
-            env=self.build_env(env),
-            stdin_text=stdin_text,
-            timeout_s=timeout_s,
-            cancel_token=cancel_token,
-        )
-        if outcome.cancelled:
-            teardown_status = "cancelled"
-        elif outcome.timed_out:
-            teardown_status = "timed_out"
-        else:
-            teardown_status = "completed"
-
-        return SandboxReceipt(
-            backend="local",
-            sandbox_name=None,
-            exit_code=outcome.exit_code,
-            stdout=outcome.stdout,
-            stderr=outcome.stderr,
-            duration_s=round(time.monotonic() - started, 3),
-            cancelled=outcome.cancelled,
-            custody_verified=outcome.terminated_cleanly,
-            teardown_status=teardown_status,
-            staged_archive_sha256=None,
-        )
+            raise SandboxError('Command cannot be empty.')
+        start = time.monotonic()
+        directory = Path(cwd).resolve()
+        with self._mutex:
+            if self._tree and directory == self._tree[0]:
+                directory = self._tree[2]
+        outcome = self._tracker.run(cmd,cwd=directory,env=self.build_env(env),timeout_s=timeout_s,
+                                    stdin_text=stdin_text,cancel_token=cancel_token)
+        state = 'cancelled' if outcome.cancelled else 'timed_out' if outcome.timed_out else 'completed'
+        return SandboxReceipt('local',None,outcome.exit_code,outcome.stdout,outcome.stderr,_elapsed(start),
+                              outcome.cancelled,outcome.terminated_cleanly,state)
 
     def cancel(self) -> None:
-        """Terminate all active local execution process groups."""
         self._tracker.cancel_all()
 
 
-def _validate_disposable_sandbox_name(name: str, protected: tuple[str, ...]) -> None:
-    if not _SAFE_SANDBOX_NAME_RE.fullmatch(name):
-        raise SandboxError(
-            f"Invalid disposable sandbox name {name!r}; must match {_SAFE_SANDBOX_NAME_RE.pattern}."
-        )
-    protected_exact = {item.strip().lower() for item in protected if item.strip()}
-    if name in protected_exact:
-        raise SandboxError(f"Refusing to target protected sandbox name {name!r}.")
-    tokens = {tok for tok in re.split(r"[-_.]+", name) if tok}
-    overlap = tokens & (protected_exact | _PROTECTED_KEYWORDS)
-    if overlap:
-        raise SandboxError(
-            f"Refusing sandbox name {name!r} matching protected token(s): {sorted(overlap)}."
-        )
+def _environment(env):
+    flags = []
+    for name,value in (env or {}).items():
+        name,value = str(name),str(value)
+        if not name or re.search(r'^-|[=\r\n\0]',name):
+            raise SandboxError(f'Invalid sandbox environment variable key {name!r}.')
+        if re.search(r'[\r\n\0]',value):
+            raise SandboxError(f'Sandbox environment variable {name!r} cannot contain newlines or NUL bytes.')
+        if re.search(r'^AUTHORIZATION$|API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL',name.upper()):
+            raise SandboxError(f'Refusing secret-like environment variable {name!r}; configure credentials via SandboxConfig.providers.')
+        flags += ['--env',name+'='+value]
+    return flags
 
 
-def _validate_sandbox_env(env: Mapping[str, str] | None) -> list[tuple[str, str]]:
-    if not env:
-        return []
-    pairs: list[tuple[str, str]] = []
-    for raw_k, raw_v in env.items():
-        key = str(raw_k)
-        val = str(raw_v)
-        if not key or key.startswith("-") or any(ch in key for ch in ("=", "\n", "\r", "\x00")):
-            raise SandboxError(f"Invalid sandbox environment variable key {key!r}.")
-        if any(ch in val for ch in ("\n", "\r", "\x00")):
-            raise SandboxError(
-                f"Sandbox environment variable {key!r} cannot contain newlines or NUL bytes."
-            )
-        upper_key = key.upper()
-        if upper_key == "AUTHORIZATION" or any(sub in upper_key for sub in _SECRET_KEY_SUBSTRINGS):
-            raise SandboxError(
-                f"Refusing secret-like environment variable {key!r}; configure credentials via SandboxConfig.providers."
-            )
-        pairs.append((key, val))
-    return pairs
-
-
-def _normalize_runner_result(raw: Any) -> _ProcessOutcome:
-    if isinstance(raw, _ProcessOutcome):
-        return raw
-    if isinstance(raw, tuple) and len(raw) == 3:
-        code, out, err = raw
-        return _ProcessOutcome(
-            exit_code=int(code),
-            stdout=_decode_stream(out),
-            stderr=_decode_stream(err),
-        )
-    if hasattr(raw, "returncode"):
-        return _ProcessOutcome(
-            exit_code=int(raw.returncode),
-            stdout=_decode_stream(getattr(raw, "stdout", "")),
-            stderr=_decode_stream(getattr(raw, "stderr", "")),
-        )
-    raise SandboxError(
-        f"Unsupported runner return value {type(raw).__name__}; expected (exit_code, stdout, stderr) or CompletedProcess."
-    )
-
-
-def _parse_sandbox_state(stdout: str) -> str | None:
-    text = stdout.strip()
-    if not text:
-        return None
+def _json(text):
     try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
-        match = _KV_STATUS_RE.search(text)
-        return match.group(1).lower() if match else None
-
-    if isinstance(payload, dict):
-        sandbox_obj = payload.get("sandbox")
-        sandbox_status = (
-            sandbox_obj.get("status") if isinstance(sandbox_obj, dict) else None
-        )
-        for container in (payload, sandbox_obj, payload.get("status"), sandbox_status):
-            if isinstance(container, dict):
-                for key in ("status", "state", "phase"):
-                    val = container.get(key)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip().lower()
-    return None
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed,dict) else {}
+    except ValueError:
+        return None
 
 
-@dataclass(slots=True)
-class _SharedRoundSession:
-    """Mutable per-round shared OpenShell sandbox state."""
+def _state(text):
+    obj = _json(text)
+    if obj is None:
+        match = re.search(r'^(?:status|state|phase)\s*[:=]\s*([a-z_]+)\b',text.strip(),re.M|re.I)
+        return match[1].lower() if match else None
+    nested = obj.get('sandbox')
+    for part in (obj,nested,obj.get('status'),nested.get('status') if isinstance(nested,dict) else None):
+        if isinstance(part,dict):
+            for key in ('status','state','phase'):
+                state = part.get(key)
+                if isinstance(state,str) and state.strip():
+                    return state.strip().lower()
 
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    init_lock: threading.Lock = field(default_factory=threading.Lock)
-    teardown_lock: threading.Lock = field(default_factory=threading.Lock)
-    closed: bool = False
-    cancelled: bool = False
-    preflight_done: bool = False
-    initialized: bool = False
-    init_failed: bool = False
-    init_error: str | None = None
-    should_teardown: bool = False
-    teardown_done: bool = False
-    cwd_path: Path | None = None
-    resolved_ref: str | None = None
-    sandbox_name: str | None = None
-    archive_sha256: str | None = None
-    setup_s: float | None = None
-    setup_s_claimed: bool = False
-    teardown_s: float | None = None
-    custody_verified: bool = False
-    teardown_status: str = "not_applicable"
-    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+def _ref(head):
+    if head == 'WORKTREE':
+        raise SandboxError("OpenShellExecutor cannot stage uncommitted 'WORKTREE'; provide a committed SHA or 'HEAD'.")
+    value = 'HEAD' if head is None else head.strip()
+    if not value or value.startswith('-'):
+        raise SandboxError(f'Invalid git ref {head!r} for workspace staging.')
+    return value
+
+
+@dataclass
+class _Round:
+    lock: Any = field(default_factory=threading.RLock)
+    aborted: threading.Event = field(default_factory=threading.Event)
+    name: str | None = None
+    digest: str | None = None
+    ref: str | None = None
+    directory: Path | None = None
+    setup: float | None = None
+    charged: bool = False
+    failure: str | None = None
+    final: SandboxReceipt | None = None
+    checked: bool = False
+
+    def receipt(self,status,seconds,exit=None,verified=False,teardown=None):
+        outcome = exit or _ProcessOutcome(0,'','')
+        return SandboxReceipt('openshell',self.name,outcome.exit_code,outcome.stdout,outcome.stderr,seconds,
+                              outcome.cancelled,verified,status,self.digest,self.setup,teardown)
+
+    def cancelled(self,when):
+        self.aborted.set()
+        return self.receipt('pending_teardown' if self.name else 'cancelled_before_create',0.,
+                            _ProcessOutcome.interrupted(when),not self.name)
 
 
 class OpenShellExecutor(SandboxExecutor):
-    """Disposable NVIDIA OpenShell sandbox backend with clean git-archive staging."""
-
-    def __init__(
-        self,
-        config: SandboxConfig | None = None,
-        *,
-        sandbox_name: str | None = None,
-        runner: RunnerCallable | None = None,
-        which: Callable[[str], str | None] | None = None,
-        control_timeout_s: int = 60,
-        grace_period_s: float = 1.0,
-        teardown_max_polls: int = 11,
-        teardown_poll_interval_s: float = 0.25,
-    ) -> None:
-        self.config = config or SandboxConfig(backend="openshell")
-        if self.config.backend != "openshell":
-            raise SandboxError(
-                f"OpenShellExecutor requires backend='openshell', got {self.config.backend!r}."
-            )
+    def __init__(self, config: SandboxConfig | None=None, *, sandbox_name: str | None=None,
+                 runner: RunnerCallable | None=None, which: Callable[[str],str | None] | None=None,
+                 control_timeout_s: int=60, grace_period_s: float=1.0, teardown_max_polls: int=11,
+                 teardown_poll_interval_s: float=.25) -> None:
+        self._configure('openshell',config,grace_period_s)
         if teardown_max_polls < 1:
-            raise SandboxError("teardown_max_polls must be >= 1.")
-        if teardown_poll_interval_s < 0.0:
-            raise SandboxError("teardown_poll_interval_s must be >= 0.0.")
-        self._explicit_sandbox_name = sandbox_name
+            raise SandboxError('teardown_max_polls must be >= 1.')
+        if teardown_poll_interval_s < 0:
+            raise SandboxError('teardown_poll_interval_s must be >= 0.0.')
+        self._name = sandbox_name
         if sandbox_name is not None:
-            _validate_disposable_sandbox_name(sandbox_name, self.config.protected_sandboxes)
-        self._runner = runner
-        self._which = which or shutil.which
-        self._control_timeout_s = control_timeout_s
-        self._teardown_max_polls = teardown_max_polls
-        self._teardown_poll_interval_s = teardown_poll_interval_s
-        self._tracker = _ProcessGroupTracker(grace_period_s=grace_period_s)
+            self._check_name(sandbox_name)
+        self._runner,self._which = runner,which or shutil.which
+        self._polls,self._pause,self._control_timeout_s = teardown_max_polls,teardown_poll_interval_s,control_timeout_s
+        self._session = self._last_session = None
         self._teardown_tracker = _ProcessGroupTracker(grace_period_s=grace_period_s)
-        self._lock = threading.Lock()
-        self._active_cancel_events: set[threading.Event] = set()
-        self._session: _SharedRoundSession | None = None
-        self._last_session: _SharedRoundSession | None = None
+        self._cancel = threading.Event()
 
-    def _gateway_flags(self) -> list[str]:
-        return ["--gateway", self.config.gateway] if self.config.gateway else []
+    def _check_name(self,name):
+        pattern = r'^[a-z0-9][a-z0-9._-]{1,18}\Z'
+        if not re.fullmatch(pattern,name):
+            raise SandboxError(f'Invalid disposable sandbox name {name!r}; must match {pattern}.')
+        protected = {item.lower().strip() for item in self.config.protected_sandboxes}
+        if name in protected:
+            raise SandboxError(f'Refusing to target protected sandbox name {name!r}.')
+        protected.update(DEFAULT_PROTECTED_SANDBOXES,('live','primary'))
+        matches = protected.intersection(re.split(r'[-_.]+',name))
+        if matches:
+            raise SandboxError(f'Refusing sandbox name {name!r} matching protected token(s): {sorted(matches)}.')
 
-    def _allocate_sandbox_name(self) -> str:
-        name = (
-            self._explicit_sandbox_name
-            if self._explicit_sandbox_name is not None
-            else f"anvil-rev-{uuid.uuid4().hex[:8]}"
-        )
-        _validate_disposable_sandbox_name(name, self.config.protected_sandboxes)
-        return name
+    def _allocate_sandbox_name(self):
+        candidate = self._name or 'anvil-rev-'+uuid.uuid4().hex[:8]
+        self._check_name(candidate)
+        return candidate
 
-    def _preflight(self) -> str:
-        resolved = self._which(self.config.openshell_binary)
-        if not resolved:
-            raise SandboxError(
-                f"OpenShell binary {self.config.openshell_binary!r} not found on PATH; "
-                "failing closed without local fallback."
-            )
-        if self.config.policy_path is not None and not Path(self.config.policy_path).is_file():
-            raise SandboxError(
-                f"Configured OpenShell policy file does not exist: {self.config.policy_path!r}."
-            )
-        status_cmd = [
-            self.config.openshell_binary,
-            "status",
-            "-o",
-            "json",
-            *self._gateway_flags(),
-        ]
-        status_res = self._invoke(
-            status_cmd,
-            cwd=None,
-            stdin_text=None,
-            timeout_s=self._control_timeout_s,
-            tracker=self._teardown_tracker,
-        )
-        if status_res.exit_code != 0:
-            detail = _format_failure_detail(
-                status_res.exit_code, status_res.stdout, status_res.stderr
-            )
-            raise SandboxError(
-                f"OpenShell gateway check failed; failing closed without local fallback: {detail}"
-            )
-        raw_status = status_res.stdout.strip()
-        if raw_status:
-            try:
-                payload = json.loads(raw_status)
-            except json.JSONDecodeError:
-                payload = None
-            if isinstance(payload, dict) and "status" in payload:
-                gateway_status = str(payload["status"]).strip().lower()
-                if gateway_status != "connected":
-                    raise SandboxError(
-                        f"OpenShell gateway is not connected (status={gateway_status!r}); "
-                        "failing closed without local fallback."
-                    )
-        return resolved
-
-    def _run_git(self, repo_cwd: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        try:
-            return subprocess.run(
-                ["git", "-C", str(repo_cwd), *args],
-                capture_output=True,
-                text=True,
-            )
-        except FileNotFoundError as exc:
-            raise SandboxError(f"git binary not found for workspace staging: {exc}") from exc
-
-    def _stage_workspace(
-        self,
-        repo_cwd: Path,
-        head_sha: str | None,
-        staging_root: Path,
-    ) -> tuple[Path, str]:
-        if head_sha == "WORKTREE":
-            raise SandboxError(
-                "OpenShellExecutor cannot stage uncommitted 'WORKTREE'; provide a committed SHA or 'HEAD'."
-            )
-        ref = "HEAD" if head_sha is None else head_sha.strip()
-        if not ref or ref.startswith("-"):
-            raise SandboxError(f"Invalid git ref {head_sha!r} for workspace staging.")
-
-        rev_proc = self._run_git(
-            repo_cwd,
-            ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{tree}}"],
-        )
-        if rev_proc.returncode != 0:
-            detail = _format_failure_detail(rev_proc.returncode, rev_proc.stdout, rev_proc.stderr)
-            raise SandboxError(f"Failed to resolve clean git archive tree for {ref!r}: {detail}")
-        tree_sha = rev_proc.stdout.strip()
-
-        tar_path = staging_root / "workspace.tar"
-        staged_dir = staging_root / "staged" / PurePosixPath(self.config.workspace_dir).name
-        staged_dir.mkdir(parents=True, exist_ok=True)
-
-        arch_proc = self._run_git(
-            repo_cwd,
-            ["archive", "--format=tar", "--output", str(tar_path), tree_sha],
-        )
-        if arch_proc.returncode != 0 or not tar_path.is_file():
-            detail = _format_failure_detail(arch_proc.returncode, arch_proc.stdout, arch_proc.stderr)
-            raise SandboxError(f"Failed to stage clean git archive for {ref!r}: {detail}")
-
-        digest = hashlib.sha256()
-        with tar_path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(65536), b""):
-                digest.update(chunk)
-        archive_sha256 = digest.hexdigest()
-
-        if tree_sha != _EMPTY_GIT_TREE_SHA:
-            try:
-                with tarfile.open(tar_path, "r:") as tf:
-                    tf.extractall(staged_dir, filter="data")
-            except (tarfile.TarError, OSError) as exc:
-                raise SandboxError(f"Failed to extract staged git archive: {exc}") from exc
-
-        if (staged_dir / ".git").exists():
-            raise SandboxError("Staged workspace unexpectedly contains '.git'; refusing upload.")
-        return staged_dir, archive_sha256
-
-    def _sandbox_op_command(
-        self,
-        op: str,
-        sandbox_name: str,
-        *,
-        extra_flags: Sequence[str] = (),
-    ) -> list[str]:
-        return [
-            self.config.openshell_binary,
-            "sandbox",
-            op,
-            *extra_flags,
-            *self._gateway_flags(),
-            sandbox_name,
-        ]
+    def _command(self,operation,*options):
+        gateway = self.config.gateway
+        return [self.config.openshell_binary,'sandbox',operation,*options]+(['--gateway',gateway] if gateway else [])
 
     def build_create_command(self, sandbox_name: str) -> list[str]:
-        """Build the ``openshell sandbox create`` argv for a disposable sandbox."""
-        cmd = [
-            self.config.openshell_binary,
-            "sandbox",
-            "create",
-            "--name",
-            sandbox_name,
-            "--detach",
-            "--no-tty",
-            "--no-auto-providers",
-        ]
-        if self.config.template:
-            cmd.extend(["--template", self.config.template])
-        if self.config.from_image:
-            cmd.extend(["--from", self.config.from_image])
-        if self.config.policy_path:
-            cmd.extend(["--policy", self.config.policy_path])
-        for provider in self.config.providers:
-            cmd.extend(["--provider", provider])
-        if self.config.cpu:
-            cmd.extend(["--cpu", self.config.cpu])
-        if self.config.memory:
-            cmd.extend(["--memory", self.config.memory])
-        cmd.extend(self._gateway_flags())
-        return cmd
+        config = self.config
+        args = ['--name',sandbox_name,'--detach','--no-tty','--no-auto-providers']
+        for flag,value in [('template',config.template),('from',config.from_image),('policy',config.policy_path),
+                           *(('provider',name) for name in config.providers),('cpu',config.cpu),('memory',config.memory)]:
+            if value:
+                args += ['--'+flag,value]
+        return self._command('create',*args)
 
     def build_upload_command(self, sandbox_name: str, staged_dir: Path) -> list[str]:
-        """Build the ``openshell sandbox upload`` argv for the staged directory."""
-        upload_dest = str(PurePosixPath(self.config.workspace_dir).parent)
-        return [
-            self.config.openshell_binary,
-            "sandbox",
-            "upload",
-            "--no-git-ignore",
-            *self._gateway_flags(),
-            sandbox_name,
-            str(staged_dir),
-            upload_dest,
-        ]
+        return self._command('upload','--no-git-ignore')+[sandbox_name,str(staged_dir),str(PurePosixPath(self.config.workspace_dir).parent)]
 
-    def build_exec_command(
-        self,
-        sandbox_name: str,
-        cmd: Sequence[str],
-        *,
-        timeout_s: int,
-        env: Mapping[str, str] | None = None,
-    ) -> list[str]:
-        """Build the ``openshell sandbox exec`` argv preserving inner command flags."""
-        argv = [
-            self.config.openshell_binary,
-            "sandbox",
-            "exec",
-            "-n",
-            sandbox_name,
-            "--no-tty",
-            "--no-login-shell",
-            "--workdir",
-            self.config.workspace_dir,
-            "--timeout",
-            str(max(0, int(timeout_s))),
-        ]
-        for key, val in _validate_sandbox_env(env):
-            argv.extend(["--env", f"{key}={val}"])
-        argv.extend(self._gateway_flags())
-        argv.append("--")
-        argv.extend(cmd)
-        return argv
+    def build_exec_command(self, sandbox_name: str, cmd: Sequence[str], *, timeout_s: int,
+                           env: Mapping[str,str] | None=None) -> list[str]:
+        return self._command('exec','-n',sandbox_name,'--no-tty','--no-login-shell','--workdir',self.config.workspace_dir,
+                             '--timeout',str(max(int(timeout_s),0)),*_environment(env))+['--',*cmd]
 
     def build_stop_command(self, sandbox_name: str) -> list[str]:
-        """Build the ``openshell sandbox stop`` argv."""
-        return self._sandbox_op_command("stop", sandbox_name)
+        return self._command('stop')+[sandbox_name]
 
     def build_delete_command(self, sandbox_name: str) -> list[str]:
-        """Build the ``openshell sandbox delete`` argv."""
-        return self._sandbox_op_command("delete", sandbox_name)
+        return self._command('delete')+[sandbox_name]
 
     def build_get_command(self, sandbox_name: str) -> list[str]:
-        """Build the ``openshell sandbox get`` argv for custody verification."""
-        return self._sandbox_op_command("get", sandbox_name, extra_flags=("-o", "json"))
+        return self._command('get','-o','json')+[sandbox_name]
 
-    def _invoke(
-        self,
-        cmd: Sequence[str],
-        *,
-        cwd: Path | None,
-        stdin_text: str | None,
-        timeout_s: float,
-        cancel_token: Any = None,
-        cancel_event: threading.Event | None = None,
-        tracker: _ProcessGroupTracker | None = None,
-    ) -> _ProcessOutcome:
-        if self._runner is not None:
-            if (cancel_event is not None and cancel_event.is_set()) or _is_cancelled(cancel_token):
-                return _ProcessOutcome(
-                    exit_code=130,
-                    stdout="",
-                    stderr="Execution cancelled before start.",
-                    cancelled=True,
-                )
-            try:
-                raw = self._runner(
-                    list(cmd),
-                    cwd=cwd,
-                    stdin_text=stdin_text,
-                    timeout_s=timeout_s,
-                )
-                outcome = _normalize_runner_result(raw)
-                if (cancel_event is not None and cancel_event.is_set()) or _is_cancelled(cancel_token):
-                    outcome.cancelled = True
-                    if outcome.exit_code == 0:
-                        outcome.exit_code = 130
-                return outcome
-            except subprocess.TimeoutExpired as exc:
-                return _ProcessOutcome(
-                    exit_code=124,
-                    stdout=_decode_stream(exc.stdout),
-                    stderr=_format_timeout_stderr(_decode_stream(exc.stderr), timeout_s),
-                    timed_out=True,
-                )
+    def _control(self,command):
+        return self._invoke(command,cwd=None,stdin_text=None,timeout_s=self._control_timeout_s,
+                            tracker=self._teardown_tracker)
 
-        active_tracker = tracker or self._tracker
-        return active_tracker.run(
-            cmd,
-            cwd=cwd,
-            env=None,
-            stdin_text=stdin_text,
-            timeout_s=timeout_s,
-            cancel_token=cancel_token,
-            external_cancel_event=cancel_event,
-        )
+    def _invoke(self,cmd,*,cwd,stdin_text,timeout_s,cancel_token=None,cancel_event=None,tracker=None):
+        if self._runner is None:
+            return (tracker or self._tracker).run(cmd,cwd=cwd,stdin_text=stdin_text,env=None,
+                timeout_s=timeout_s,cancel_token=cancel_token,external_cancel_event=cancel_event)
 
-    def _teardown_and_verify_custody(self, sandbox_name: str) -> tuple[bool, str]:
-        self._invoke(
-            self.build_stop_command(sandbox_name),
-            cwd=None,
-            stdin_text=None,
-            timeout_s=self._control_timeout_s,
-            tracker=self._teardown_tracker,
-        )
-        self._invoke(
-            self.build_delete_command(sandbox_name),
-            cwd=None,
-            stdin_text=None,
-            timeout_s=self._control_timeout_s,
-            tracker=self._teardown_tracker,
-        )
-        transient_states = {"terminating", "deleting", "stopping"}
-        for attempt in range(self._teardown_max_polls):
-            get_res = self._invoke(
-                self.build_get_command(sandbox_name),
-                cwd=None,
-                stdin_text=None,
-                timeout_s=self._control_timeout_s,
-                tracker=self._teardown_tracker,
-            )
-            if get_res.exit_code != 0:
-                if get_res.cancelled or get_res.timed_out:
-                    return False, "teardown_failed"
-                combined = f"{get_res.stderr}\n{get_res.stdout}".lower()
-                if any(hint in combined for hint in _NOT_FOUND_HINTS):
-                    return True, "deleted"
-                return False, "teardown_failed"
+        def stop():
+            return _cancelled(cancel_event) or _cancelled(cancel_token)
 
-            state = _parse_sandbox_state(get_res.stdout)
-            if state in _STOPPED_STATES:
-                return True, ("deleted" if state in {"deleted", "not_found"} else "stopped")
-            if state in transient_states and attempt + 1 < self._teardown_max_polls:
-                if self._teardown_poll_interval_s > 0:
-                    time.sleep(self._teardown_poll_interval_s)
-                continue
-            return False, "teardown_failed"
+        if stop():
+            return _ProcessOutcome.interrupted()
+        try:
+            value = self._runner(list(cmd),cwd=cwd,stdin_text=stdin_text,timeout_s=timeout_s)
+        except subprocess.TimeoutExpired as error:
+            return _ProcessOutcome.expired(error,timeout_s)
+        if isinstance(value,tuple) and len(value)==3:
+            status,output,errors = value
+            value = _ProcessOutcome(int(status),_text(output),_text(errors))
+        elif not isinstance(value,_ProcessOutcome) and hasattr(value,'returncode'):
+            value = _ProcessOutcome(int(value.returncode),_text(getattr(value,'stdout',None)),
+                                    _text(getattr(value,'stderr',None)))
+        if not isinstance(value,_ProcessOutcome):
+            raise SandboxError(f'Unsupported runner return value {type(value).__name__}; expected (exit_code, stdout, stderr) or CompletedProcess.')
+        if stop():
+            value.cancelled,value.exit_code = True,value.exit_code or 130
+        return value
 
-    @staticmethod
-    def _normalize_git_ref(head_sha: str | None) -> str:
-        if head_sha == "WORKTREE":
-            raise SandboxError(
-                "OpenShellExecutor cannot stage uncommitted 'WORKTREE'; provide a committed SHA or 'HEAD'."
-            )
-        ref = "HEAD" if head_sha is None else head_sha.strip()
-        if not ref or ref.startswith("-"):
-            raise SandboxError(f"Invalid git ref {head_sha!r} for workspace staging.")
-        return ref
+    def _preflight(self):
+        binary = self.config.openshell_binary
+        resolved = self._which(binary)
+        if not resolved:
+            raise SandboxError(f'OpenShell binary {binary!r} not found on PATH; failing closed without local fallback.')
+        policy = self.config.policy_path
+        if policy and not Path(policy).is_file():
+            raise SandboxError(f'Configured OpenShell policy file does not exist: {policy!r}.')
+        command = [binary,'status','-o','json']
+        if self.config.gateway:
+            command += ['--gateway',self.config.gateway]
+        result = self._control(command)
+        if result.exit_code:
+            raise SandboxError('OpenShell gateway check failed; failing closed without local fallback: '+result.detail())
+        data = _json(result.stdout) or {}
+        if 'status' in data:
+            state = str(data['status']).strip().lower()
+            if state != 'connected':
+                raise SandboxError(f'OpenShell gateway is not connected (status={state!r}); failing closed without local fallback.')
+        return resolved
 
-    def _create_and_upload_sandbox(
-        self,
-        sandbox_name: str,
-        *,
-        cwd_path: Path,
-        head_sha: str | None,
-        cancel_token: Any,
-        cancel_event: threading.Event,
-        on_create_started: Callable[[str], None] | None = None,
-    ) -> tuple[str, float, _ProcessOutcome | None]:
-        """Stage a clean git archive, create sandbox, and upload workspace once."""
-        setup_started = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="anvil-review-stage-") as stage_root:
-            staged_dir, archive_sha256 = self._stage_workspace(
-                cwd_path, head_sha, Path(stage_root)
-            )
-            if cancel_event.is_set() or _is_cancelled(cancel_token):
-                setup_s = round(time.monotonic() - setup_started, 3)
-                return (
-                    archive_sha256,
-                    setup_s,
-                    _ProcessOutcome(
-                        exit_code=130,
-                        stdout="",
-                        stderr="Execution cancelled before sandbox creation.",
-                        cancelled=True,
-                    ),
-                )
+    def _dispose(self,name):
+        for command in (self.build_stop_command,self.build_delete_command):
+            self._control(command(name))
+        for index in range(self._polls):
+            if index and self._pause:
+                time.sleep(self._pause)
+            result = self._control(self.build_get_command(name))
+            if result.exit_code:
+                message = (result.stderr+'\n'+result.stdout).lower()
+                if not (result.cancelled or result.timed_out) and any(
+                        hint in message for hint in ('not found','not_found','no sandbox','does not exist')):
+                    return 'deleted'
+                break
+            state = _state(result.stdout)
+            if state in ('deleted','not_found'):
+                return 'deleted'
+            if state in ('stopped','terminated','exited','completed'):
+                return 'stopped'
+            if state not in ('terminating','deleting','stopping'):
+                break
+        return 'teardown_failed'
 
-            if on_create_started is not None:
-                on_create_started(archive_sha256)
-
-            create_res = self._invoke(
-                self.build_create_command(sandbox_name),
-                cwd=None,
-                stdin_text=None,
-                timeout_s=self._control_timeout_s,
-                cancel_token=cancel_token,
-                cancel_event=cancel_event,
-            )
-            if create_res.cancelled or create_res.timed_out:
-                setup_s = round(time.monotonic() - setup_started, 3)
-                return archive_sha256, setup_s, create_res
-            if create_res.exit_code != 0:
-                setup_s = round(time.monotonic() - setup_started, 3)
-                detail = _format_failure_detail(
-                    create_res.exit_code, create_res.stdout, create_res.stderr
-                )
-                raise SandboxError(
-                    f"Failed to create disposable OpenShell sandbox {sandbox_name!r}: {detail}",
-                    sandbox_setup_s=setup_s,
-                )
-
-            upload_res = self._invoke(
-                self.build_upload_command(sandbox_name, staged_dir),
-                cwd=None,
-                stdin_text=None,
-                timeout_s=self._control_timeout_s,
-                cancel_token=cancel_token,
-                cancel_event=cancel_event,
-            )
-            setup_s = round(time.monotonic() - setup_started, 3)
-            if upload_res.cancelled or upload_res.timed_out:
-                return archive_sha256, setup_s, upload_res
-            if upload_res.exit_code != 0:
-                detail = _format_failure_detail(
-                    upload_res.exit_code, upload_res.stdout, upload_res.stderr
-                )
-                raise SandboxError(
-                    f"Failed to upload staged workspace to sandbox {sandbox_name!r}: {detail}",
-                    sandbox_setup_s=setup_s,
-                )
-            return archive_sha256, setup_s, None
-
-    def _run_exec_in_sandbox(
-        self,
-        sandbox_name: str,
-        cmd: Sequence[str],
-        *,
-        cwd_path: Path,
-        stdin_text: str | None,
-        env: Mapping[str, str] | None,
-        timeout_s: int,
-        cancel_token: Any,
-        cancel_event: threading.Event,
-    ) -> _ProcessOutcome:
-        exec_cmd = self.build_exec_command(
-            sandbox_name,
-            cmd,
-            timeout_s=timeout_s,
-            env=env,
-        )
-        client_timeout = (timeout_s + 10) if timeout_s > 0 else 0
-        return self._invoke(
-            exec_cmd,
-            cwd=cwd_path,
-            stdin_text=stdin_text,
-            timeout_s=client_timeout,
-            cancel_token=cancel_token,
-            cancel_event=cancel_event,
-        )
-
-    def _teardown_session(self, session: _SharedRoundSession) -> SandboxReceipt:
-        with session.teardown_lock:
-            if not session.teardown_done:
-                session.closed = True
-                with self._lock:
-                    self._active_cancel_events.discard(session.cancel_event)
-                if session.should_teardown and session.sandbox_name:
-                    teardown_started = time.monotonic()
-                    custody_verified, teardown_status = self._teardown_and_verify_custody(
-                        session.sandbox_name
-                    )
-                    session.teardown_s = round(time.monotonic() - teardown_started, 3)
-                    session.custody_verified = custody_verified
-                    session.teardown_status = teardown_status
+    def _close(self,session):
+        with session.lock:
+            if session.final is None:
+                cancelled = session.aborted.is_set()
+                if session.name:
+                    start = time.monotonic()
+                    status = self._dispose(session.name)
+                    seconds = _elapsed(start)
                 else:
-                    session.teardown_s = 0.0
-                    session.custody_verified = True
-                    session.teardown_status = (
-                        "cancelled_before_create" if session.cancelled else "not_applicable"
-                    )
-                session.teardown_done = True
+                    seconds = 0.
+                    status = 'cancelled_before_create' if cancelled else 'not_applicable'
+                session.final = session.receipt(status,round((session.setup or 0)+seconds,3),
+                                 _ProcessOutcome(130 if cancelled else 0,'','',cancelled),status!='teardown_failed',seconds)
+            return replace(session.final)
 
-        return SandboxReceipt(
-            backend="openshell",
-            sandbox_name=session.sandbox_name,
-            exit_code=130 if session.cancelled else 0,
-            stdout="",
-            stderr="",
-            duration_s=round((session.setup_s or 0.0) + (session.teardown_s or 0.0), 3),
-            cancelled=session.cancelled,
-            custody_verified=session.custody_verified,
-            teardown_status=session.teardown_status,
-            staged_archive_sha256=session.archive_sha256,
-            sandbox_setup_s=session.setup_s,
-            sandbox_teardown_s=session.teardown_s,
-        )
+    def _run_git(self,repo_cwd,args):
+        try:
+            return _git(repo_cwd,*args,timeout=None)
+        except FileNotFoundError as error:
+            raise SandboxError(f'git binary not found for workspace staging: {error}') from error
 
-    def _ensure_session_sandbox(
-        self,
-        session: _SharedRoundSession,
-        *,
-        cwd_path: Path,
-        head_sha: str | None,
-        cancel_token: Any,
-    ) -> SandboxReceipt | None:
-        ref = self._normalize_git_ref(head_sha)
-        with session.init_lock:
-            if session.closed:
-                raise SandboxError("OpenShell round session has already been closed.")
-            if session.cancelled or session.cancel_event.is_set() or _is_cancelled(cancel_token):
-                session.cancelled = True
-                session.cancel_event.set()
-                return SandboxReceipt(
-                    backend="openshell",
-                    sandbox_name=session.sandbox_name,
-                    exit_code=130,
-                    stdout="",
-                    stderr="Execution cancelled before sandbox creation.",
-                    duration_s=0.0,
-                    cancelled=True,
-                    custody_verified=(
-                        session.custody_verified if session.should_teardown else True
-                    ),
-                    teardown_status=(
-                        "pending_teardown"
-                        if session.should_teardown and not session.teardown_done
-                        else (
-                            session.teardown_status
-                            if session.should_teardown
-                            else "cancelled_before_create"
-                        )
-                    ),
-                    staged_archive_sha256=session.archive_sha256,
-                    sandbox_setup_s=session.setup_s,
-                )
-            if session.initialized:
-                if session.resolved_ref != ref:
-                    raise SandboxError(
-                        f"Cannot reuse shared OpenShell sandbox across differing refs "
-                        f"({session.resolved_ref!r} vs {ref!r})."
-                    )
-                if session.cwd_path != cwd_path:
-                    raise SandboxError(
-                        f"Cannot reuse shared OpenShell sandbox across differing repos "
-                        f"({session.cwd_path} vs {cwd_path})."
-                    )
-                return None
-            if session.init_failed:
-                raise SandboxError(
-                    session.init_error or "Shared OpenShell sandbox setup previously failed.",
-                    sandbox_setup_s=session.setup_s,
-                    sandbox_teardown_s=session.teardown_s,
-                )
+    def _stage_workspace(self,repo_cwd,head_sha,staging_root):
+        ref = _ref(head_sha)
+        basename = PurePosixPath(self.config.workspace_dir).name
 
-            if not session.preflight_done:
-                self._preflight()
-                session.preflight_done = True
+        def run(message,*args,output=None):
+            proc = self._run_git(repo_cwd,list(args))
+            if proc.returncode or output and not output.is_file():
+                raise SandboxError(f"Failed to {message} for {ref!r}: "+_ProcessOutcome(proc.returncode,proc.stdout,proc.stderr).detail())
+            if output is None:
+                return proc.stdout.strip()
 
-            sandbox_name = self._allocate_sandbox_name()
-            with self._lock:
-                self._active_cancel_events.add(session.cancel_event)
-
-            def _on_create_started(archive_sha256: str) -> None:
-                session.sandbox_name = sandbox_name
-                session.archive_sha256 = archive_sha256
-                session.cwd_path = cwd_path
-                session.resolved_ref = ref
-                session.should_teardown = True
-
+        tree = run('resolve clean git archive tree','rev-parse','--verify','--end-of-options',ref+'^{tree}')
+        archive,workspace = staging_root/'workspace.tar',staging_root/'staged'/basename
+        workspace.mkdir(parents=True,exist_ok=True)
+        run('stage clean git archive','archive','--format=tar','--output',str(archive),tree,output=archive)
+        checksum = hashlib.sha256()
+        with archive.open('rb') as stream:
+            while chunk := stream.read(65536):
+                checksum.update(chunk)
+        if tree != '4b825dc642cb6eb9a060e54bf8d69288fbee4904':
             try:
-                archive_sha256, setup_s, early_outcome = self._create_and_upload_sandbox(
-                    sandbox_name,
-                    cwd_path=cwd_path,
-                    head_sha=head_sha,
-                    cancel_token=cancel_token,
-                    cancel_event=session.cancel_event,
-                    on_create_started=_on_create_started,
-                )
-                session.archive_sha256 = archive_sha256
-                session.setup_s = setup_s
-            except SandboxError as exc:
-                session.init_failed = True
-                session.init_error = str(exc)
-                if session.setup_s is None:
-                    session.setup_s = exc.sandbox_setup_s
-                if session.should_teardown:
-                    teardown_receipt = self._teardown_session(session)
-                    if exc.sandbox_teardown_s is None:
-                        exc.sandbox_teardown_s = teardown_receipt.sandbox_teardown_s
+                with tarfile.open(archive,'r:') as bundle:
+                    bundle.extractall(path=workspace,filter='data')
+            except (OSError,tarfile.TarError) as error:
+                raise SandboxError(f'Failed to extract staged git archive: {error}') from error
+        if (workspace/'.git').exists():
+            raise SandboxError("Staged workspace unexpectedly contains '.git'; refusing upload.")
+        return workspace,checksum.hexdigest()
+
+    def _setup(self,session,directory,head,stop,allocated=None):
+        ref = _ref(head)
+        with session.lock:
+            if session.final:
+                raise SandboxError('OpenShell round session has already been closed.')
+            if allocated is None and stop():
+                return session.cancelled('sandbox creation')
+            if session.failure is not None:
+                raise SandboxError(session.failure or 'Shared OpenShell sandbox setup previously failed.',sandbox_setup_s=session.setup)
+            if session.name:
+                reason = 'Cannot reuse shared OpenShell sandbox across differing '
+                if ref != session.ref:
+                    raise SandboxError(reason+f'refs ({session.ref!r} vs {ref!r}).')
+                if directory != session.directory:
+                    raise SandboxError(reason+f'repos ({session.directory} vs {directory}).')
+                return
+            if not session.checked:
+                self._preflight()
+                session.checked = True
+            name = allocated or self._allocate_sandbox_name()
+            start = time.monotonic()
+            try:
+                with tempfile.TemporaryDirectory(prefix='anvil-review-stage-') as temp:
+                    workspace,session.digest = self._stage_workspace(directory,head,Path(temp))
+                    if stop():
+                        session.setup = _elapsed(start)
+                        result = session.cancelled('sandbox creation')
+                        result.duration_s = session.setup
+                        return result
+                    session.name,session.directory,session.ref = name,directory,ref
+                    for build,description in (
+                            (lambda: self.build_create_command(name),'create disposable OpenShell sandbox'),
+                            (lambda: self.build_upload_command(name,workspace),'upload staged workspace to sandbox')):
+                        result = self._invoke(build(),cwd=None,stdin_text=None,timeout_s=self._control_timeout_s,
+                                              cancel_event=session.aborted,cancel_token=stop)
+                        if result.exit_code or result.timed_out or result.cancelled:
+                            session.setup = _elapsed(start)
+                        if result.timed_out or result.cancelled:
+                            if result.cancelled:
+                                session.aborted.set()
+                            session.failure = result.stderr or 'OpenShell sandbox setup failed.'
+                            return session.receipt('pending_teardown',session.setup,result)
+                        if result.exit_code:
+                            raise SandboxError(f'Failed to {description} {name!r}: {result.detail()}',sandbox_setup_s=session.setup)
+                    session.setup = _elapsed(start)
+            except SandboxError as error:
+                session.failure = str(error)
+                session.setup = error.sandbox_setup_s
+                if session.name and allocated is None:
+                    teardown = self._close(session)
+                    if error.sandbox_teardown_s is None:
+                        error.sandbox_teardown_s = teardown.sandbox_teardown_s
                 raise
 
-            if early_outcome is not None:
-                if early_outcome.cancelled:
-                    session.cancelled = True
-                    session.cancel_event.set()
-                session.init_failed = True
-                session.init_error = early_outcome.stderr or "OpenShell sandbox setup failed."
-                return SandboxReceipt(
-                    backend="openshell",
-                    sandbox_name=session.sandbox_name,
-                    exit_code=early_outcome.exit_code,
-                    stdout=early_outcome.stdout,
-                    stderr=early_outcome.stderr,
-                    duration_s=setup_s,
-                    cancelled=early_outcome.cancelled,
-                    custody_verified=(not session.should_teardown),
-                    teardown_status=(
-                        "pending_teardown"
-                        if session.should_teardown
-                        else "cancelled_before_create"
-                    ),
-                    staged_archive_sha256=archive_sha256,
-                    sandbox_setup_s=setup_s,
-                )
-
-            session.initialized = True
-            return None
-
-    def prepare(
-        self,
-        *,
-        cwd: str | Path | None = None,
-        head_sha: str | None = None,
-        cancel_token: Any = None,
-    ) -> SandboxReceipt | None:
-        """Preflight OpenShell and open a shared per-round sandbox session."""
-        with self._lock:
-            if self._session is not None and not self._session.closed:
-                raise SandboxError(
-                    "OpenShell round session is already active; call cleanup() before prepare()."
-                )
-            session = _SharedRoundSession()
-            self._session = session
+    def prepare(self, *, cwd: str | Path | None=None, head_sha: str | None=None, cancel_token: Any=None) -> SandboxReceipt | None:
+        with self._mutex:
+            if self._session and not self._session.final:
+                raise SandboxError('OpenShell round session is already active; call cleanup() before prepare().')
+            session = self._session = _Round()
             self._last_session = None
-
-        if _is_cancelled(cancel_token):
-            session.cancelled = True
-            session.cancel_event.set()
-            return SandboxReceipt(
-                backend="openshell",
-                sandbox_name=None,
-                exit_code=130,
-                stdout="",
-                stderr="Execution cancelled before start.",
-                duration_s=0.0,
-                cancelled=True,
-                custody_verified=True,
-                teardown_status="cancelled_before_create",
-                staged_archive_sha256=None,
-            )
-
+        if _cancelled(cancel_token):
+            return session.cancelled('start')
         try:
-            self._preflight()
-            session.preflight_done = True
-            if cwd is None:
-                return None
-            cwd_path = Path(cwd).resolve()
-            fail_receipt = self._ensure_session_sandbox(
-                session,
-                cwd_path=cwd_path,
-                head_sha=head_sha,
-                cancel_token=cancel_token,
-            )
-            if fail_receipt is not None:
-                return fail_receipt
-            return SandboxReceipt(
-                backend="openshell",
-                sandbox_name=session.sandbox_name,
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_s=session.setup_s or 0.0,
-                cancelled=False,
-                custody_verified=False,
-                teardown_status="shared_active",
-                staged_archive_sha256=session.archive_sha256,
-                sandbox_setup_s=session.setup_s,
-            )
+            with session.lock:
+                self._preflight()
+                session.checked = True
+                if cwd is not None:
+                    failed = self._setup(session,Path(cwd).resolve(),head_sha,
+                                         lambda:session.aborted.is_set() or _cancelled(cancel_token))
+                    return failed or session.receipt('shared_active',session.setup)
         except BaseException:
-            if not session.should_teardown:
-                with self._lock:
-                    if self._session is session:
-                        self._session = None
-                session.closed = True
-                session.teardown_done = True
+            with self._mutex:
+                if not session.name and self._session is session:
+                    self._session = None
             raise
 
     def cleanup(self) -> SandboxReceipt | None:
-        """Tear down the active shared per-round sandbox once and verify custody."""
-        with self._lock:
+        with self._mutex:
             session = self._session or self._last_session
-        if session is None:
-            return None
-        receipt = self._teardown_session(session)
-        with self._lock:
-            self._last_session = session
-            if self._session is session:
-                self._session = None
-        return receipt
+        if session:
+            receipt = self._close(session)
+            with self._mutex:
+                if self._session is session:
+                    self._session,self._last_session = None,session
+            return receipt
 
     def teardown(self) -> SandboxReceipt | None:
-        """Alias for :meth:`cleanup`."""
         return self.cleanup()
 
-    def _execute_in_session(
-        self,
-        session: _SharedRoundSession,
-        cmd: Sequence[str],
-        *,
-        cwd_path: Path,
-        stdin_text: str | None,
-        env: Mapping[str, str] | None,
-        timeout_s: int,
-        head_sha: str | None,
-        cancel_token: Any,
-    ) -> SandboxReceipt:
-        started = time.monotonic()
-        fail_receipt = self._ensure_session_sandbox(
-            session,
-            cwd_path=cwd_path,
-            head_sha=head_sha,
-            cancel_token=cancel_token,
-        )
-        if fail_receipt is not None:
-            return fail_receipt
-
-        with session.lock:
-            if not session.setup_s_claimed:
-                session.setup_s_claimed = True
-                stage_setup_s = session.setup_s
-            else:
-                stage_setup_s = 0.0
-
-        assert session.sandbox_name is not None
-        if session.cancelled or session.cancel_event.is_set() or _is_cancelled(cancel_token):
-            session.cancelled = True
-            session.cancel_event.set()
-            return SandboxReceipt(
-                backend="openshell",
-                sandbox_name=session.sandbox_name,
-                exit_code=130,
-                stdout="",
-                stderr="Execution cancelled before stage exec.",
-                duration_s=round(time.monotonic() - started, 3),
-                cancelled=True,
-                custody_verified=(
-                    session.custody_verified if session.teardown_done else False
-                ),
-                teardown_status=(
-                    session.teardown_status if session.teardown_done else "pending_teardown"
-                ),
-                staged_archive_sha256=session.archive_sha256,
-                sandbox_setup_s=stage_setup_s,
-            )
-
-        stage_cancel_event = threading.Event()
-        with self._lock:
-            if session.closed:
-                raise SandboxError("OpenShell round session has already been closed.")
-            self._active_cancel_events.add(stage_cancel_event)
-
-        def _combined_cancel() -> bool:
-            return (
-                session.cancelled
-                or session.cancel_event.is_set()
-                or stage_cancel_event.is_set()
-                or _is_cancelled(cancel_token)
-            )
-
-        try:
-            exec_outcome = self._run_exec_in_sandbox(
-                session.sandbox_name,
-                cmd,
-                cwd_path=cwd_path,
-                stdin_text=stdin_text,
-                env=env,
-                timeout_s=timeout_s,
-                cancel_token=_combined_cancel,
-                cancel_event=stage_cancel_event,
-            )
-        finally:
-            with self._lock:
-                self._active_cancel_events.discard(stage_cancel_event)
-
-        if exec_outcome.cancelled:
-            session.cancelled = True
-        return SandboxReceipt(
-            backend="openshell",
-            sandbox_name=session.sandbox_name,
-            exit_code=exec_outcome.exit_code,
-            stdout=exec_outcome.stdout,
-            stderr=exec_outcome.stderr,
-            duration_s=round(time.monotonic() - started, 3),
-            cancelled=exec_outcome.cancelled,
-            custody_verified=False,
-            teardown_status="shared_active",
-            staged_archive_sha256=session.archive_sha256,
-            sandbox_setup_s=stage_setup_s,
-            sandbox_teardown_s=None,
-        )
-
-    def execute(
-        self,
-        cmd: Sequence[str],
-        *,
-        cwd: str | Path,
-        stdin_text: str | None = None,
-        env: Mapping[str, str] | None = None,
-        timeout_s: int = 300,
-        head_sha: str | None = None,
-        cancel_token: Any = None,
-    ) -> SandboxReceipt:
-        """Stage a clean git archive, execute ``cmd`` in a disposable sandbox, and verify teardown."""
+    def execute(self, cmd: Sequence[str], *, cwd: str | Path, stdin_text: str | None=None,
+                env: Mapping[str,str] | None=None, timeout_s: int=300, head_sha: str | None=None,
+                cancel_token: Any=None) -> SandboxReceipt:
         if not cmd:
-            raise SandboxError("Command cannot be empty.")
+            raise SandboxError('Command cannot be empty.')
+        directory = Path(cwd).resolve()
+        _environment(env)
+        with self._mutex:
+            single = self._session is None
+            session,event = self._session or _Round(),self._cancel
+        start = time.monotonic()
 
-        cwd_path = Path(cwd).resolve()
-        _validate_sandbox_env(env)
-        with self._lock:
-            session = self._session
-        if session is not None:
-            return self._execute_in_session(
-                session,
-                cmd,
-                cwd_path=cwd_path,
-                stdin_text=stdin_text,
-                env=env,
-                timeout_s=timeout_s,
-                head_sha=head_sha,
-                cancel_token=cancel_token,
-            )
+        def stop():
+            return event.is_set() or session.aborted.is_set() or _cancelled(cancel_token)
 
-        started = time.monotonic()
-        sandbox_name = self._allocate_sandbox_name()
-
-        if _is_cancelled(cancel_token):
-            return SandboxReceipt(
-                backend="openshell",
-                sandbox_name=None,
-                exit_code=130,
-                stdout="",
-                stderr="Execution cancelled before start.",
-                duration_s=round(time.monotonic() - started, 3),
-                cancelled=True,
-                custody_verified=True,
-                teardown_status="cancelled_before_create",
-                staged_archive_sha256=None,
-            )
-
-        self._preflight()
-
-        run_cancel_event = threading.Event()
-        with self._lock:
-            self._active_cancel_events.add(run_cancel_event)
-
-        should_teardown = False
-        archive_sha256: str | None = None
-        exec_outcome: _ProcessOutcome | None = None
-        custody_verified = False
-        teardown_status = "not_applicable"
-        sandbox_setup_s: float | None = None
-        sandbox_teardown_s: float | None = None
-        setup_started = time.monotonic()
-        caught_error: SandboxError | None = None
-
-        def _on_create_started(staged_sha: str) -> None:
-            nonlocal should_teardown, archive_sha256
-            archive_sha256 = staged_sha
-            should_teardown = True
-
+        allocated = None
+        if single:
+            allocated = self._allocate_sandbox_name()
+            if stop():
+                return session.cancelled('start')
+            self._preflight()
+            session.checked = True
+        before = time.monotonic()
         try:
-            archive_sha256, sandbox_setup_s, early_outcome = self._create_and_upload_sandbox(
-                sandbox_name,
-                cwd_path=cwd_path,
-                head_sha=head_sha,
-                cancel_token=cancel_token,
-                cancel_event=run_cancel_event,
-                on_create_started=_on_create_started,
-            )
-            if early_outcome is not None:
-                if not should_teardown:
-                    return SandboxReceipt(
-                        backend="openshell",
-                        sandbox_name=None,
-                        exit_code=130,
-                        stdout="",
-                        stderr=early_outcome.stderr,
-                        duration_s=round(time.monotonic() - started, 3),
-                        cancelled=True,
-                        custody_verified=True,
-                        teardown_status="cancelled_before_create",
-                        staged_archive_sha256=archive_sha256,
-                        sandbox_setup_s=sandbox_setup_s,
-                    )
-                exec_outcome = early_outcome
-            else:
-                exec_outcome = self._run_exec_in_sandbox(
-                    sandbox_name,
-                    cmd,
-                    cwd_path=cwd_path,
-                    stdin_text=stdin_text,
-                    env=env,
-                    timeout_s=timeout_s,
-                    cancel_token=cancel_token,
-                    cancel_event=run_cancel_event,
-                )
-        except SandboxError as exc:
-            caught_error = exc
-            if sandbox_setup_s is None and exc.sandbox_setup_s is not None:
-                sandbox_setup_s = exc.sandbox_setup_s
+            receipt = self._setup(session,directory,head_sha,stop,allocated)
+            if receipt is None:
+                with session.lock:
+                    setup = 0. if session.charged else session.setup
+                    session.charged = True
+                    if not single and stop():
+                        return replace(session.cancelled('stage exec'),duration_s=_elapsed(start),sandbox_setup_s=setup)
+                    if session.final:
+                        raise SandboxError('OpenShell round session has already been closed.')
+                command = self.build_exec_command(session.name,cmd,timeout_s=timeout_s,env=env)
+                outcome = self._invoke(command,cwd=directory,stdin_text=stdin_text,cancel_token=stop,
+                                       cancel_event=session.aborted,timeout_s=timeout_s+10 if timeout_s>0 else 0)
+                if outcome.cancelled:
+                    session.aborted.set()
+                receipt = session.receipt('shared_active',_elapsed(start),outcome)
+                receipt.sandbox_setup_s = setup
+        except SandboxError as error:
+            if single:
+                if error.sandbox_setup_s is None:
+                    error.sandbox_setup_s = session.setup if session.setup is not None else _elapsed(before)
+                if session.name and error.sandbox_teardown_s is None:
+                    error.sandbox_teardown_s = self._close(session).sandbox_teardown_s
             raise
         finally:
-            if sandbox_setup_s is None:
-                sandbox_setup_s = round(time.monotonic() - setup_started, 3)
-            with self._lock:
-                self._active_cancel_events.discard(run_cancel_event)
-            if should_teardown:
-                teardown_started = time.monotonic()
-                custody_verified, teardown_status = self._teardown_and_verify_custody(
-                    sandbox_name
-                )
-                sandbox_teardown_s = round(time.monotonic() - teardown_started, 3)
-            if caught_error is not None:
-                if caught_error.sandbox_setup_s is None:
-                    caught_error.sandbox_setup_s = sandbox_setup_s
-                if caught_error.sandbox_teardown_s is None:
-                    caught_error.sandbox_teardown_s = sandbox_teardown_s
-
-        assert exec_outcome is not None
-        return SandboxReceipt(
-            backend="openshell",
-            sandbox_name=sandbox_name,
-            exit_code=exec_outcome.exit_code,
-            stdout=exec_outcome.stdout,
-            stderr=exec_outcome.stderr,
-            duration_s=round(time.monotonic() - started, 3),
-            cancelled=exec_outcome.cancelled,
-            custody_verified=custody_verified,
-            teardown_status=teardown_status,
-            staged_archive_sha256=archive_sha256,
-            sandbox_setup_s=sandbox_setup_s,
-            sandbox_teardown_s=sandbox_teardown_s,
-        )
+            if single and session.name:
+                final = self._close(session)
+        if single:
+            receipt.duration_s = _elapsed(start)
+            if session.name:
+                receipt.custody_verified = final.custody_verified
+                receipt.teardown_status = final.teardown_status
+                receipt.sandbox_teardown_s = final.sandbox_teardown_s
+        return receipt
 
     def cancel(self) -> None:
-        """Cancel active OpenShell executions without killing teardown commands."""
-        with self._lock:
-            events = list(self._active_cancel_events)
-            session = self._session
-        if session is not None:
-            session.cancelled = True
-            session.cancel_event.set()
-        for ev in events:
-            ev.set()
+        with self._mutex:
+            self._cancel.set()
+            self._cancel = threading.Event()
+            if self._session:
+                self._session.aborted.set()
         self._tracker.cancel_all()
 
 
-def create_executor(config: SandboxConfig | None = None) -> SandboxExecutor:
-    """Instantiate the configured ``SandboxExecutor`` backend."""
-    cfg = config or SandboxConfig()
-    if cfg.backend == "local":
-        return LocalExecutor(cfg)
-    if cfg.backend == "openshell":
-        return OpenShellExecutor(cfg)
-    raise SandboxError(f"Unsupported sandbox backend {cfg.backend!r}.")
+def create_executor(config: SandboxConfig | None=None) -> SandboxExecutor:
+    config = config or SandboxConfig()
+    kind = config.backend
+    factory = {'local':LocalExecutor,'openshell':OpenShellExecutor}.get(kind)
+    if factory is None:
+        raise SandboxError(f'Unsupported sandbox backend {kind!r}.')
+    return factory(config)

@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "published-cases/59b0dd33-8de6-4d52-a840-1a78b72cc27e/assets/style.css"
+        ],
+        "createdAt": "2027-01-01T13:04:42.357Z",
+        "reason": "The retained sample case uses a 4px left border to show banner status and finding severity."
+      }
+    ]
+  }
+}

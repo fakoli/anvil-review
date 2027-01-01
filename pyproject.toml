@@ -15,13 +15,14 @@ dependencies = []
 github = ["cryptography>=42"]
 
 [project.scripts]
-anvil-review = "anvil_review.cli:main"
+anvil-review = "anvil_review.cli:entrypoint"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 anvil_review = [
+  "pi_answer_reserve.mjs",
   "templates/skills/*/*.md",
   "templates/agents/*",
 ]
